@@ -11,7 +11,7 @@ from sentinel.adapters.api.http import HttpAdapter
 from sentinel.llm import FakeLLM, LLMClient
 from sentinel.ports import ProgressSink
 from sentinel.services import ProjectService, TaskService
-from sentinel.tools import finish_tool, http_get_tool
+from sentinel.tools import Toolkit, finish_tool, http_get_tool
 
 DEMO_URL = "https://demo.test"
 
@@ -49,7 +49,7 @@ def make_tasks(home: Path, http: HttpAdapter) -> MakeTasks:
         return TaskService(
             home,
             llm=factory,
-            tools=lambda: [http_get_tool(http), finish_tool()],
+            tools=lambda _p: Toolkit([http_get_tool(http), finish_tool()]),
             secrets=["nvapi-supersecretvalue123"],
         )
 

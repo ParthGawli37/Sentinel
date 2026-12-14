@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sentinel report · {{ r.project }} · {{ r.task.id }}</title>
+<style>
+  :root { --ink:#1d2433; --muted:#5b6475; --line:#e3e6ec; --bg:#f7f8fa; --ok:#1f7a4d; --bad:#b42318; --warn:#b54708; }
+  * { box-sizing:border-box; }
+  body { font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); margin:0; background:#fff; }
+  main { max-width:1080px; margin:0 auto; padding:32px 28px 64px; }
+  h1 { font-size:24px; margin:0 0 4px; }
+  h2 { font-size:18px; margin:36px 0 12px; padding-bottom:6px; border-bottom:1px solid var(--line); }
+  h3 { font-size:15px; margin:0 0 6px; }
+  .muted { color:var(--muted); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin-top:16px; }
+  .tile { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:12px 14px; }
+  .tile b { display:block; font-size:22px; }
+  .verdict { display:inline-block; padding:4px 10px; border-radius:999px; font-weight:600; background:var(--bg); border:1px solid var(--line); }
+  .sev { font-size:12px; font-weight:600; text-transform:uppercase; padding:2px 8px; border-radius:4px; color:#fff; }
+  .sev-critical { background:#7a1010; } .sev-high { background:var(--bad); } .sev-medium { background:var(--warn); } .sev-low { background:#475467; }
+  .status { font-size:12px; border:1px solid var(--line); border-radius:4px; padding:1px 6px; }
+  .finding { border:1px solid var(--line); border-radius:8px; padding:14px 16px; margin:12px 0; page-break-inside:avoid; }
+  .finding dl { display:grid; grid-template-columns:90px 1fr; gap:4px 10px; margin:10px 0; }
+  .finding dt { color:var(--muted); }
+  .shots { display:flex; gap:10px; flex-wrap:wrap; margin-top:8px; }
+  .shots img { width:300px; border:1px solid var(--line); border-radius:6px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { background:var(--bg); font-weight:600; }
+  td.num { font-variant-numeric:tabular-nums; }
+  code, pre { font-family:ui-monospace,Consolas,monospace; font-size:12px; }
+  pre { white-space:pre-wrap; background:var(--bg); padding:10px; border-radius:6px; margin:0; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); } .warn { color:var(--warn); }
+  a { color:#1a56db; }
+  details summary { cursor:pointer; }
+  @media print { main { padding:0; } .shots img { width:240px; } a { color:inherit; } }
+</style>
+</head>
+<body>
+<main>
+  <p class="muted">Sentinel QA report · project <b>{{ r.project }}</b> · generated {{ r.generated_at[:19].replace('T',' ') }} UTC</p>
+  <h1>{{ r.task.instruction }}</h1>
+  <p><span class="verdict">{{ r.verdict }}</span> <span class="muted">task {{ r.task.id }} · status {{ r.task.status.value }}</span></p>
+
+  <div class="grid">
+    <div class="tile"><b>{{ r.counts.steps }}</b>steps run</div>
+    <div class="tile"><b>{{ r.counts.findings }}</b>findings</div>
+    <div class="tile"><b>{{ r.counts.by_severity.critical + r.counts.by_severity.high }}</b>critical or high</div>
+    <div class="tile"><b>{{ r.counts.steps_denied }}</b>actions denied by policy</div>
+    <div class="tile"><b>{{ r.counts.evidence }}</b>evidence items ({{ r.counts.screenshots }} screenshots)</div>
+  </div>
+
+  <h2>Summary from the agent</h2>
+  <p>{{ r.task.summary or "No summary." }}</p>
+  <p class="muted">The summary is the agent's own wording. The counts above and every table below come from stored records.</p>
+
+  <h2>Findings ({{ r.counts.findings }})</h2>
+  {% if not r.findings %}<p class="muted">No findings were recorded.</p>{% endif %}
+  {% for f in r.findings %}
+  <div class="finding" id="{{ f.id }}">
+    <h3><span class="sev sev-{{ f.severity.value }}">{{ f.severity.value }}</span> {{ f.title }}</h3>
+    <span class="status">{{ f.status.value }}</span> <span class="muted">{{ f.id }}{% if f.url %} · <a href="{{ f.url }}">{{ f.url }}</a>{% endif %}</span>
+    <dl>
+      <dt>What</dt><dd>{{ f.description }}</dd>
+      <dt>Expected</dt><dd>{{ f.expected }}</dd>
+      <dt>Actual</dt><dd>{{ f.actual }}</dd>
+      <dt>Evidence</dt><dd>
+        {% for eid in f.evidence_ids %}{% set e = r.evidence_by_id.get(eid) %}{% if e %}<a href="evidence/{{ e | evfile }}">{{ eid }}</a> <span class="muted">({{ e.kind }})</span>{% else %}<span class="bad">{{ eid }} (missing)</span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
+      </dd>
+    </dl>
+    <div class="shots">
+      {% for eid in f.evidence_ids %}{% set e = r.evidence_by_id.get(eid) %}{% if e and e.kind == "screenshot" %}<a href="evidence/{{ e | evfile }}"><img src="evidence/{{ e | evfile }}" alt="{{ e.note }}"></a>{% endif %}{% endfor %}
+    </div>
+  </div>
+  {% endfor %}
+
+  <h2>Plan</h2>
+  <pre>{{ r.task.plan or "No plan recorded." }}</pre>
+
+  <h2>Steps ({{ r.counts.steps }})</h2>
+  <table>
+    <tr><th>#</th><th>Tool</th><th>Arguments</th><th>Decision</th><th>Result</th><th>Evidence</th></tr>
+    {% for s in r.steps %}
+    <tr>
+      <td class="num">{{ s.seq }}</td>
+      <td><code>{{ s.tool }}</code></td>
+      <td><code>{{ s.arguments[:160] }}</code></td>
+      <td class="{{ 'bad' if s.decision == 'deny' else '' }}">{{ s.decision }}</td>
+      <td class="{{ 'ok' if s.ok else 'bad' }}">{{ 'ok' if s.ok else 'problem' }}
+        <details><summary class="muted">observation</summary><pre>{{ s.observation[:2500] }}</pre></details></td>
+      <td>{% for eid in s.evidence_ids %}{% set e = r.evidence_by_id.get(eid) %}{% if e %}<a href="evidence/{{ e | evfile }}">{{ e.kind }}</a>{% if not loop.last %}<br>{% endif %}{% endif %}{% endfor %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+
+  <h2>Evidence ({{ r.counts.evidence }})</h2>
+  <table>
+    <tr><th>ID</th><th>Kind</th><th>Tool</th><th>Note</th><th>Bytes</th><th>SHA-256</th></tr>
+    {% for e in r.evidence %}
+    <tr id="{{ e.id }}">
+      <td><a href="evidence/{{ e | evfile }}">{{ e.id }}</a></td>
+      <td>{{ e.kind }}</td><td><code>{{ e.tool }}</code></td><td>{{ e.note[:90] }}</td>
+      <td class="num">{{ e.size }}</td><td><code>{{ e.sha256[:16] }}…</code></td>
+    </tr>
+    {% endfor %}
+  </table>
+  <p class="muted">Each evidence file was hash-checked against its SHA-256 when this report was built. Findings stay "unverified" until a person confirms them with <code>sentinel findings verify</code>.</p>
+</main>
+</body>
+</html>

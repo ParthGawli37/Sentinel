@@ -27,6 +27,20 @@ class ToolOutput:
     observation: str
     ok: bool = True
     artifacts: list[Artifact] = field(default_factory=list[Artifact])
+    # Called with the stored evidence IDs once evidence is written (e.g. to link a finding).
+    on_stored: Callable[[list[str]], None] | None = None
+
+
+@dataclass
+class Toolkit:
+    """The tools for one task, plus anything to clean up when the task ends."""
+
+    specs: list[ToolSpec]
+    closers: list[Callable[[], None]] = field(default_factory=list[Callable[[], None]])
+
+    def close(self) -> None:
+        for close in self.closers:
+            close()
 
 
 @dataclass(frozen=True)
