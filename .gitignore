@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+dist/
+build/
+*.egg-info/
+.env
+.env.*
+# Real project profiles and workspaces never go in this repo (CLAUDE.md rule 9)
+/workspace/
+/profiles/local/

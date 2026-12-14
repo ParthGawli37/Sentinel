@@ -4,10 +4,9 @@ Universal, locally run, terminal-first AI agent for computer use, QA automation,
 
 ## Status
 
-- Planning stage. **No application code exists yet.**
-- Approved: ADR-001 (terminal-first, interface-independent; CLI-only v1.0).
-- Still open: the other decisions in `docs/blueprint.md` → "Decisions needed before Phase 0". Resolve these with Parth before Phase 0 starts.
-- Do not start implementing anything until Parth explicitly approves the plan or the phase.
+- Building the one-week demo slice (`docs/plan-week1.md`, ADR-006). Day 1 (foundations) in progress.
+- Accepted: ADR-001 to ADR-009. Decision 8 (TickBoxes staging as a live target) is still open: use the fixture app until Parth confirms.
+- Do not start a new step or phase until Parth explicitly approves it.
 
 ## Source of truth
 

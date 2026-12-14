@@ -1,0 +1,42 @@
+[importlinter]
+root_package = sentinel
+include_external_packages = True
+
+[importlinter:contract:interface-independence]
+name = Core packages never import interfaces (ADR-001)
+type = forbidden
+source_modules =
+    sentinel.core
+    sentinel.ports
+    sentinel.services
+    sentinel.orchestrator
+    sentinel.llm
+    sentinel.tools
+    sentinel.policy
+    sentinel.evidence
+    sentinel.workspace
+    sentinel.adapters
+    sentinel.analysis
+    sentinel.history
+    sentinel.runtime
+    sentinel.reporting
+    sentinel.storage
+forbidden_modules =
+    sentinel.interfaces
+    typer
+    rich
+    click
+
+[importlinter:contract:layers]
+name = Layering (blueprint section 3)
+type = layers
+layers =
+    sentinel.interfaces
+    sentinel.services
+    sentinel.orchestrator
+    sentinel.tools
+    sentinel.llm | sentinel.adapters
+    sentinel.policy : sentinel.evidence : sentinel.reporting : sentinel.analysis : sentinel.history : sentinel.workspace
+    sentinel.runtime : sentinel.storage
+    sentinel.ports
+    sentinel.core

@@ -1,0 +1,14 @@
+# Week-one demo plan
+
+Agreed with Parth on 14 Dec 2026 (ADR-006). Goal: a working demo where Sentinel takes a plain-language QA task, drives a browser (and, as a stretch, an Android emulator), collects evidence and writes a report.
+
+| Step | Days | What gets built | Done when |
+| --- | --- | --- | --- |
+| 1. Foundations | 1 | Repo, uv project, package layout, CLI skeleton (`sentinel version`, `sentinel doctor`), ports, ruff, pyright, import-linter, pytest, CI on Windows and Ubuntu, ADRs 002 to 009 | All quality gates green in CI; `git clone` + `uv sync` + `uv run sentinel doctor` works on Windows |
+| 2. Agent core | 2 to 3 | `LLMClient` (NIM default, Groq and OpenRouter fallback, Ollama optional), tool registry and `tools.invoke()` with policy and evidence, single agent loop with checkpoints, `sentinel run "<task>"` with live progress and cancel | A task runs end to end against a fake tool set with `FakeLLM` in tests and with NIM live |
+| 3. Browser demo | 4 to 5 | Playwright adapter, project profiles with learned app knowledge (ADR-009), findings with evidence IDs, HTML report (PDF by print) linking to screenshots and logs, local fixture web app | `sentinel run` explores the fixture app and produces an HTML report whose findings link to evidence |
+| 4. Android stretch | 6 to 7 | ADB adapter: list devices, install APK, tap, type, screenshot, logcat; same evidence and report | A sample APK is tested on an emulator and reported |
+
+After the demo: 24/7 unattended runs (scheduler, recovery, emergency stop), test-framework integration, then the rest of Phases 0 to 2.
+
+Open: TickBoxes staging and APK may be used as targets only after supervisor approval (decision 8).
