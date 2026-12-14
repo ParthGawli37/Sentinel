@@ -20,6 +20,7 @@ from sentinel.services.knowledge import KnowledgeService
 from sentinel.services.projects import ProjectService
 from sentinel.services.providers import ProviderService
 from sentinel.services.reports import FindingsService, ReportService
+from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskService
 from sentinel.tools.android import android_tools
 from sentinel.tools.browser import browser_tools
@@ -41,6 +42,7 @@ class Services:
     knowledge: KnowledgeService
     demo: DemoService
     devices: DeviceService
+    schedules: ScheduleService
 
 
 def build_services(
@@ -94,4 +96,5 @@ def build_services(
         knowledge=KnowledgeService(home),
         demo=DemoService(home),
         devices=DeviceService(AdbClient()),
+        schedules=ScheduleService(home, tasks),
     )

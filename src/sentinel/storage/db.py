@@ -75,6 +75,19 @@ CREATE TABLE IF NOT EXISTS notes (
     source TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS schedules (
+    id TEXT PRIMARY KEY,
+    instruction TEXT NOT NULL,
+    every_minutes INTEGER NOT NULL,
+    grants TEXT NOT NULL,
+    max_steps INTEGER NOT NULL,
+    enabled INTEGER NOT NULL,
+    next_run TEXT NOT NULL,
+    last_task TEXT NOT NULL DEFAULT '',
+    last_status TEXT NOT NULL DEFAULT '',
+    failures INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id TEXT NOT NULL,

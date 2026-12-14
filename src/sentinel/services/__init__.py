@@ -8,6 +8,7 @@ from sentinel.services.knowledge import Knowledge, KnowledgeService
 from sentinel.services.projects import ProjectService
 from sentinel.services.providers import ProviderService, ProviderStatus
 from sentinel.services.reports import FindingsService, ReportFiles, ReportService
+from sentinel.services.schedules import ScheduledRun, ScheduleService
 from sentinel.services.tasks import TaskDetail, TaskResult, TaskService
 
 __all__ = [
@@ -25,6 +26,8 @@ __all__ = [
     "ProviderStatus",
     "ReportFiles",
     "ReportService",
+    "ScheduleService",
+    "ScheduledRun",
     "Services",
     "TaskDetail",
     "TaskResult",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from datetime import datetime
 from typing import Annotated
 
 import typer
@@ -28,10 +29,12 @@ project_app = typer.Typer(help="Create and inspect projects (one per app under t
 models_app = typer.Typer(help="Find models and choose which ones Sentinel uses.")
 findings_app = typer.Typer(help="Review findings: list, verify or reject.")
 knowledge_app = typer.Typer(help="What Sentinel has learned about an app.")
+schedule_app = typer.Typer(help="Recurring tasks that `sentinel watch` runs unattended.")
 app.add_typer(project_app, name="project")
 app.add_typer(models_app, name="models")
 app.add_typer(findings_app, name="findings")
 app.add_typer(knowledge_app, name="knowledge")
+app.add_typer(schedule_app, name="schedule")
 console = Console()
 
 _STYLE = {CheckStatus.OK: "green", CheckStatus.WARN: "yellow", CheckStatus.MISSING: "red"}
@@ -373,6 +376,110 @@ def devices() -> None:
     for d in found:
         table.add_row(d.serial, d.state, d.model, "yes" if d.emulator else "no")
     console.print(table)
+
+
+@schedule_app.command("add")
+def schedule_add(
+    instruction: str,
+    project: ProjectOpt,
+    every: Annotated[int, typer.Option(help="Minutes between runs (at least 5).")] = 60,
+    allow: Annotated[
+        list[Permission] | None,
+        typer.Option(help="Permission granted to every run (repeatable)."),
+    ] = None,
+    max_steps: Annotated[int, typer.Option(min=1, max=200)] = 25,
+) -> None:
+    """Run a task every N minutes while `sentinel watch` is running."""
+    try:
+        s = _services().schedules.add(
+            project, instruction, every_minutes=every, grants=allow or [], max_steps=max_steps
+        )
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"Scheduled {s.id}: every {s.every_minutes} min. Start it with: sentinel watch")
+
+
+@schedule_app.command("list")
+def schedule_list(
+    project: Annotated[str | None, typer.Option("--project", "-p")] = None,
+) -> None:
+    """List schedules, their next run and last result."""
+    try:
+        by_project = _services().schedules.list(project)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    table = Table("Project", "Schedule", "Every", "Next run (UTC)", "Last", "State", "Task")
+    for name, items in by_project.items():
+        for s in items:
+            state = "on" if s.enabled else ("paused after failures" if s.failures else "paused")
+            table.add_row(
+                name,
+                s.id,
+                f"{s.every_minutes} min",
+                s.next_run.isoformat()[:16].replace("T", " "),
+                s.last_status or "-",
+                state,
+                s.instruction[:50],
+            )
+    console.print(table)
+
+
+def _toggle(project: str, sid: str, enabled: bool) -> None:
+    try:
+        s = _services().schedules.set_enabled(project, sid, enabled)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"{s.id}: {'on' if s.enabled else 'paused'}")
+
+
+@schedule_app.command("pause")
+def schedule_pause(schedule_id: str, project: ProjectOpt) -> None:
+    """Stop a schedule from running."""
+    _toggle(project, schedule_id, False)
+
+
+@schedule_app.command("resume")
+def schedule_resume(schedule_id: str, project: ProjectOpt) -> None:
+    """Turn a schedule back on (also clears its failure count)."""
+    _toggle(project, schedule_id, True)
+
+
+@schedule_app.command("remove")
+def schedule_remove(schedule_id: str, project: ProjectOpt) -> None:
+    """Delete a schedule."""
+    try:
+        _services().schedules.remove(project, schedule_id)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"Removed {schedule_id}.")
+
+
+@app.command()
+def watch(
+    poll: Annotated[float, typer.Option(help="Seconds between checks for due tasks.")] = 30.0,
+) -> None:
+    """Run scheduled tasks unattended until Ctrl+C. Approval prompts are denied."""
+    services = _services()
+    stop = threading.Event()
+    cancel = CancellationToken()
+    console.print(
+        f"[bold]Sentinel watch[/] started {datetime.now():%Y-%m-%d %H:%M}. "
+        "Unattended: anything needing approval is denied. Ctrl+C to stop."
+    )
+    sink = ConsoleProgressSink(console)
+    worker = threading.Thread(
+        target=lambda: services.schedules.watch(sink, stop, poll_seconds=poll, cancel=cancel),
+        daemon=True,
+    )
+    worker.start()
+    try:
+        while worker.is_alive():
+            worker.join(0.5)
+    except KeyboardInterrupt:
+        console.print("[yellow]Stopping after the current step...[/]")
+        cancel.cancel("watch stopped")
+        stop.set()
+        worker.join()
 
 
 @app.command("demo-site")

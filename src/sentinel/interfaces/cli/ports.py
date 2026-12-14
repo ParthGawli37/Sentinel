@@ -51,5 +51,15 @@ class ConsoleProgressSink:
                 c.print(f"[yellow]Model fallback:[/] {event.message}")
             case "task.finished":
                 pass
+            case "watch.run":
+                c.print(f"\n[bold cyan]{event.at:%H:%M}[/] scheduled run: {event.message}")
+            case "watch.done":
+                paused = " [red](schedule paused after repeated failures)[/]"
+                c.print(
+                    f"[bold]{event.at:%H:%M}[/] {event.message}"
+                    + (paused if event.data.get("paused") else "")
+                )
+                if event.data.get("report"):
+                    c.print(f"  report: {event.data['report']}")
             case _:
                 c.print(f"[dim]{event.kind}: {event.message}[/]")

@@ -9,7 +9,7 @@ from sentinel.interfaces.cli import app as cli
 from sentinel.llm import FakeLLM, LLMClient
 from sentinel.llm.fake import call
 from sentinel.ports import ProgressSink
-from sentinel.services import Services, TaskService, build_services
+from sentinel.services import ScheduleService, Services, TaskService, build_services
 from sentinel.tools import Toolkit, finish_tool, http_get_tool
 
 runner = CliRunner()
@@ -44,6 +44,7 @@ def _with_fake(
         knowledge=base.knowledge,
         demo=base.demo,
         devices=base.devices,
+        schedules=ScheduleService(home, tasks),
     )
     monkeypatch.setattr(cli, "_services", lambda headless=True: services)
 
@@ -138,3 +139,21 @@ def test_report_findings_knowledge_commands(
     assert runner.invoke(cli.app, ["knowledge", "forget", "-p", "demo"]).exit_code == 0
     for cmd in (["knowledge", "show"], ["knowledge", "note", "x"], ["knowledge", "forget"]):
         assert runner.invoke(cli.app, [*cmd, "-p", "zz"]).exit_code == 2
+
+
+def test_schedule_commands(home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyPatch) -> None:
+    runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
+    _with_fake(monkeypatch, home, http, FakeLLM([]))
+    out = runner.invoke(cli.app, ["schedule", "add", "check home", "-p", "demo", "--every", "30"])
+    assert out.exit_code == 0, out.output
+    sid = out.output.split("Scheduled ")[1].split(":")[0]
+    wide = {"COLUMNS": "200"}
+    assert sid in runner.invoke(cli.app, ["schedule", "list"], env=wide).output
+    assert "paused" in runner.invoke(cli.app, ["schedule", "pause", sid, "-p", "demo"]).output
+    assert "on" in runner.invoke(cli.app, ["schedule", "resume", sid, "-p", "demo"]).output
+    assert runner.invoke(cli.app, ["schedule", "remove", sid, "-p", "demo"]).exit_code == 0
+    bad = runner.invoke(cli.app, ["schedule", "add", "x", "-p", "demo", "--every", "1"])
+    assert bad.exit_code == 2 and "5 minutes" in bad.output
+    for cmd in (["pause", "x"], ["resume", "x"], ["remove", "x"]):
+        assert runner.invoke(cli.app, ["schedule", *cmd, "-p", "demo"]).exit_code == 2
+    assert runner.invoke(cli.app, ["schedule", "list", "-p", "zz"]).exit_code == 2

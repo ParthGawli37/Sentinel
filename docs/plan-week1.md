@@ -24,6 +24,7 @@ After the demo: 24/7 unattended runs (scheduler, recovery, emergency stop), test
 - Step 4 (Android): ADB only (`uiautomator dump` for the UI tree, `input` for taps and text, `screencap`, logcat for errors and crashes). Appium is not used yet; it comes back if ADB input proves too limited (for example WebViews or complex gestures). Elements are addressed as `a1`, `a2`...
 - Step 4: the read-only database and data-quality half of blueprint Phase 4 is not included.
 - Step 4: Android is tested here with a fake ADB that mimics an emulator; it has not yet run on a real emulator.
+- Step 5 (unattended runs): chosen as the recommended option while Parth's choice between "24/7 runs" and "desktop control" was pending. Schedules live in each project's database; `sentinel watch` is a foreground loop (start it with Windows Task Scheduler for 24/7). Unattended approvals are always denied; grants are stored per schedule. No notifications (email, chat) yet: results are in reports and the watch output.
 - Selenium is not part of the demo (Phase 3, existing Selenium suites only).
 
 Open: TickBoxes staging and APK may be used as targets only after supervisor approval (decision 8).

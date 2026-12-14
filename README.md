@@ -85,6 +85,25 @@ Sentinel drives Android through ADB, which comes with Android Studio. No Appium 
 
 If more than one device is connected, set `ANDROID_SERIAL` to the one to use (see `sentinel devices`). A project can have both web and Android targets.
 
+## Run unattended (24/7)
+
+Schedule tasks, then leave `sentinel watch` running. Each run is headless: anything that would need your approval is **denied**, so grant what a schedule may do with `--allow`. Every run writes its normal report, and a schedule pauses itself after 3 failed runs in a row (for example an expired key or a site that's down).
+
+```bat
+uv run sentinel schedule add "Open every page in the header and record any errors" -p demo-site --every 60
+uv run sentinel schedule add "Log in and out with the test account" -p notes-app --every 120 --allow execute
+uv run sentinel schedule list
+uv run sentinel watch
+```
+
+`sentinel watch` first marks tasks a crash left running as interrupted, then checks for due schedules every 30 seconds. Ctrl+C stops it after the current step. Use `schedule pause`, `resume` and `remove` to manage schedules.
+
+To start it automatically when you log in to Windows (adjust the folder):
+
+```bat
+schtasks /Create /SC ONLOGON /TN "Sentinel watch" /TR "cmd /c cd /d C:\path\to\sentinel && uv run sentinel watch"
+```
+
 ## Your own app
 
 1. Put your model key in an environment variable (never in a file in this repo):
