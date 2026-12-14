@@ -1,0 +1,54 @@
+# Sentinel
+
+Universal, locally run, terminal-first AI agent for computer use, QA automation, analytics and evidence-backed QA reporting. Not built for any one company or app: applications under test (TickBoxes included) are project profiles kept outside this repo.
+
+## Status
+
+- Planning stage. **No application code exists yet.**
+- Approved: ADR-001 (terminal-first, interface-independent; CLI-only v1.0).
+- Still open: the other decisions in `docs/blueprint.md` → "Decisions needed before Phase 0". Resolve these with Parth before Phase 0 starts.
+- Do not start implementing anything until Parth explicitly approves the plan or the phase.
+
+## Source of truth
+
+- `docs/blueprint.md`: full plan (PRD, architecture, modules, providers, computer use, frameworks, filesystem, reporting, security, repo layout, roadmap, acceptance criteria, risks, testing).
+- `docs/adr/`: accepted decisions. Add a new ADR for every significant decision; never silently contradict one.
+- If code and blueprint disagree, stop and ask; then update whichever is wrong.
+
+## Non-negotiable architecture rules
+
+1. Modular monolith, one process, one agent loop. No microservices, no multi-agent setup.
+2. Business logic lives only in core services (`src/sentinel/services/` and the packages behind them). CLI commands parse args, call one service, render the result. Nothing else.
+3. Core packages never import `sentinel.interfaces`, `typer`, `rich` or `click`. Human interaction goes through ports (`ApprovalPort`, `InputPort`, `ProgressSink`).
+4. Every model-initiated action goes through `tools.invoke()`: validate → policy → adapter → evidence + audit. Adapters are never called directly by the orchestrator.
+5. Every finding cites evidence IDs and carries a verification status. Only a human or a deterministic re-check can mark a finding Verified.
+6. Reports are rendered from stored records, never from model prose; narrative numbers must match data.
+7. AI providers are replaceable: OpenAI-compatible client per provider (NIM/Nemotron default, Groq, OpenRouter, Ollama). No hardcoded model IDs. No LangChain.
+8. Production targets default to read-only. Write/Modify/Delete/Execute need explicit grants. Secrets live in the OS keyring and never appear in logs, prompts, evidence or reports.
+9. Application-specific config lives in project profiles outside the repo. No company URLs, accounts or data in code, tests or fixtures.
+10. v1.0 is CLI-only. Do not build the web UI, voice or IDE integrations before v1.0.
+
+## Stack
+
+Windows 10/11 first. Python 3.12, uv, Typer + Rich, Pydantic v2, SQLAlchemy 2 + Alembic on SQLite, openai SDK + httpx, Playwright (primary web), Selenium (existing frameworks only), ADB + Appium (Phase 4), pywinauto (Phase 5), Jinja2 + Chromium print for HTML/PDF, openpyxl, keyring, tree-sitter, sqlglot. See blueprint section 12 before adding any dependency.
+
+## Quality gates (every change)
+
+- `ruff check` and `ruff format --check` clean
+- `pyright` strict on core packages, zero errors
+- `lint-imports` (import-linter) contracts pass, including interface-independence contracts
+- `pytest` passes; core coverage ≥ 80%
+- New CLI command ⇒ matching headless service test in `tests/headless/`
+- Model calls in tests use recorded responses or `FakeLLM`; no live calls in the default test run
+
+## How Parth works
+
+- Incremental: one phase (or one agreed slice) at a time. Show the plan for the slice, get approval, build, run all gates, then stop for review.
+- Report at each review: what was built, gate results, deviations from the blueprint, open questions.
+- Specific, corrective feedback is expected; treat it as a change to the plan and update the docs.
+- Once Parth says to continue through remaining steps, keep going and stop only for genuine blockers.
+- Project reports and plans are delivered as `.md` files in `docs/`.
+
+## Roadmap pointer
+
+Phase 0 Foundations and spikes → 1 Agent core and services → 2 Web testing + reporting MVP (v0.1) → 3 Framework integration → 4 Android and data → 5 Desktop control → 6 Hardening (v1.0, CLI only). Post-v1: local web UI, voice, IDE integrations. Acceptance criteria: blueprint section 15.
