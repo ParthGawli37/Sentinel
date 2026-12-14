@@ -862,19 +862,21 @@ Sentinel's own Phase 2 onward test runs are reported with Sentinel: CI publishes
 
 ## Decisions needed before Phase 0
 
-Implementation starts only after these are answered and the plan is approved. Each has a recommended default.
+Answered 14 Dec 2026 except item 8. The week-one demo slice is in `docs/plan-week1.md`.
 
-| # | Decision | Recommended default |
+| # | Decision | Outcome |
 | --- | --- | --- |
-| 1 | Drop LangChain and defer LangGraph in favour of a thin own client and state machine? | Yes |
-| 2 | PDF via Chromium printing instead of ReportLab? | Yes, confirmed by Phase 0 spike |
-| 3 | Windows 10/11 as the only fully supported OS for v1? | Yes |
-| 4 | Default hosted route: NVIDIA NIM Nemotron, with Groq and OpenRouter as fallbacks? | Yes; Ollama for offline mode |
-| 5 | Phase order: web + reporting before frameworks, Android, desktop; voice moved after v1.0? | Yes |
-| 6 | Are screenshots of staging apps allowed to go to cloud models by default? | No; opt in per project |
-| 7 | License for the repository (private, MIT, Apache-2.0)? | Open question |
-| 8 | Is the TickBoxes staging site allowed as a live test target, given company data and policies? | Confirm with your supervisor first; use the bundled fixture app until then |
+| 1 | Drop LangChain and defer LangGraph in favour of a thin own client and state machine? | **Accepted 14 Dec 2026** (ADR-002) |
+| 2 | PDF via Chromium printing instead of ReportLab? | **Accepted 14 Dec 2026** (ADR-003), confirmed by print check |
+| 3 | Windows 10/11 as the only fully supported OS for v1? | **Accepted 14 Dec 2026** (ADR-004) |
+| 4 | Default hosted route: NVIDIA NIM Nemotron, with Groq and OpenRouter as fallbacks? | **Accepted 14 Dec 2026** (ADR-005); Ollama optional, offline only |
+| 5 | Phase order: web + reporting before frameworks, Android, desktop; voice moved after v1.0? | **Accepted 14 Dec 2026** (ADR-006), plus a one-week demo slice |
+| 6 | Are screenshots of staging apps allowed to go to cloud models by default? | **Accepted 14 Dec 2026**: no, opt in per project (ADR-007) |
+| 7 | License for the repository (private, MIT, Apache-2.0)? | **Deferred** until after the demo; repo private, no licence (ADR-008) |
+| 8 | Is the TickBoxes staging site allowed as a live test target, given company data and policies? | **Open**: confirm with supervisor; use the bundled fixture app until then |
 | 9 | Terminal-first, interface-independent architecture with a CLI-only v1.0 (ADR-001) | **Approved 14 Dec 2026** |
+
+Also accepted: ADR-009, per-app knowledge stored in project profiles (how Sentinel "learns" an application).
 
 ## Sources
 
