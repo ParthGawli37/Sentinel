@@ -1,0 +1,126 @@
+"""Headless counterparts of `sentinel run/status/show/logs/recover` (ADR-001)."""
+
+from pathlib import Path
+
+import pytest
+
+from sentinel.core.errors import NotFoundError, ProviderError
+from sentinel.history import TaskStatus
+from sentinel.llm import FakeLLM, Message, ToolSchema
+from sentinel.llm.fake import call
+from sentinel.policy import Permission
+from sentinel.ports import HeadlessApprovalPort, RecordingProgressSink
+from sentinel.runtime.cancellation import CancellationToken
+from tests.conftest import MakeTasks
+
+
+def _run(make_tasks: MakeTasks, llm: object, **kw: object):  # type: ignore[no-untyped-def]
+    sink = RecordingProgressSink()
+    tasks = make_tasks(llm)  # type: ignore[arg-type]
+    result = tasks.run(
+        "demo",
+        "Check the home page loads",
+        approvals=HeadlessApprovalPort(),
+        sink=sink,
+        **kw,  # type: ignore[arg-type]
+    )
+    return tasks, result, sink
+
+
+def test_full_run_plans_acts_finishes_with_evidence(make_tasks: MakeTasks) -> None:
+    llm = FakeLLM(
+        [
+            "1. Open the home page\n2. Check it loads",
+            call("http_get", url="https://demo.test/"),
+            call("finish", summary="Home page loads with a Welcome heading.", passed=True),
+        ]
+    )
+    tasks, result, sink = _run(make_tasks, llm)
+    assert result.status is TaskStatus.DONE and result.passed is True and result.steps == 2
+    kinds = [e.kind for e in sink.events]
+    assert kinds[:2] == ["task.planning", "task.plan"] and kinds[-1] == "task.finished"
+
+    detail = tasks.detail("demo", result.task_id)
+    assert detail.task.plan.startswith("1. Open")
+    assert [s.tool for s in detail.steps] == ["http_get", "finish"]
+    assert {e.kind for e in detail.evidence} == {"tool_call", "http_response"}
+    assert all(set(s.evidence_ids) <= {e.id for e in detail.evidence} for s in detail.steps)
+    assert tasks.list("demo")[0].id == result.task_id
+    log_kinds = [e["kind"] for e in tasks.log("demo", result.task_id)]
+    assert "step.finished" in log_kinds and log_kinds[-1] == "task.finished"
+    # The model saw the observation of its tool call.
+    tool_msgs = [m for m in llm.requests[-1] if m.role == "tool"]
+    assert "HTTP 200" in tool_msgs[0].content
+
+
+def test_unlisted_target_is_denied_headless(make_tasks: MakeTasks) -> None:
+    llm = FakeLLM(
+        [
+            "plan",
+            call("http_get", url="https://somewhere-else.test/"),
+            call("finish", summary="Could not reach it.", passed=False),
+        ]
+    )
+    tasks, result, _ = _run(make_tasks, llm)
+    assert result.passed is False
+    step = tasks.detail("demo", result.task_id).steps[0]
+    assert step.decision == "deny" and not step.ok
+
+
+def test_grants_allow_and_text_replies_are_nudged(make_tasks: MakeTasks) -> None:
+    llm = FakeLLM(
+        [
+            "plan",
+            "I will now look.",
+            [call("http_get", url="https://other.test/")],
+            call("finish", summary="ok", passed=True),
+        ]
+    )
+    _, result, _ = _run(make_tasks, llm, grants=[Permission.READ])
+    assert result.status is TaskStatus.DONE
+
+
+def test_bad_json_arguments_are_reported_back(make_tasks: MakeTasks) -> None:
+    from sentinel.llm import ToolCall
+
+    llm = FakeLLM(
+        [
+            "plan",
+            ToolCall(id="c", name="http_get", arguments="{oops"),
+            call("finish", summary="s", passed=True),
+        ]
+    )
+    _, result, _ = _run(make_tasks, llm)
+    assert result.status is TaskStatus.DONE
+    assert "Invalid JSON" in llm.requests[2][-1].content
+
+
+def test_step_limit_cancel_and_empty_reply(make_tasks: MakeTasks) -> None:
+    looping = FakeLLM(["plan"] + [call("http_get", url="https://demo.test/")] * 5)
+    _, result, _ = _run(make_tasks, looping, max_steps=3)
+    assert result.status is TaskStatus.FAILED and "3 steps" in result.summary
+
+    token = CancellationToken()
+    token.cancel("user stop")
+    _, result, _ = _run(make_tasks, FakeLLM(["plan"]), cancel=token)
+    assert result.status is TaskStatus.CANCELLED and result.summary == "user stop"
+
+    _, result, _ = _run(make_tasks, FakeLLM(["plan", ""]))
+    assert result.status is TaskStatus.FAILED
+
+
+class _Down:
+    def complete(self, messages: list[Message], tools: list[ToolSchema]) -> object:
+        raise ProviderError("no key")
+
+
+def test_provider_failure_fails_the_task(make_tasks: MakeTasks) -> None:
+    _, result, _ = _run(make_tasks, _Down())
+    assert result.status is TaskStatus.FAILED and "no key" in result.summary
+
+
+def test_recover_and_missing_project(make_tasks: MakeTasks, home: Path) -> None:
+    tasks = make_tasks(FakeLLM([]))
+    assert tasks.recover("demo") == []
+    with pytest.raises(NotFoundError):
+        tasks.list("missing")

@@ -5,6 +5,8 @@ description = "A local, terminal-first QA agent for browsers and Android, with e
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
+    "httpx2>=2.18",
+    "openai>=1.60",
     "pydantic>=2.9",
     "rich>=13.9",
     "typer>=0.15",

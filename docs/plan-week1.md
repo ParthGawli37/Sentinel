@@ -11,4 +11,11 @@ Agreed with Parth on 14 Dec 2026 (ADR-006). Goal: a working demo where Sentinel 
 
 After the demo: 24/7 unattended runs (scheduler, recovery, emergency stop), test-framework integration, then the rest of Phases 0 to 2.
 
+## Deviations from the blueprint (week-one slice)
+
+- Day 2 stores tasks, steps, evidence index and audit with the standard-library `sqlite3` module (`sentinel.storage.db`). SQLAlchemy 2 + Alembic replace it when the schema needs migrations.
+- The `openai` SDK (3.x) now depends on `httpx2`, a fork of httpx; Sentinel uses `httpx2` directly so one HTTP stack is installed.
+- Keys come from environment variables; OS keyring storage is added after the demo.
+- Only the `actor` role is used so far; `planner` falls back to the `actor` chain.
+
 Open: TickBoxes staging and APK may be used as targets only after supervisor approval (decision 8).
