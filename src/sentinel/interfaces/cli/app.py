@@ -13,6 +13,7 @@ from sentinel import __version__
 from sentinel.core.errors import SentinelError
 from sentinel.interfaces.cli.ports import ConsoleApprovalPort, ConsoleProgressSink
 from sentinel.policy import EnvClass, Permission
+from sentinel.reporting import Verification
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services import CheckStatus, DoctorService, Services, TaskResult, build_services
 
@@ -25,16 +26,20 @@ app = typer.Typer(
 )
 project_app = typer.Typer(help="Create and inspect projects (one per app under test).")
 models_app = typer.Typer(help="Find models and choose which ones Sentinel uses.")
+findings_app = typer.Typer(help="Review findings: list, verify or reject.")
+knowledge_app = typer.Typer(help="What Sentinel has learned about an app.")
 app.add_typer(project_app, name="project")
 app.add_typer(models_app, name="models")
+app.add_typer(findings_app, name="findings")
+app.add_typer(knowledge_app, name="knowledge")
 console = Console()
 
 _STYLE = {CheckStatus.OK: "green", CheckStatus.WARN: "yellow", CheckStatus.MISSING: "red"}
 ProjectOpt = Annotated[str, typer.Option("--project", "-p", help="Project name.")]
 
 
-def _services() -> Services:
-    return build_services()
+def _services(headless: bool = True) -> Services:
+    return build_services(headless=headless)
 
 
 def _fail(exc: SentinelError) -> typer.Exit:
@@ -159,10 +164,11 @@ def run(
         typer.Option(help="Grant a permission for this task (repeatable)."),
     ] = None,
     no_input: Annotated[bool, typer.Option(help="Deny every approval prompt.")] = False,
-    max_steps: Annotated[int, typer.Option(min=1, max=200)] = 20,
+    max_steps: Annotated[int, typer.Option(min=1, max=200)] = 25,
+    headed: Annotated[bool, typer.Option(help="Show the browser window.")] = False,
 ) -> None:
     """Run a QA task: plan, act through tools, collect evidence, report."""
-    services = _services()
+    services = _services(headless=not headed)
     cancel = CancellationToken()
     outcome: list[TaskResult | SentinelError] = []
 
@@ -200,8 +206,11 @@ def run(
     verdict = "" if result.passed is None else (" PASSED" if result.passed else " FOUND ISSUES")
     console.print(
         f"\n[bold {colour}]{result.status.value.upper()}{verdict}[/] "
-        f"({result.steps} steps, task {result.task_id})\n{result.summary}"
+        f"({result.steps} steps, {result.findings} findings, task {result.task_id})\n"
+        f"{result.summary}"
     )
+    if result.report:
+        console.print(f"\nReport: [link=file:///{result.report}]{result.report}[/link]")
     if result.status.value != "done":
         raise typer.Exit(code=1)
 
@@ -261,6 +270,110 @@ def recover(project: ProjectOpt) -> None:
     except SentinelError as exc:
         raise _fail(exc) from exc
     console.print(f"Marked {len(ids)} task(s) interrupted." if ids else "Nothing to recover.")
+
+
+@app.command()
+def report(
+    task_id: str,
+    project: ProjectOpt,
+    pdf: Annotated[bool, typer.Option(help="Also print a PDF.")] = False,
+) -> None:
+    """Rebuild a task's HTML report (and optionally a PDF) from stored records."""
+    try:
+        files = _services().reports.build(project, task_id, pdf=pdf)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"HTML: {files.html}")
+    if files.pdf:
+        console.print(f"PDF:  {files.pdf}")
+
+
+@findings_app.command("list")
+def findings_list(
+    project: ProjectOpt,
+    task: Annotated[str | None, typer.Option(help="Only this task.")] = None,
+) -> None:
+    """List findings with severity and verification status."""
+    try:
+        items = _services().findings.list(project, task)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    table = Table("Finding", "Severity", "Status", "Title", "Evidence")
+    for f in items:
+        table.add_row(f.id, f.severity.value, f.status.value, f.title, str(len(f.evidence_ids)))
+    console.print(table)
+
+
+def _set_status(project: str, finding_id: str, status: Verification, note: str) -> None:
+    try:
+        f = _services().findings.set_status(project, finding_id, status, note)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"{f.id}: {f.status.value}")
+
+
+@findings_app.command("verify")
+def findings_verify(finding_id: str, project: ProjectOpt, note: str = "") -> None:
+    """Confirm a finding is real (only a person does this)."""
+    _set_status(project, finding_id, Verification.VERIFIED, note)
+
+
+@findings_app.command("reject")
+def findings_reject(finding_id: str, project: ProjectOpt, note: str = "") -> None:
+    """Mark a finding as not a real problem."""
+    _set_status(project, finding_id, Verification.REJECTED, note)
+
+
+@knowledge_app.command("show")
+def knowledge_show(project: ProjectOpt) -> None:
+    """Pages and notes Sentinel remembers for this app."""
+    try:
+        k = _services().knowledge.show(project)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    pages = Table("Page", "Title", "Visits", "Last seen")
+    for p in k.pages:
+        pages.add_row(p.url, p.title, str(p.visits), p.last_seen[:19])
+    console.print(pages)
+    for n in k.notes:
+        console.print(f"- {n.text} [dim]({n.source})[/]")
+
+
+@knowledge_app.command("note")
+def knowledge_note(text: str, project: ProjectOpt) -> None:
+    """Add a note Sentinel will read on every future run (test accounts, quirks...)."""
+    try:
+        _services().knowledge.add_note(project, text)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print("Noted.")
+
+
+@knowledge_app.command("forget")
+def knowledge_forget(project: ProjectOpt) -> None:
+    """Delete everything Sentinel learned about this app."""
+    try:
+        _services().knowledge.forget(project)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print("Forgotten.")
+
+
+@app.command("demo-site")
+def demo_site(port: int = 8765) -> None:
+    """Serve the built-in practice site (with planted bugs) and create its project."""
+    server = _services().demo.server(port)
+    console.print(
+        f"Demo site running at [bold]{server.url}[/] (project [bold]demo-site[/]).\n"
+        "In another terminal, try:\n"
+        '  sentinel run "Explore the demo site, try the search and the login, '
+        'and record any bugs" -p demo-site\n'
+        "Press Ctrl+C to stop."
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.stop()
 
 
 def main() -> None:

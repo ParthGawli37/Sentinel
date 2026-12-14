@@ -17,5 +17,10 @@ After the demo: 24/7 unattended runs (scheduler, recovery, emergency stop), test
 - The `openai` SDK (3.x) now depends on `httpx2`, a fork of httpx; Sentinel uses `httpx2` directly so one HTTP stack is installed.
 - Keys come from environment variables; OS keyring storage is added after the demo.
 - Only the `actor` role is used so far; `planner` falls back to the `actor` chain.
+- Day 3: the browser defaults to Microsoft Edge on Windows (Playwright `msedge` channel) so no browser download is needed; elsewhere bundled Chromium. `SENTINEL_BROWSER` overrides it (`chromium`, `chrome`, `msedge`).
+- Day 3: elements are addressed by short IDs (`e1`, `e2`...) that the adapter writes as a `data-sentinel-id` attribute on the page under test. This touches the DOM of the page (attributes only).
+- Day 3: Playwright and Jinja2 are core dependencies rather than a `web` extra, so `uv sync` is the only install step for the demo.
+- Day 3: reports are task reports (one per run). The other report types in blueprint 9.6 come later.
+- Selenium is not part of the demo (Phase 3, existing Selenium suites only).
 
 Open: TickBoxes staging and APK may be used as targets only after supervisor approval (decision 8).

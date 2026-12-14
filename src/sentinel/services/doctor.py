@@ -157,13 +157,16 @@ class DoctorService:
                 name="Playwright",
                 needed_for="Browser testing",
                 status=CheckStatus.MISSING,
-                detail="install with: uv sync --extra web; uv run playwright install chromium",
+                detail="run: uv sync",
             )
         return Check(
             name="Playwright",
             needed_for="Browser testing",
             status=CheckStatus.OK,
-            detail="Python package installed",
+            detail=(
+                "installed; uses Microsoft Edge on Windows, or run: "
+                "uv run playwright install chromium"
+            ),
         )
 
     def _check_ollama(self) -> Check:
