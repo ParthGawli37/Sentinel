@@ -22,6 +22,9 @@ jobs:
           enable-cache: true
       - name: Install
         run: uv sync --locked
+      - name: Install Chromium for browser tests (Linux)
+        if: runner.os == 'Linux'
+        run: uv run playwright install --with-deps chromium
       - name: Ruff lint
         run: uv run ruff check .
       - name: Ruff format

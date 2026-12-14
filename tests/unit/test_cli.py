@@ -10,7 +10,7 @@ from sentinel.llm import FakeLLM, LLMClient
 from sentinel.llm.fake import call
 from sentinel.ports import ProgressSink
 from sentinel.services import Services, TaskService, build_services
-from sentinel.tools import finish_tool, http_get_tool
+from sentinel.tools import Toolkit, finish_tool, http_get_tool
 
 runner = CliRunner()
 
@@ -31,9 +31,21 @@ def _with_fake(
     def factory(_sink: ProgressSink) -> LLMClient:
         return llm
 
-    tasks = TaskService(home, llm=factory, tools=lambda: [http_get_tool(http), finish_tool()])
-    services = Services(home=home, projects=base.projects, providers=base.providers, tasks=tasks)
-    monkeypatch.setattr(cli, "_services", lambda: services)
+    tasks = TaskService(
+        home, llm=factory, tools=lambda _p: Toolkit([http_get_tool(http), finish_tool()])
+    )
+    services = Services(
+        home=home,
+        projects=base.projects,
+        providers=base.providers,
+        tasks=tasks,
+        reports=base.reports,
+        findings=base.findings,
+        knowledge=base.knowledge,
+        demo=base.demo,
+        devices=base.devices,
+    )
+    monkeypatch.setattr(cli, "_services", lambda headless=True: services)
 
 
 def test_version() -> None:
@@ -101,3 +113,28 @@ def test_run_failure_and_no_input(
     _with_fake(monkeypatch, home, http, llm)
     result = runner.invoke(cli.app, ["run", "x", "-p", "demo", "--no-input"])
     assert result.exit_code == 1 and "non-interactive" in result.output
+
+
+def test_report_findings_knowledge_commands(
+    home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
+    llm = FakeLLM(["plan", call("finish", summary="fine", passed=True)])
+    _with_fake(monkeypatch, home, http, llm)
+    out = runner.invoke(cli.app, ["run", "x", "-p", "demo"]).output
+    task_id = out.split("task ")[-1].split(")")[0]
+
+    rep = runner.invoke(cli.app, ["report", task_id, "-p", "demo"])
+    assert rep.exit_code == 0 and "index.html" in rep.output
+    assert runner.invoke(cli.app, ["report", "nope", "-p", "demo"]).exit_code == 2
+    assert runner.invoke(cli.app, ["findings", "list", "-p", "demo"]).exit_code == 0
+    assert runner.invoke(cli.app, ["findings", "list", "-p", "zz"]).exit_code == 2
+    assert runner.invoke(cli.app, ["findings", "verify", "fd_x", "-p", "demo"]).exit_code == 2
+    assert runner.invoke(cli.app, ["findings", "reject", "fd_x", "-p", "demo"]).exit_code == 2
+    assert (
+        runner.invoke(cli.app, ["knowledge", "note", "Use qa account", "-p", "demo"]).exit_code == 0
+    )
+    assert "Use qa account" in runner.invoke(cli.app, ["knowledge", "show", "-p", "demo"]).output
+    assert runner.invoke(cli.app, ["knowledge", "forget", "-p", "demo"]).exit_code == 0
+    for cmd in (["knowledge", "show"], ["knowledge", "note", "x"], ["knowledge", "forget"]):
+        assert runner.invoke(cli.app, [*cmd, "-p", "zz"]).exit_code == 2

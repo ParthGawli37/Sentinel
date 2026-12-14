@@ -4,26 +4,94 @@ A local, terminal-first QA agent. Give it a task in plain language; it drives a 
 
 Status: early development. See [the week-one plan](docs/plan-week1.md) and [the blueprint](docs/blueprint.md).
 
-## Quick start (Windows, PowerShell)
+## Quick start (Windows)
 
 Needs [uv](https://docs.astral.sh/uv/) (`winget install astral-sh.uv`). uv installs Python 3.12 for you.
 
-```powershell
+```bat
 git clone https://github.com/ParthGawli37/sentinel.git
 cd sentinel
 uv sync
 uv run sentinel doctor
 ```
 
+Later, to get the newest version: `git pull` then `uv sync`.
+
+## Try it on the built-in demo site (Windows cmd)
+
+Sentinel ships a tiny practice shop with bugs planted on purpose (a missing page, a broken search, a login message that says "undefined", a broken image). It uses Microsoft Edge, which every Windows PC has, so there is nothing else to install.
+
+1. Set your NIM key once, then open a **new** cmd window:
+
+   ```bat
+   setx NVIDIA_API_KEY "nvapi-your-key"
+   ```
+
+2. Choose the model (pick a Nemotron model whose card says it supports tool calling):
+
+   ```bat
+   uv run sentinel models list nim --contains nemotron
+   uv run sentinel models use actor nim:<model-id>
+   ```
+
+3. Start the demo site in this window and leave it running:
+
+   ```bat
+   uv run sentinel demo-site
+   ```
+
+4. In a **second** cmd window (`cd sentinel` first), run a task. Add `--headed` to watch the browser:
+
+   ```bat
+   uv run sentinel run "Explore the demo site: open every page in the header, try the product search and log in with a wrong password. Record every bug you find." -p demo-site --headed
+   ```
+
+5. Open the HTML report path printed at the end. Then review what it found:
+
+   ```bat
+   uv run sentinel findings list -p demo-site
+   uv run sentinel findings verify <finding-id> -p demo-site
+   uv run sentinel report <task-id> -p demo-site --pdf
+   uv run sentinel knowledge show -p demo-site
+   ```
+
+Run the same task again and Sentinel starts with what it learned (pages it has seen, notes it saved).
+
 `sentinel doctor` lists what your machine has and what each capability still needs.
 
-## First task
+## Test an Android app (emulator)
 
-1. Put your model key in an environment variable (never in a file in this repo). In PowerShell:
+Sentinel drives Android through ADB, which comes with Android Studio. No Appium is needed.
+
+1. Install [Android Studio](https://developer.android.com/studio). In **Device Manager**, create a virtual device (for example a Pixel with a recent Android image) and press **Play** to start it. Sentinel finds ADB in `%LOCALAPPDATA%\Android\Sdk\platform-tools` automatically.
+2. Check that Sentinel can see the emulator:
+
+   ```bat
+   uv run sentinel devices
+   ```
+
+3. Create a project for the app and point it at the package name and APK file. `local` means "a test emulator", so taps and typing don't ask each time. Use `staging` if you want to approve each action.
+
+   ```bat
+   uv run sentinel project create notes-app
+   uv run sentinel project target -p notes-app app android://com.example.notes --apk C:\path\to\app.apk --env local
+   ```
+
+4. Run a task. Sentinel installs the APK, launches the app, reads each screen (elements are `a1`, `a2`...), taps and types, watches logcat for errors and crashes, and records findings with screenshots:
+
+   ```bat
+   uv run sentinel run "Install and open the app, sign up with a test account, then log out and log in again. Record any crash or error." -p notes-app
+   ```
+
+If more than one device is connected, set `ANDROID_SERIAL` to the one to use (see `sentinel devices`). A project can have both web and Android targets.
+
+## Your own app
+
+1. Put your model key in an environment variable (never in a file in this repo):
    `setx NVIDIA_API_KEY "nvapi-..."` then open a new terminal. Groq (`GROQ_API_KEY`) and OpenRouter (`OPENROUTER_API_KEY`) work the same way; Ollama needs no key.
 2. Pick the model chain Sentinel uses. Find an ID, then set it (later IDs are fallbacks):
 
-   ```powershell
+   ```bat
    uv run sentinel models list nim --contains nemotron
    uv run sentinel models use actor nim:<model-id> groq:<model-id>
    ```
@@ -31,12 +99,12 @@ uv run sentinel doctor
    Choose a model whose card says it supports tool calling.
 3. Create a project for the app you want to test, then run a task:
 
-   ```powershell
+   ```bat
    uv run sentinel project create demo --url https://example.com --env staging
    uv run sentinel run "Check that the home page loads and has a title" -p demo
    ```
 
-Sentinel shows its plan, each step and the evidence it saved, and asks before anything the project's permissions don't already allow. Then:
+Sentinel shows its plan, each step and the evidence it saved, and asks before anything the project's permissions don't already allow (on a `staging` target, clicking and typing ask each time; add `--allow execute` to approve them for the whole task). Then:
 
 | Command | What it does |
 | --- | --- |
@@ -44,6 +112,9 @@ Sentinel shows its plan, each step and the evidence it saved, and asks before an
 | `sentinel show <task> -p demo` | Plan, steps, decisions and evidence (with SHA-256) |
 | `sentinel logs <task> -p demo` | Execution log |
 | `sentinel recover -p demo` | Mark tasks left running by a crash as interrupted |
+| `sentinel report <task> -p demo --pdf` | Rebuild the HTML report, plus a PDF |
+| `sentinel findings list/verify/reject` | Review findings; only a person marks them verified |
+| `sentinel knowledge show/note/forget -p demo` | What Sentinel remembers about the app |
 | `sentinel providers` | Which provider keys are set |
 
 Data lives in `%LOCALAPPDATA%\Sentinel` (override with `SENTINEL_HOME`), never in this repository.

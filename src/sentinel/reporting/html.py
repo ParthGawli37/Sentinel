@@ -1,0 +1,36 @@
+"""Render a TaskReport to a self-contained folder: index.html plus evidence files."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+
+from jinja2 import Environment, PackageLoader, select_autoescape
+
+from sentinel.evidence.store import EvidenceItem
+from sentinel.reporting.model import TaskReport, evidence_filename
+
+ReadBlob = Callable[[EvidenceItem], bytes]
+
+
+def _env() -> Environment:
+    env = Environment(
+        loader=PackageLoader("sentinel.reporting", "templates"),
+        autoescape=select_autoescape(["html", "j2"]),
+        trim_blocks=True,
+        lstrip_blocks=True,
+    )
+    env.filters["evfile"] = evidence_filename  # pyright: ignore[reportUnknownMemberType]
+    return env
+
+
+def render_html(report: TaskReport, out_dir: Path, read_blob: ReadBlob) -> Path:
+    """Write the report and copy (hash-checked) evidence next to it."""
+    ev_dir = out_dir / "evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    for item in report.evidence:
+        (ev_dir / evidence_filename(item)).write_bytes(read_blob(item))
+    html = _env().get_template("task_report.html.j2").render(r=report)
+    index = out_dir / "index.html"
+    index.write_text(html, encoding="utf-8")
+    return index
