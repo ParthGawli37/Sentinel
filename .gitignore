@@ -12,5 +12,5 @@ build/
 .env
 .env.*
 # Real project profiles and workspaces never go in this repo (CLAUDE.md rule 9)
-workspace/
-profiles/local/
+/workspace/
+/profiles/local/
