@@ -17,6 +17,37 @@ uv run sentinel doctor
 
 `sentinel doctor` lists what your machine has and what each capability still needs.
 
+## First task
+
+1. Put your model key in an environment variable (never in a file in this repo). In PowerShell:
+   `setx NVIDIA_API_KEY "nvapi-..."` then open a new terminal. Groq (`GROQ_API_KEY`) and OpenRouter (`OPENROUTER_API_KEY`) work the same way; Ollama needs no key.
+2. Pick the model chain Sentinel uses. Find an ID, then set it (later IDs are fallbacks):
+
+   ```powershell
+   uv run sentinel models list nim --contains nemotron
+   uv run sentinel models use actor nim:<model-id> groq:<model-id>
+   ```
+
+   Choose a model whose card says it supports tool calling.
+3. Create a project for the app you want to test, then run a task:
+
+   ```powershell
+   uv run sentinel project create demo --url https://example.com --env staging
+   uv run sentinel run "Check that the home page loads and has a title" -p demo
+   ```
+
+Sentinel shows its plan, each step and the evidence it saved, and asks before anything the project's permissions don't already allow. Then:
+
+| Command | What it does |
+| --- | --- |
+| `sentinel status -p demo` | Recent tasks |
+| `sentinel show <task> -p demo` | Plan, steps, decisions and evidence (with SHA-256) |
+| `sentinel logs <task> -p demo` | Execution log |
+| `sentinel recover -p demo` | Mark tasks left running by a crash as interrupted |
+| `sentinel providers` | Which provider keys are set |
+
+Data lives in `%LOCALAPPDATA%\Sentinel` (override with `SENTINEL_HOME`), never in this repository.
+
 ## Development
 
 ```powershell

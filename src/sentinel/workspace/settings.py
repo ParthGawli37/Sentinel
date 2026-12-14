@@ -1,0 +1,27 @@
+"""Machine-wide settings: which provider/model routes serve each role (ADR-005)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+ROLES = ("planner", "actor")
+
+
+class Settings(BaseModel):
+    roles: dict[str, list[str]] = Field(default_factory=dict[str, list[str]])
+
+
+class SettingsStore:
+    def __init__(self, home: Path) -> None:
+        self._path = home / "settings.json"
+
+    def load(self) -> Settings:
+        if not self._path.exists():
+            return Settings()
+        return Settings.model_validate_json(self._path.read_text("utf-8"))
+
+    def save(self, settings: Settings) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._path.write_text(settings.model_dump_json(indent=2), encoding="utf-8")

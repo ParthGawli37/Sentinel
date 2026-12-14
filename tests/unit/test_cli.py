@@ -1,18 +1,103 @@
+from pathlib import Path
+
+import pytest
 from typer.testing import CliRunner
 
 from sentinel import __version__
-from sentinel.interfaces.cli.app import app
+from sentinel.adapters.api.http import HttpAdapter
+from sentinel.interfaces.cli import app as cli
+from sentinel.llm import FakeLLM, LLMClient
+from sentinel.llm.fake import call
+from sentinel.ports import ProgressSink
+from sentinel.services import Services, TaskService, build_services
+from sentinel.tools import finish_tool, http_get_tool
 
 runner = CliRunner()
 
 
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("SENTINEL_HOME", str(tmp_path))
+    for key in ("NVIDIA_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    return tmp_path
+
+
+def _with_fake(
+    monkeypatch: pytest.MonkeyPatch, home: Path, http: HttpAdapter, llm: FakeLLM
+) -> None:
+    base = build_services(home, {})
+
+    def factory(_sink: ProgressSink) -> LLMClient:
+        return llm
+
+    tasks = TaskService(home, llm=factory, tools=lambda: [http_get_tool(http), finish_tool()])
+    services = Services(home=home, projects=base.projects, providers=base.providers, tasks=tasks)
+    monkeypatch.setattr(cli, "_services", lambda: services)
+
+
 def test_version() -> None:
-    result = runner.invoke(app, ["version"])
-    assert result.exit_code == 0
-    assert __version__ in result.output
+    result = runner.invoke(cli.app, ["version"])
+    assert result.exit_code == 0 and __version__ in result.output
 
 
 def test_doctor_renders_a_table() -> None:
-    result = runner.invoke(app, ["doctor"])
-    assert "Python" in result.output
-    assert result.exit_code in (0, 1)
+    result = runner.invoke(cli.app, ["doctor"])
+    assert "Python" in result.output and result.exit_code in (0, 1)
+
+
+def test_project_and_model_commands(home: Path) -> None:
+    ok = runner.invoke(cli.app, ["project", "create", "shop", "--url", "https://shop.test"])
+    assert ok.exit_code == 0, ok.output
+    dup = runner.invoke(cli.app, ["project", "create", "shop"])
+    assert dup.exit_code == 2 and "already exists" in dup.output
+    t = runner.invoke(cli.app, ["project", "target", "-p", "shop", "api", "https://api.shop.test"])
+    assert t.exit_code == 0
+    assert runner.invoke(cli.app, ["project", "target", "-p", "x", "a", "https://a"]).exit_code == 2
+    listing = runner.invoke(cli.app, ["project", "list"])
+    assert "shop.test" in listing.output
+    assert "missing" in runner.invoke(cli.app, ["providers"]).output
+    assert runner.invoke(cli.app, ["models", "use", "actor", "nim:m1", "groq:m2"]).exit_code == 0
+    assert "nim:m1 -> groq:m2" in runner.invoke(cli.app, ["models", "show"]).output
+    assert runner.invoke(cli.app, ["models", "use", "actor", "bad"]).exit_code == 2
+    assert runner.invoke(cli.app, ["models", "list", "groq"]).exit_code == 2
+    no_key = runner.invoke(cli.app, ["run", "hello", "-p", "shop"])
+    assert no_key.exit_code == 2 and "NVIDIA_API_KEY" in no_key.output
+
+
+def test_run_status_show_logs_recover(
+    home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
+    llm = FakeLLM(
+        [
+            "1. open home",
+            call("http_get", url="https://demo.test/"),
+            call("http_get", url="https://other.test/"),
+            call("finish", summary="Home works.", passed=True),
+        ]
+    )
+    _with_fake(monkeypatch, home, http, llm)
+    result = runner.invoke(cli.app, ["run", "check home", "-p", "demo"], input="n\n")
+    assert result.exit_code == 0, result.output
+    assert "Plan" in result.output and "Approval needed" in result.output
+    assert "DONE PASSED" in result.output
+    task_id = result.output.split("task ")[-1].split(")")[0]
+
+    assert task_id in runner.invoke(cli.app, ["status", "-p", "demo"]).output
+    shown = runner.invoke(cli.app, ["show", task_id, "-p", "demo"])
+    assert "http_response" in shown.output and "Home works." in shown.output
+    assert "step.finished" in runner.invoke(cli.app, ["logs", task_id, "-p", "demo"]).output
+    assert "Nothing to recover" in runner.invoke(cli.app, ["recover", "-p", "demo"]).output
+    for cmd in (["status"], ["show", "x"], ["logs", "x"], ["recover"]):
+        assert runner.invoke(cli.app, [*cmd, "-p", "nope"]).exit_code == 2
+
+
+def test_run_failure_and_no_input(
+    home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
+    llm = FakeLLM(["plan", call("http_get", url="https://other.test/"), ""])
+    _with_fake(monkeypatch, home, http, llm)
+    result = runner.invoke(cli.app, ["run", "x", "-p", "demo", "--no-input"])
+    assert result.exit_code == 1 and "non-interactive" in result.output

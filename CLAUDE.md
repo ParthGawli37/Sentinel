@@ -4,7 +4,7 @@ Universal, locally run, terminal-first AI agent for computer use, QA automation,
 
 ## Status
 
-- Building the one-week demo slice (`docs/plan-week1.md`, ADR-006). Day 1 (foundations) in progress.
+- Building the one-week demo slice (`docs/plan-week1.md`, ADR-006). Day 1 merged; day 2 (agent core) in review.
 - Accepted: ADR-001 to ADR-009. Decision 8 (TickBoxes staging as a live target) is still open: use the fixture app until Parth confirms.
 - Do not start a new step or phase until Parth explicitly approves it.
 
@@ -29,7 +29,7 @@ Universal, locally run, terminal-first AI agent for computer use, QA automation,
 
 ## Stack
 
-Windows 10/11 first. Python 3.12, uv, Typer + Rich, Pydantic v2, SQLAlchemy 2 + Alembic on SQLite, openai SDK + httpx, Playwright (primary web), Selenium (existing frameworks only), ADB + Appium (Phase 4), pywinauto (Phase 5), Jinja2 + Chromium print for HTML/PDF, openpyxl, keyring, tree-sitter, sqlglot. See blueprint section 12 before adding any dependency.
+Windows 10/11 first. Python 3.12, uv, Typer + Rich, Pydantic v2, SQLAlchemy 2 + Alembic on SQLite, openai SDK + httpx2 (the SDK's own HTTP stack), Playwright (primary web), Selenium (existing frameworks only), ADB + Appium (Phase 4), pywinauto (Phase 5), Jinja2 + Chromium print for HTML/PDF, openpyxl, keyring, tree-sitter, sqlglot. See blueprint section 12 before adding any dependency.
 
 ## Quality gates (every change)
 
