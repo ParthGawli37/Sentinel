@@ -28,6 +28,8 @@ def test_no_device_and_no_adb(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(AdbError, match="No Android device"):
         client.screen()
     monkeypatch.setattr("shutil.which", lambda _n: None)
+    for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT", "LOCALAPPDATA"):
+        monkeypatch.delenv(var, raising=False)  # CI runners ship an Android SDK
     with pytest.raises(AdbError, match="ADB not found"):
         AdbClient(run=FakeAdb()).devices()
 
