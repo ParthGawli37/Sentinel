@@ -59,6 +59,32 @@ Run the same task again and Sentinel starts with what it learned (pages it has s
 
 `sentinel doctor` lists what your machine has and what each capability still needs.
 
+## Test an Android app (emulator)
+
+Sentinel drives Android through ADB, which comes with Android Studio. No Appium is needed.
+
+1. Install [Android Studio](https://developer.android.com/studio). In **Device Manager**, create a virtual device (for example a Pixel with a recent Android image) and press **Play** to start it. Sentinel finds ADB in `%LOCALAPPDATA%\Android\Sdk\platform-tools` automatically.
+2. Check that Sentinel can see the emulator:
+
+   ```bat
+   uv run sentinel devices
+   ```
+
+3. Create a project for the app and point it at the package name and APK file. `local` means "a test emulator", so taps and typing don't ask each time. Use `staging` if you want to approve each action.
+
+   ```bat
+   uv run sentinel project create notes-app
+   uv run sentinel project target -p notes-app app android://com.example.notes --apk C:\path\to\app.apk --env local
+   ```
+
+4. Run a task. Sentinel installs the APK, launches the app, reads each screen (elements are `a1`, `a2`...), taps and types, watches logcat for errors and crashes, and records findings with screenshots:
+
+   ```bat
+   uv run sentinel run "Install and open the app, sign up with a test account, then log out and log in again. Record any crash or error." -p notes-app
+   ```
+
+If more than one device is connected, set `ANDROID_SERIAL` to the one to use (see `sentinel devices`). A project can have both web and Android targets.
+
 ## Your own app
 
 1. Put your model key in an environment variable (never in a file in this repo):

@@ -13,6 +13,8 @@ from importlib.util import find_spec
 
 from pydantic import BaseModel
 
+from sentinel.adapters.android.adb import find_adb
+
 MIN_PYTHON = (3, 12)
 OLLAMA_URL = "http://127.0.0.1:11434/api/version"
 
@@ -45,6 +47,13 @@ Which = Callable[[str], str | None]
 Runner = Callable[[Sequence[str]], str | None]
 HttpGet = Callable[[str], bool]
 ModuleCheck = Callable[[str], bool]
+
+
+def _which(name: str) -> str | None:
+    """PATH lookup; ADB is also found in the Android SDK folders."""
+    if name == "adb":
+        return find_adb()
+    return shutil.which(name)
 
 
 def _run(cmd: Sequence[str]) -> str | None:
@@ -98,7 +107,7 @@ class DoctorService:
     def __init__(
         self,
         *,
-        which: Which = shutil.which,
+        which: Which = _which,
         run: Runner = _run,
         http_ok: HttpGet = _http_ok,
         has_module: ModuleCheck = _has_module,

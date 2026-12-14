@@ -172,6 +172,13 @@ def _classifier(project: Project) -> Callable[[str], EnvClass]:
     def classify(target: str) -> EnvClass:
         if target.startswith(("http://", "https://")):
             return project.profile.env_for(target)
+        if target == "android://device":
+            # Before an app is in the foreground, a device action takes the class of the
+            # project's first Android target (the device is attached for that app).
+            apps = [t for t in project.profile.targets if t.url.startswith("android://")]
+            return apps[0].env if apps else EnvClass.UNCLASSIFIED
+        if target.startswith("android://"):
+            return project.profile.env_for(target)
         if target.startswith("sentinel:"):
             return EnvClass.LOCAL
         return EnvClass.UNCLASSIFIED

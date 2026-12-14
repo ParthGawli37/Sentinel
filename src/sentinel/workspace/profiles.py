@@ -21,6 +21,7 @@ class Target(BaseModel):
     name: str
     url: str
     env: EnvClass
+    apk: str | None = None  # Android targets (url android://<package>): APK to install
 
     def matches(self, url: str) -> bool:
         mine, theirs = urlsplit(self.url), urlsplit(url)

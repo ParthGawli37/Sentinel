@@ -43,6 +43,7 @@ def _with_fake(
         findings=base.findings,
         knowledge=base.knowledge,
         demo=base.demo,
+        devices=base.devices,
     )
     monkeypatch.setattr(cli, "_services", lambda headless=True: services)
 

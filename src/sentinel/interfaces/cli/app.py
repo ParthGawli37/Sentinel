@@ -91,10 +91,11 @@ def project_target(
     name: str,
     url: str,
     env: Annotated[EnvClass, typer.Option(help="Environment class.")] = EnvClass.STAGING,
+    apk: Annotated[str | None, typer.Option(help="APK file for an android:// target.")] = None,
 ) -> None:
-    """Add or replace a target URL on a project."""
+    """Add or replace a target: a web URL, or android://<package> with --apk."""
     try:
-        _services().projects.add_target(project, name=name, url=url, env=env)
+        _services().projects.add_target(project, name=name, url=url, env=env, apk=apk)
     except SentinelError as exc:
         raise _fail(exc) from exc
     console.print(f"Target [bold]{name}[/] -> {url} ({env.value})")
@@ -357,6 +358,21 @@ def knowledge_forget(project: ProjectOpt) -> None:
     except SentinelError as exc:
         raise _fail(exc) from exc
     console.print("Forgotten.")
+
+
+@app.command()
+def devices() -> None:
+    """List Android devices and emulators that ADB can see."""
+    try:
+        found = _services().devices.list()
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    if not found:
+        console.print("No devices. Start an emulator in Android Studio (Device Manager).")
+    table = Table("Serial", "State", "Model", "Emulator")
+    for d in found:
+        table.add_row(d.serial, d.state, d.model, "yes" if d.emulator else "no")
+    console.print(table)
 
 
 @app.command("demo-site")

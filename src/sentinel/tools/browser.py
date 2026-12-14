@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field, HttpUrl
 
 from sentinel.adapters.browser.playwright_adapter import BrowserSession, PageState
 from sentinel.policy.engine import Permission
-from sentinel.reporting.findings import FindingStore, Severity
+from sentinel.tools.common import ScreenTracker
 from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
 from sentinel.workspace.knowledge import KnowledgeStore
 
@@ -32,26 +32,14 @@ class NoArgs(BaseModel):
     pass
 
 
-class FindingArgs(BaseModel):
-    title: str = Field(description="Short title of the problem.")
-    severity: Severity
-    description: str = Field(description="What is wrong and how to reproduce it.")
-    expected: str
-    actual: str
-    evidence_ids: list[str] = Field(
-        default_factory=list[str],
-        description="Evidence IDs (from earlier observations) that show the problem.",
-    )
-
-
-class NoteArgs(BaseModel):
-    text: str = Field(description="A fact about this app worth remembering for next time.")
-
-
 def browser_tools(
-    session: BrowserSession, knowledge: KnowledgeStore, findings: FindingStore
+    session: BrowserSession, knowledge: KnowledgeStore, screen: ScreenTracker
 ) -> list[ToolSpec]:
+    def capture() -> tuple[str, bytes]:
+        return session.current_url, session.screenshot()
+
     def page_output(state: PageState, ctx: ToolContext, note: str) -> ToolOutput:
+        screen.capture = capture
         knowledge.record_page(
             url=state.url,
             title=state.title,
@@ -88,37 +76,6 @@ def browser_tools(
 
     def read(_a: NoArgs, ctx: ToolContext) -> ToolOutput:
         return page_output(session.read(), ctx, "read")
-
-    def record(a: FindingArgs, ctx: ToolContext) -> ToolOutput:
-        url = session.current_url
-        artifacts = (
-            [Artifact("screenshot", "image/png", session.screenshot(), f"finding: {a.title}")]
-            if url
-            else []
-        )
-
-        def link(ids: list[str]) -> None:
-            cited = [i for i in a.evidence_ids if i.startswith("ev_")]
-            findings.add(
-                task_id=ctx.task_id,
-                title=a.title,
-                severity=a.severity,
-                description=a.description,
-                expected=a.expected,
-                actual=a.actual,
-                url=url,
-                evidence_ids=[*ids[1:], *cited] or ids,
-            )
-
-        return ToolOutput(
-            observation=f"Finding recorded (unverified): {a.title}",
-            artifacts=artifacts,
-            on_stored=link,
-        )
-
-    def remember(a: NoteArgs, _ctx: ToolContext) -> ToolOutput:
-        knowledge.add_note(a.text, source="agent")
-        return ToolOutput(observation="Noted for future runs.")
 
     def here(_a: object) -> str:
         return session.current_url or "sentinel:browser"
@@ -164,22 +121,5 @@ def browser_tools(
             Permission.READ,
             here,
             read,
-        ),
-        ToolSpec(
-            "record_finding",
-            "Record a bug or problem you observed, citing evidence IDs. A screenshot of the "
-            "current page is attached automatically. Findings start as unverified.",
-            FindingArgs,
-            Permission.OBSERVE,
-            lambda _a: "sentinel:findings",
-            record,
-        ),
-        ToolSpec(
-            "remember",
-            "Save a short fact about this app (navigation, test data, quirks) for future runs.",
-            NoteArgs,
-            Permission.OBSERVE,
-            lambda _a: "sentinel:knowledge",
-            remember,
         ),
     ]

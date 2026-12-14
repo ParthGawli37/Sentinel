@@ -49,3 +49,22 @@ def test_router_without_any_key(tmp_path: Path) -> None:
         s.providers.router("actor")
     with pytest.raises(ConfigError, match="Set GROQ_API_KEY"):
         s.providers.list_models("groq")
+
+
+def test_device_service_and_android_toolkit(tmp_path: Path) -> None:
+    from sentinel.adapters.android import AdbClient
+    from sentinel.services import DeviceService
+    from tests.android.fake_adb import FakeAdb
+
+    assert DeviceService(AdbClient(adb="adb", run=FakeAdb())).list()[0].serial == "emulator-5554"
+    s = build_services(tmp_path, {})
+    s.projects.create("mob")
+    s.projects.add_target("mob", name="app", url="android://com.x", env=EnvClass.LOCAL)
+    from sentinel.workspace import ProjectStore
+
+    project = ProjectStore(tmp_path).open("mob")
+    kit = s.tasks._tools(project)  # type: ignore[attr-defined]
+    names = [t.name for t in kit.specs]
+    assert names[0] == "android_install" and "browser_open" in names
+    kit.close()
+    project.close()

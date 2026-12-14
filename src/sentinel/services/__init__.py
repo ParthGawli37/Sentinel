@@ -1,6 +1,7 @@
 """Application services: the only API an interface may call (ADR-001)."""
 
 from sentinel.services.demo import DemoService
+from sentinel.services.devices import DeviceService
 from sentinel.services.doctor import Check, CheckStatus, DoctorReport, DoctorService
 from sentinel.services.factory import Services, build_services
 from sentinel.services.knowledge import Knowledge, KnowledgeService
@@ -13,6 +14,7 @@ __all__ = [
     "Check",
     "CheckStatus",
     "DemoService",
+    "DeviceService",
     "DoctorReport",
     "DoctorService",
     "FindingsService",
