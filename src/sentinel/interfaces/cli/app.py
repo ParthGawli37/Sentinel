@@ -859,18 +859,20 @@ LOGO = r"""
       ██ ██      ██  ██ ██    ██    ██ ██  ██ ██ ██      ██
  ███████ ███████ ██   ████    ██    ██ ██   ████ ███████ ███████"""
 
-# Sentinel's own guardian face (an original drawing): a round helmet, a visor band
-# with two glowing eyes ({eye} marks them) and a grille for a mouth.
+# Sentinel's own guardian face (an original drawing): an armored faceplate with a
+# heavy brow, two glowing slit eyes ({eye} marks them) and a grille for a mouth.
 FACE = r"""
-     ▄▄▄███████▄▄▄
-  ▄██▀▀    █    ▀▀██▄
- ██    ▄▄▄▄█▄▄▄▄    ██
-██  ▄█▀▀▀▀▀▀▀▀▀▀▀█▄  ██
-██  █  {eye}   {eye}  █  ██
-██  ▀█▄▄▄▄▄▄▄▄▄▄▄█▀  ██
- ██   ▐█ █ █ █ █▌   ██
-  ▀██▄ ▀▀▀▀▀▀▀▀▀ ▄██▀
-     ▀▀▀█████▀▀▀"""
+     ▄▄▄█████████▄▄▄
+   ▄██▀▀▀▀▀▀▀▀▀▀▀▀▀██▄
+  ██  ▄▄▄▄▄▄▄▄▄▄▄▄▄  ██
+██  ██▀▀▀▄▄▄▄▄▄▄▀▀▀██  ██
+██  ██ {eye}▀▀▀{eye} ██  ██
+██  ██      █      ██  ██
+██  ▀█▄    ▐█▌    ▄█▀  ██
+ ██   █▄ ▐▌▌▌▌▌▌ ▄█   ██
+  ▀█▄  ▀▀▄▄▄▄▄▄▄▀▀  ▄█▀
+     ▀▀▀▄▄▄▄▄▄▄▄▄▀▀▀"""
+EYE = "▄▄▄▄"
 
 GUIDE = (
     "[bold]Paste a site URL[/], type a [cyan]number[/] to pick "
@@ -882,14 +884,14 @@ GUIDE = (
 
 def _logo() -> None:
     """The guardian face beside the word SENTINEL; above it in a narrow window."""
-    eye = "[bold #e6ffb3]███[/][#00c853]"
+    eye = f"[bold #e6ffb3]{EYE}[/][#00c853]"
     face = [f"[#00c853]{f.replace('{eye}', eye)}[/]" for f in FACE.strip("\n").splitlines()]
     colours = ["#87ff5f", "#5fff5f", "#00e676", "#00c853", "#00a844"]
     word = [
         f"[bold {c}]{line}[/]"
         for line, c in zip(LOGO.strip("\n").splitlines(), colours, strict=False)
     ]
-    plain = FACE.strip("\n").replace("{eye}", "███").splitlines()
+    plain = FACE.strip("\n").replace("{eye}", EYE).splitlines()
     width = max(len(p) for p in plain) + 2
     if console.width >= width + 4 + max(len(w) for w in LOGO.strip("\n").splitlines()):
         top = (len(face) - len(word)) // 2
@@ -900,7 +902,7 @@ def _logo() -> None:
             console.print(f"{line}{pad}  {right}", highlight=False)
         return
     for line in face:
-        console.print(" " * 21 + line, highlight=False)
+        console.print(" " * 20 + line, highlight=False)
     for line in word:
         console.print(line, highlight=False)
 

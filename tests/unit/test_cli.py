@@ -324,5 +324,5 @@ def test_logo_face_beside_the_word_or_above_it(monkeypatch: pytest.MonkeyPatch) 
         monkeypatch.setattr(cli, "console", out)
         cli._logo()  # type: ignore[attr-defined]
         lines = out.export_text().splitlines()
-        assert len(lines) == (9 if beside else 14)
-        assert ("███   ███" in lines[4]) and (("██████" in lines[2]) is beside)
+        assert len(lines) == (10 if beside else 15)
+        assert "▄▄▄▄▀▀▀▄▄▄▄" in lines[4] and (("██████" in lines[2]) is beside)
