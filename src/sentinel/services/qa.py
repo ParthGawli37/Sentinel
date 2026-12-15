@@ -27,7 +27,7 @@ from sentinel.history.cases import (
     TestCase,
 )
 from sentinel.history.store import HistoryStore, TaskStatus
-from sentinel.policy.engine import Permission
+from sentinel.policy.engine import EnvClass, Permission
 from sentinel.ports.contracts import (
     ApprovalDecision,
     ApprovalPort,
@@ -37,7 +37,7 @@ from sentinel.ports.contracts import (
 )
 from sentinel.reporting.findings import Finding, FindingStore, Verification
 from sentinel.reporting.html import render_qa
-from sentinel.reporting.qa import QaReport, build_qa_report, write_excel
+from sentinel.reporting.qa import QaReport, build_qa_report, write_excel, write_word
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services.tasks import TaskService
 from sentinel.tools.contract import ToolSpec
@@ -46,13 +46,17 @@ from sentinel.workspace.profiles import Project, ProjectStore
 
 DESIGN_PROMPT = """QA design for this area: {area}
 
-1. Explore the pages for this area with the browser tools (open, read, look at forms).
-   Do not submit real data. Use `remember` for facts that help later.
-2. Save between 3 and {max_cases} test cases with `save_test_case`: the main happy path,
-   validation and negative cases, edge cases, and anything that already looks broken.
-   Write each step so a person could follow it: page, field label, exact value.
-3. Do not execute the cases now. If you see an obvious bug while exploring, record it.
-4. Call `finish` with a one-line summary listing the case titles."""
+1. Explore just enough to understand the area: open its pages, read forms and
+   messages. You may log in with test accounts the site shows. Do not submit real data,
+   and do not run full test flows now. Use `remember` for facts that help later.
+2. Plan the test scenarios first: the user goals and risks in this area, for example
+   "Login", "Checkout form validation", "Cart totals".
+3. Save between 3 and {max_cases} test cases with `save_test_case`, each with its
+   `scenario`: the main happy path, validation and negative cases, edge cases, and
+   anything that already looks broken. Write each step so a person could follow it:
+   page, field label, exact value. Give `steps` as a list.
+4. Do not execute the cases now. If you see an obvious bug while exploring, record it.
+5. Call `finish` with the scenarios you planned, one per line."""
 
 EXECUTE_SUFFIX = """
 
@@ -66,6 +70,7 @@ class DesignResult(BaseModel):
     task_id: str
     status: TaskStatus
     cases: list[TestCase]
+    plan: str = ""  # the scenarios, as the agent summarised them
 
 
 class CaseRunView(BaseModel):
@@ -116,14 +121,16 @@ class QAService:
             DESIGN_PROMPT.format(area=area, max_cases=max_cases),
             approvals=approvals,
             sink=sink,
-            grants=grants,
+            grants=self.run_grants(project_name, grants),
             cancel=cancel,
             max_steps=max_steps,
             extra_tools=extra,
             report=False,
         )
         new = [c for c in self.cases(project_name) if c.id not in before]
-        return DesignResult(task_id=result.task_id, status=result.status, cases=new)
+        return DesignResult(
+            task_id=result.task_id, status=result.status, cases=new, plan=result.summary
+        )
 
     def full(
         self,
@@ -161,7 +168,7 @@ class QAService:
         if not auto:
             answer = approvals.request(
                 ApprovalRequest(
-                    action="approve and run the new test cases",
+                    action="approve and run the new test cases (clicking and typing allowed)",
                     target=", ".join(ids),
                     permission="review",
                     reason="cases run only after a person approves them",
@@ -179,6 +186,18 @@ class QAService:
             cancel=cancel,
         )
         return design, run
+
+    def run_grants(self, project_name: str, grants: Iterable[Permission] = ()) -> list[Permission]:
+        """Grants for QA work the person already chose to run (ADR-014): clicking and typing
+        on test and local sites without asking per step. Production stays look-only."""
+        out = list(grants)
+
+        def production(p: Project) -> bool:
+            return any(t.env is EnvClass.PRODUCTION for t in p.profile.targets)
+
+        if Permission.EXECUTE not in out and not self._with(project_name, production):
+            out.append(Permission.EXECUTE)
+        return out
 
     # -- case management -----------------------------------------------------------
     def cases(
@@ -238,7 +257,7 @@ class QAService:
                 "with `sentinel cases list`, then `sentinel cases approve all`."
             )
         cancel = cancel or CancellationToken()
-        grants = list(grants)
+        grants = self.run_grants(project_name, grants)
         batch = new_id("qa")
         views: list[CaseRunView] = []
         for i, case in enumerate(selected, 1):
@@ -418,12 +437,21 @@ class QAService:
         excel = write_excel(out / "cases.xlsx", cases, report)
         return str(index), str(excel)
 
-    def export_cases(self, project_name: str) -> str:
-        def build(p: Project) -> tuple[list[TestCase], Path]:
-            return CaseStore(p.db).list(), p.root / "reports" / "cases.xlsx"
+    def export_cases(self, project_name: str, fmt: str = "excel") -> str:
+        """All test cases as an Excel workbook or a Word test case specification."""
+        kind = fmt.lower().strip()
+        if kind not in ("excel", "xlsx", "word", "docx"):
+            raise ConfigError("Export as excel or word.")
 
-        cases, path = self._with(project_name, build)
-        return str(write_excel(path, cases))
+        def build(p: Project) -> tuple[list[TestCase], Path, str]:
+            return CaseStore(p.db).list(), p.root / "reports", p.profile.name
+
+        cases, folder, name = self._with(project_name, build)
+        if not cases:
+            raise NotFoundError("No test cases yet. Design some first.")
+        if kind in ("word", "docx"):
+            return str(write_word(folder / "test-cases.docx", cases, name))
+        return str(write_excel(folder / "cases.xlsx", cases))
 
     def _with[T](self, project_name: str, fn: Callable[[Project], T]) -> T:
         project = self._projects.open(project_name)

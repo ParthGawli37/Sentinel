@@ -868,7 +868,7 @@ GUIDE = (
 
 
 def _logo() -> None:
-    colours = ["#00d7ff", "#00afff", "#0087ff", "#005fff", "#5f5fff"]
+    colours = ["#87ff5f", "#5fff5f", "#00e676", "#00c853", "#00a844"]
     for line, colour in zip(LOGO.strip("\n").splitlines(), colours, strict=False):
         console.print(f"[bold {colour}]{line}[/]", highlight=False)
 
@@ -884,7 +884,7 @@ def _home_screen(services: Services) -> None:
         f"[dim]v{__version__} · QA agent for web and Android · everything stays on this PC[/]\n"
         f"  models  actor {actor}  ·  planner {planner}\n  keys    {keys}"
     )
-    console.print(Panel(GUIDE, expand=False, border_style="blue"))
+    console.print(Panel(GUIDE, expand=False, border_style="green"))
 
 
 def _setup(services: Services) -> Services:

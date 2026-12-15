@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from sentinel.history.cases import CaseStore, Priority, RunStatus
 from sentinel.policy.engine import Permission
@@ -13,6 +14,9 @@ from sentinel.tools.contract import ToolContext, ToolOutput, ToolSpec
 
 
 class CaseArgs(BaseModel):
+    scenario: str = Field(
+        default="", description="The test scenario this case belongs to, e.g. 'Checkout form'."
+    )
     title: str = Field(description="What the case checks, e.g. 'Wrong password shows an error'.")
     priority: Priority = Field(
         description="high for core flows and money/security, else medium/low."
@@ -21,6 +25,15 @@ class CaseArgs(BaseModel):
     expected: str = Field(description="The observable expected result.")
     preconditions: str = Field(default="", description="State needed before step 1.")
     data: str = Field(default="", description="Test data to use. Test data only, never real data.")
+
+    @field_validator("steps", mode="before")
+    @classmethod
+    def _split_steps(cls, value: object) -> object:
+        """Models often send the steps as one numbered block of text: split it."""
+        if isinstance(value, str):
+            lines = [re.sub(r"^\s*(?:\d+[.)]|[-*])\s*", "", ln) for ln in value.splitlines()]
+            return [ln.strip() for ln in lines if ln.strip()]
+        return value
 
 
 class ResultArgs(BaseModel):
@@ -43,6 +56,7 @@ def design_tools(cases: CaseStore, area: str) -> list[ToolSpec]:
             preconditions=a.preconditions,
             data=a.data,
             source_task=ctx.task_id,
+            scenario=a.scenario,
         )
         return ToolOutput(observation=f"Saved {case.id} (draft): {case.title}")
 

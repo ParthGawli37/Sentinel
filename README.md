@@ -161,6 +161,7 @@ uv run sentinel qa run -p demo-site
 
 Or all at once, with one approval prompt after the cases are written: `uv run sentinel qa full "login and search" -p demo-site` (`--auto` skips the prompt).
 
+- In the chat, `/qa AREA` plans the scenarios and writes the cases, then offers: run them all (one yes for the whole run), save them as Excel, or save them as a Word document. On test and local sites, a run you started clicks and types without asking per step; live (production) sites stay look-only. When a prompt does appear, answer `a` to allow the same kind of action on that site for the rest of the session.
 - Each failed case is **re-checked without the model**: Sentinel repeats the same clicks and typing and looks for the same error. If it shows again the finding becomes **verified**; if not, the case is marked *not reproduced* (likely flaky).
 - The QA report (`reports\qa_...\index.html`) shows pass rate, results by priority and each case with links to its run, plus `cases.xlsx` for Excel.
 - `sentinel cases edit TC-02 --priority low`, `cases retire`, `cases export`, `qa report`, and `qa recheck fd_x` (re-check any finding).

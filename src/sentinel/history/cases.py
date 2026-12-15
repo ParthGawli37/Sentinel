@@ -55,6 +55,7 @@ class TestCase(BaseModel):
     seq: int
     title: str
     area: str
+    scenario: str = ""  # the test scenario this case belongs to
     priority: Priority
     preconditions: str = ""
     steps: list[str] = Field(default_factory=list[str])
@@ -113,6 +114,7 @@ class CaseStore:
         preconditions: str = "",
         data: str = "",
         source_task: str = "",
+        scenario: str = "",
     ) -> TestCase:
         rows = self._db.query("SELECT COALESCE(MAX(seq), 0) AS n FROM test_cases")
         seq = int(rows[0]["n"]) + 1
@@ -122,6 +124,7 @@ class CaseStore:
             seq=seq,
             title=title,
             area=area,
+            scenario=scenario,
             priority=priority,
             preconditions=preconditions,
             steps=steps,
@@ -133,12 +136,12 @@ class CaseStore:
             updated_at=now,
         )
         self._db.execute(
-            "INSERT INTO test_cases (id, seq, title, area, priority, preconditions, steps,"
-            " expected, data, status, source_task, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO test_cases (id, seq, title, area, scenario, priority, preconditions,"
+            " steps, expected, data, status, source_task, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                case.id, seq, title, area, priority.value, preconditions, json.dumps(steps),
-                expected, data, case.status.value, source_task, now, now,
+                case.id, seq, title, area, scenario, priority.value, preconditions,
+                json.dumps(steps), expected, data, case.status.value, source_task, now, now,
             ),
         )  # fmt: skip
         return case

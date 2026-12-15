@@ -61,7 +61,7 @@ Nothing runs until the person confirms, so propose freely.
 "options" are 2 to 4 next steps you suggest, best first:
 {{"label": "short text", "command": "/run ...", "recommended": true}}. Allowed commands:
 /run INSTRUCTION, /qa AREA, /recheck FINDING_ID, /findings, /cases, /status, /report,
-/summary, /runcases, /approve all. Mark only your best option recommended.
+/summary, /runall, /export excel, /export word. Mark only your best option recommended.
 
 Project: {project}
 Targets:
@@ -108,10 +108,12 @@ Commands:
   /report [TASK]      build a run report (default: the latest run)
   /summary            project summary page
   /cases              test cases
+  /runall             approve the new draft cases and run them (one yes)
+  /export excel|word  save the test cases as an Excel or Word file
   /approve IDS|all    approve test cases
   /runcases           run approved test cases
   /run TEXT           run a task now
-  /qa AREA            full QA workflow for an area
+  /qa AREA            plan scenarios and write test cases for an area
   /recheck ID         replay a finding's run without the model
   /schedule MIN TEXT  run TEXT every MIN minutes (needs `sentinel watch`)
   /suggest            ask Sentinel what to test next
@@ -130,7 +132,9 @@ ALLOWED_OPTION_COMMANDS = (
     "/report ",
     "/summary ",
     "/runcases ",
+    "/runall ",
     "/approve ",
+    "/export ",
 )
 _URL = re.compile(r"^(?:url\s*[:=]?\s*)?(https?://\S+)$", re.IGNORECASE)
 _JSON = re.compile(r"\{.*\}", re.DOTALL)
@@ -400,7 +404,7 @@ class ChatService:
     ) -> ChatReply:
         what = {
             "task": ("run this task", intent.instruction),
-            "qa": ("design test cases (then you approve them) for", intent.area),
+            "qa": ("plan scenarios and write test cases for", intent.area),
             "recheck": ("re-check this finding without the model", intent.finding),
         }[intent.type]
         if not what[1].strip():
@@ -436,7 +440,7 @@ class ChatService:
             text=f"New site: {url}\nWhat kind of site is it? This sets what I may do there.",
             options=[
                 ChatOption(
-                    label="Test or staging site: I ask before clicking and typing",
+                    label="Test or staging site: I click and type only in runs you start",
                     command=f"/site staging {url}",
                     recommended=True,
                 ),
@@ -546,7 +550,7 @@ class ChatService:
             instruction,
             approvals=approvals,
             sink=sink,
-            grants=grants,
+            grants=self._qa.run_grants(session.project, grants),
             cancel=cancel,
         )
         verdict = {True: "passed", False: "failed", None: r.status.value}[r.passed]
@@ -585,22 +589,42 @@ class ChatService:
         grants: list[Permission],
         cancel: CancellationToken | None,
     ) -> ChatReply:
-        design, run = self._qa.full(
+        """Plan scenarios and write cases; running them is a separate, single choice."""
+        design = self._qa.design(
             session.project, area, approvals=approvals, sink=sink, grants=grants, cancel=cancel
         )
-        cases = "\n".join(f"  {c.id} [{c.priority.value}] {c.title}" for c in design.cases)
-        if run is None:
+        if not design.cases:
             return ChatReply(
                 kind="qa",
                 ran=True,
                 task_id=design.task_id,
-                text=f"{len(design.cases)} draft case(s):\n{cases}\nNot run yet.",
-                options=[
-                    ChatOption(label="Approve them all", command="/approve all", recommended=True),
-                    ChatOption(label="Show the cases", command="/cases"),
-                ],
+                text=f"No test cases were written. {design.plan}".strip(),
+                options=[ChatOption(label="Try again", command=f"/qa {area}", recommended=True)],
             )
-        return _qa_reply(run)
+        groups: dict[str, list[str]] = {}
+        for c in design.cases:
+            groups.setdefault(c.scenario or "General", []).append(
+                f"  {c.id} [{c.priority.value}] {c.title}"
+            )
+        lines = [f"{len(design.cases)} test cases in {len(groups)} scenario(s):"]
+        for scenario, items in groups.items():
+            lines += [f"Scenario: {scenario}", *items]
+        return ChatReply(
+            kind="qa",
+            ran=True,
+            task_id=design.task_id,
+            text="\n".join(lines),
+            options=[
+                ChatOption(
+                    label=f"Run all {len(design.cases)} cases now (one yes for the whole run)",
+                    command="/runall",
+                    recommended=True,
+                ),
+                ChatOption(label="Save them as an Excel file", command="/export excel"),
+                ChatOption(label="Save them as a Word document", command="/export word"),
+                ChatOption(label="Show the steps of every case", command="/cases"),
+            ],
+        )
 
     def _recheck(
         self,
@@ -684,7 +708,7 @@ class ChatService:
             case "findings":
                 return done(self._with(project, _findings) or "No findings yet.")
             case "cases":
-                return done(self._with(project, _cases) or "No test cases yet. Try /qa AREA.")
+                return done(self._with(project, _case_steps) or "No test cases yet. Try /qa AREA.")
             case "verify" | "reject":
                 status = Verification.VERIFIED if name == "verify" else Verification.REJECTED
                 f = self._findings.set_status(
@@ -697,6 +721,24 @@ class ChatService:
                     label="Run the approved cases", command="/runcases", recommended=True
                 )
                 return done(f"Approved: {', '.join(c.id for c in changed) or 'none'}", [run_them])
+            case "runall":
+                drafts = [c.id for c in self._qa.cases(project, CaseStatus.DRAFT)]
+                if drafts:
+                    self._qa.set_status(project, drafts, CaseStatus.APPROVED)
+                run = self._qa.run(
+                    project, approvals=approvals, sink=sink, grants=grants, cancel=cancel
+                )
+                return _qa_reply(run)
+            case "export":
+                path = self._qa.export_cases(project, arg or "excel")
+                return done(
+                    f"Saved: {path}",
+                    [
+                        ChatOption(label="Run all cases now", command="/runall", recommended=True),
+                        ChatOption(label="Save the other format", command="/export "
+                                   + ("excel" if path.endswith(".docx") else "word")),
+                    ],
+                )  # fmt: skip
             case "runcases":
                 run = self._qa.run(
                     project, approvals=approvals, sink=sink, grants=grants, cancel=cancel
@@ -784,7 +826,7 @@ def parse_intent(raw: str) -> Intent:
     if match:
         with contextlib.suppress(ValueError, ValidationError):
             intent = Intent.model_validate(json.loads(match.group(0)))
-    bare_ok = ("/findings", "/cases", "/status", "/report", "/summary", "/runcases")
+    bare_ok = ("/findings", "/cases", "/status", "/report", "/summary", "/runcases", "/runall")
     options = [
         o
         for o in intent.options
@@ -802,27 +844,32 @@ def parse_intent(raw: str) -> Intent:
 
 def _qa_reply(run: QaRunResult) -> ChatReply:
     passed = sum(1 for v in run.runs if v.run.status.value == "passed")
-    failed = any(v.run.status.value == "failed" for v in run.runs)
-    lines = [
-        f"  {v.case.id} {v.run.status.value}"
-        + (f" (re-check: {v.run.recheck.value})" if v.run.recheck.value else "")
-        for v in run.runs
-    ]
+    failed = [v for v in run.runs if v.run.status.value != "passed"]
+    lines = [f"{passed} of {len(run.runs)} passed."]
+    for v in run.runs:
+        lines.append(f"  {v.case.id} {v.run.status.value}: {v.case.title}")
+    if failed:
+        lines.append("Why they did not pass:")
+    for v in failed:
+        cause = " ".join(v.run.actual.split())[:240] or "no details recorded"
+        lines.append(f"  {v.case.id}: {cause}")
+        if v.run.recheck.value:
+            note = {
+                "reproduced": "re-check repeated the same steps and saw it again: a real bug",
+                "not reproduced": "re-check could not repeat it: likely flaky or timing",
+                "could not replay": "re-check could not replay the steps: the page changed",
+            }.get(v.run.recheck.value, v.run.recheck.value)
+            lines.append(f"    re-check: {note}")
+    if run.report:
+        lines.append(f"Report: {run.report}\nExcel: {run.excel}")
     options = [
-        ChatOption(label="Show findings", command="/findings", recommended=failed),
+        ChatOption(label="Show findings", command="/findings", recommended=bool(failed)),
         ChatOption(label="Show test cases", command="/cases", recommended=not failed),
+        ChatOption(label="Save the cases as a Word document", command="/export word"),
         ChatOption(label="Run the cases again", command="/runcases"),
     ]
     options.sort(key=lambda o: not o.recommended)
-    return ChatReply(
-        kind="qa",
-        ran=True,
-        report=run.report,
-        options=options,
-        text=f"{passed} of {len(run.runs)} passed.\n"
-        + "\n".join(lines)
-        + (f"\nReport: {run.report}\nExcel: {run.excel}" if run.report else ""),
-    )
+    return ChatReply(kind="qa", ran=True, report=run.report, options=options, text="\n".join(lines))
 
 
 def _host(url: str) -> str:
@@ -861,8 +908,18 @@ def _findings(p: Project, limit: int = 15) -> str:
 def _cases(p: Project, limit: int = 20) -> str:
     return "\n".join(
         f"- {c.id} [{c.priority.value}, {c.status.value}] {c.title}"
+        + (f" ({c.scenario})" if c.scenario else "")
         for c in CaseStore(p.db).list()[-limit:]
     )
+
+
+def _case_steps(p: Project, limit: int = 20) -> str:
+    out: list[str] = []
+    for c in CaseStore(p.db).list()[-limit:]:
+        out.append(f"{c.id} [{c.priority.value}, {c.status.value}] {c.title}")
+        out += [f"   {i}. {s}" for i, s in enumerate(c.steps, 1)]
+        out.append(f"   Expected: {c.expected}")
+    return "\n".join(out)
 
 
 def _qa_summary(p: Project) -> str:

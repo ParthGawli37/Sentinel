@@ -38,6 +38,9 @@ _TAG_ELEMENTS_JS = """
       const r = el.getBoundingClientRect();
       const style = window.getComputedStyle(el);
       if (r.width === 0 || r.height === 0 || style.visibility === 'hidden') continue;
+      // closed menus and drawers: hidden from assistive tech, inert, or off to the side
+      if (el.closest('[aria-hidden="true"], [inert]')) continue;
+      if (r.right <= 0 || r.left >= document.documentElement.scrollWidth) continue;
       n += 1;
       const id = 'e' + n;
       el.setAttribute('data-sentinel-id', id);
@@ -56,6 +59,8 @@ _TAG_ELEMENTS_JS = """
       out.push({
         id, tag: el.tagName.toLowerCase(), type: el.getAttribute('type') || '',
         label: label.slice(0, 80), href: el.getAttribute('href') || '',
+        hint: (el.id || el.getAttribute('data-test') || el.getAttribute('data-testid') || '')
+          .slice(0, 60),
         options, shadow
       });
     }
@@ -77,12 +82,15 @@ class Element(BaseModel):
     href: str = ""
     options: list[str] = Field(default_factory=list[str])
     shadow: bool = False
+    hint: str = ""  # the element's id or test id, to tell same-label elements apart
 
     def describe(self) -> str:
         kind = f"{self.tag}[{self.type}]" if self.type else self.tag
         extra = f" -> {self.href}" if self.href else ""
         if self.options:
             extra += " options: " + ", ".join(repr(o) for o in self.options)
+        if self.hint and self.hint.lower() != self.label.lower():
+            extra += f" #{self.hint}"
         if self.shadow:
             extra += " (in shadow DOM)"
         return f"{self.id}: {kind} '{self.label}'{extra}"
@@ -100,6 +108,11 @@ def is_noise(url: str) -> bool:
     """Requests whose failure says nothing about the app (browsers ask for these)."""
     path = url.split("?", 1)[0].lower()
     return path.endswith("/favicon.ico") or path.endswith("/apple-touch-icon.png")
+
+
+def is_browser_notice(text: str) -> bool:
+    """Console errors the browser itself writes about page policy, not app failures."""
+    return text.startswith(("Permissions policy violation", "[Violation]", "[Deprecation]"))
 
 
 class PageState(BaseModel):
@@ -178,7 +191,11 @@ class BrowserSession:
         return self._page
 
     def _on_console(self, msg: ConsoleMessage) -> None:
-        if msg.type == "error" and not is_noise(str(msg.location.get("url", ""))):
+        if (
+            msg.type == "error"
+            and not is_noise(str(msg.location.get("url", "")))
+            and not is_browser_notice(msg.text)
+        ):
             self._console.append(msg.text)
 
     def _on_response(self, resp: Response) -> None:

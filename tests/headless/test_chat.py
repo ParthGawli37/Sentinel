@@ -216,7 +216,7 @@ def test_slash_commands(shop: Path) -> None:
     assert say("/report").startswith("Report: ")
     assert say("/summary").startswith("Summary: ")
     assert "actor: nim:m" in say("/models")
-    assert "Not run yet" in say("/qa cart")
+    assert "Scenario: General" in say("/qa cart")
     assert "TC-01" in say("/cases")
     assert "Approved: TC-01" in say("/approve all")
     assert "Unknown command" in say("/dance")
@@ -345,8 +345,9 @@ def test_demo_schedule_and_case_options(tmp_path: Path) -> None:
             call(
                 "save_test_case",
                 title="Home loads",
+                scenario="Home",
                 priority="high",
-                steps=["Open the home page"],
+                steps="1. Open the home page",
                 expected="It loads",
             ),
             call("finish", summary="1 case", passed=True),
@@ -380,11 +381,22 @@ def test_demo_schedule_and_case_options(tmp_path: Path) -> None:
     assert "Usage: /schedule" in say("/schedule soon").text
 
     drafted = say("/qa home page")
-    assert drafted.options[0].command == "/approve all"
+    assert [o.command for o in drafted.options] == [
+        "/runall",
+        "/export excel",
+        "/export word",
+        "/cases",
+    ]
+    assert "Scenario: Home" in drafted.text
+    assert say("/export excel").text.endswith("cases.xlsx")
+    word = say("/export word")
+    assert word.text.endswith("test-cases.docx") and word.options[1].command == "/export excel"
+    assert "Export as excel or word" in say("/export pdf").text
+    assert "1. Open the home page" in say("/cases").text
+    ran = say("/runall")
+    assert "1 of 1 passed" in ran.text and ran.options[0].command == "/cases"
     approved = say("/approve all")
     assert approved.options[0].command == "/runcases"
-    ran = say("/runcases")
-    assert "1 of 1 passed" in ran.text and ran.options[0].command == "/cases"
 
 
 def test_parse_intent_options() -> None:

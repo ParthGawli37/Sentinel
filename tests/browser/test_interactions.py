@@ -96,3 +96,25 @@ def test_noise_filter() -> None:
 
     assert is_noise("http://x/favicon.ico") and is_noise("http://x/favicon.ico?v=2")
     assert not is_noise("http://x/images/team.png")
+
+
+HIDDEN = """<!DOCTYPE html><html><head><title>Menu</title></head><body>
+<div aria-hidden="true"><a href="/all">All Items</a></div>
+<nav style="position:absolute; left:-400px; width:300px"><a href="/about">About</a></nav>
+<button id="add-to-cart-backpack">Add to cart</button>
+<button id="add-to-cart-light">Add to cart</button>
+<a id="cart" href="/cart">Cart</a>
+</body></html>"""
+
+
+def test_closed_menus_are_skipped_and_same_labels_get_hints(
+    session: BrowserSession, tmp_path: Path
+) -> None:
+    f = tmp_path / "menu.html"
+    f.write_text(HIDDEN, encoding="utf-8")
+    state = session.goto(f.as_uri())
+    labels = [e.label for e in state.elements]
+    assert labels == ["Add to cart", "Add to cart", "Cart"]
+    text = state.summary()
+    assert "#add-to-cart-backpack" in text and "#add-to-cart-light" in text
+    assert "'Cart' -> /cart #cart" not in text  # a hint equal to the label is left out

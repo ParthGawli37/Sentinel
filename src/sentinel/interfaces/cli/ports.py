@@ -3,22 +3,30 @@
 from __future__ import annotations
 
 import threading
+from urllib.parse import urlparse
 
 from rich.console import Console
 from rich.panel import Panel
-from rich.prompt import Confirm
+from rich.prompt import Prompt
 
 from sentinel.ports import ApprovalDecision, ApprovalRequest, ProgressEvent
 
 
 class ConsoleApprovalPort:
+    """Asks in the terminal: y (yes, once), n (no) or a (yes to every request like this
+    one, same kind of action on the same site, until the program ends)."""
+
     def __init__(self, console: Console, assume_no: bool = False) -> None:
         self._console = console
         self._assume_no = assume_no
         self._lock = threading.Lock()
+        self._always: set[tuple[str, str]] = set()
 
     def request(self, request: ApprovalRequest) -> ApprovalDecision:
+        key = (request.permission, urlparse(request.target).hostname or request.target)
         with self._lock:
+            if key in self._always:
+                return ApprovalDecision.ALLOW
             self._console.print(
                 f"[bold yellow]Approval needed:[/] {request.action} -> {request.target}\n"
                 f"  needs [bold]{request.permission}[/] ({request.reason})"
@@ -26,8 +34,16 @@ class ConsoleApprovalPort:
             if self._assume_no:
                 self._console.print("  [red]denied[/] (non-interactive)")
                 return ApprovalDecision.DENY
-            ok = Confirm.ask("  Allow this once?", default=False, console=self._console)
-            return ApprovalDecision.ALLOW if ok else ApprovalDecision.DENY
+            answer = Prompt.ask(
+                "  Allow? [bold]y[/]es once, [bold]n[/]o, [bold]a[/]ll like this",
+                choices=["y", "n", "a"],
+                default="n",
+                show_choices=False,
+                console=self._console,
+            )
+            if answer == "a":
+                self._always.add(key)
+            return ApprovalDecision.ALLOW if answer in ("y", "a") else ApprovalDecision.DENY
 
 
 class ConsoleProgressSink:
@@ -44,7 +60,12 @@ class ConsoleProgressSink:
             case "step.started":
                 c.print(f"[cyan]>[/] {event.message} {event.data.get('arguments', '')}")
             case "step.finished":
-                mark = "[green]ok[/]" if event.data.get("ok") else "[red]failed[/]"
+                if event.data.get("ok"):
+                    mark = "[green]ok[/]"
+                elif event.message.startswith(("Done:", "Now on page")):
+                    mark = "[yellow]page issue[/]"  # the action worked; the page showed errors
+                else:
+                    mark = "[red]failed[/]"
                 ev = ", ".join(str(e) for e in event.data.get("evidence", []))  # type: ignore[union-attr]
                 c.print(f"  {mark} {event.message}  [dim]{ev}[/]")
             case "provider.fallback":

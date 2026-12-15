@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS test_cases (
     seq INTEGER NOT NULL,
     title TEXT NOT NULL,
     area TEXT NOT NULL,
+    scenario TEXT NOT NULL DEFAULT '',
     priority TEXT NOT NULL,
     preconditions TEXT NOT NULL,
     steps TEXT NOT NULL,
@@ -134,6 +135,12 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 """
 
+# Columns added after a table first shipped: (table, column, definition). Older project
+# databases get them on open; new ones already have them from SCHEMA.
+ADDED_COLUMNS = [
+    ("test_cases", "scenario", "TEXT NOT NULL DEFAULT ''"),
+]
+
 
 class Database:
     """A thread-safe wrapper around one SQLite file."""
@@ -145,6 +152,10 @@ class Database:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(SCHEMA)
+        for table, column, definition in ADDED_COLUMNS:
+            have = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+            if column not in have:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     @contextmanager
     def _cursor(self) -> Generator[sqlite3.Cursor]:

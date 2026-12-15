@@ -304,3 +304,59 @@ def test_replay_of_unknown_task_and_chat_messages(shop: Path) -> None:
     with pytest.raises(NotFoundError):
         store.get("TC-99")
     project.close()
+
+
+def test_run_grants_old_databases_and_failure_causes(shop: Path, tmp_path: Path) -> None:
+    import sqlite3
+
+    from sentinel.adapters.browser.playwright_adapter import is_browser_notice
+    from sentinel.history.cases import CaseRun, TestCase
+    from sentinel.policy import EnvClass, Permission
+    from sentinel.services.chat import _qa_reply  # type: ignore[attr-defined]
+    from sentinel.services.qa import CaseRunView, QaRunResult
+    from sentinel.storage.db import Database
+
+    qa = _qa(shop, FakeLLM([]))
+    assert qa.run_grants("shop") == [Permission.EXECUTE]
+    assert qa.run_grants("shop", [Permission.EXECUTE]) == [Permission.EXECUTE]
+    ProjectService(shop).create("live", url="https://live.test", env=EnvClass.PRODUCTION)
+    assert qa.run_grants("live") == []  # production stays look-only
+
+    old = tmp_path / "old.db"
+    with sqlite3.connect(old) as conn:
+        conn.execute("CREATE TABLE test_cases (id TEXT PRIMARY KEY, title TEXT)")
+    db = Database(old)
+    assert any(r["name"] == "scenario" for r in db.query("PRAGMA table_info(test_cases)"))
+    db.close()
+    Database(old).close()  # opening again does not add it twice
+
+    assert is_browser_notice("Permissions policy violation: unload is not allowed")
+    assert not is_browser_notice("TypeError: x is undefined")
+
+    case = TestCase(
+        id="TC-01", seq=1, title="Pay", area="a", priority=Priority.HIGH, expected="ok",
+        status=CaseStatus.APPROVED, created_at="t", updated_at="t",
+    )  # fmt: skip
+
+    def run(status: RunStatus, actual: str, recheck: Recheck) -> CaseRunView:
+        return CaseRunView(
+            case=case,
+            run=CaseRun(
+                id="r", batch="qa_1", case_id="TC-01", task_id="t", status=status,
+                actual=actual, evidence_ids=[], recheck=recheck, created_at="t",
+            ),
+        )  # fmt: skip
+
+    reply = _qa_reply(
+        QaRunResult(
+            batch="qa_1",
+            runs=[
+                run(RunStatus.FAILED, "Total shows $0", Recheck.REPRODUCED),
+                run(RunStatus.FAILED, "", Recheck.NOT_REPRODUCED),
+                run(RunStatus.BLOCKED, "Login page did not load", Recheck.NONE),
+            ],
+        )
+    )
+    assert "0 of 3 passed" in reply.text and "TC-01: Total shows $0" in reply.text
+    assert "a real bug" in reply.text and "likely flaky" in reply.text
+    assert "no details recorded" in reply.text and reply.options[0].command == "/findings"
