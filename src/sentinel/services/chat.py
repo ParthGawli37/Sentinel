@@ -98,6 +98,15 @@ SUGGEST_PROMPT = """I just opened this site in the chat. In one or two sentences
 the app is (from the records), then suggest what to test first as options, your best
 option first. Reply with an "answer" JSON object with "options"."""
 
+NEXT_PROMPT = """This just finished:
+{result}
+
+From that result and the records, suggest what to do next as options, your best
+option first (for example: re-check a finding, test what failed more deeply, cover an
+area not tested yet). Do not repeat what was just done unless a retry is the best move.
+Reply with an "answer" JSON object: "text" is one short sentence on why, and "options"
+are the next steps."""
+
 HELP = """Paste a site URL to start testing it, ask anything, or say what to test.
 Pick a numbered option by typing its number.
 Commands:
@@ -605,6 +614,21 @@ class ChatService:
             kind="answer", text="\n".join(t for t in (lead, text) if t), options=options
         )
 
+    def _next(self, session: ChatSession, sink: ProgressSink, reply: ChatReply) -> ChatReply:
+        """After a run, ask the model for the next options from what it found; the
+        fixed options stay as the fallback when the model has none."""
+        if not session.project:
+            return reply
+        intent = self._model(
+            session, NEXT_PROMPT.format(result=reply.text[:2000]), sink, saved=False
+        )
+        if isinstance(intent, ChatReply) or not intent.options:
+            return reply
+        if intent.type == "answer" and intent.text and not intent.text.lstrip().startswith("{"):
+            reply.text += "\nNext: " + intent.text.strip()
+        reply.options = intent.options
+        return reply
+
     def start_demo(self) -> str:
         """Start the built-in demo site in the background, in this process."""
         if self._demo is None:
@@ -658,7 +682,7 @@ class ChatService:
                 ChatOption(label="Run this every day", command=f"/schedule 1440 {instruction}")
             )
         options[0].recommended = True
-        return ChatReply(
+        reply = ChatReply(
             kind="task",
             ran=True,
             task_id=r.task_id,
@@ -667,6 +691,7 @@ class ChatService:
             text=f"{r.task_id} {verdict}: {r.summary}\n{r.findings} finding(s)."
             + (f"\nReport: {r.report}" if r.report else ""),
         )
+        return self._next(session, sink, reply)
 
     def _run_qa(
         self,
@@ -725,7 +750,7 @@ class ChatService:
         rep = self._qa.recheck_finding(
             session.project, finding, approvals=approvals, sink=sink, grants=grants
         )
-        return ChatReply(
+        reply = ChatReply(
             kind="recheck",
             ran=True,
             task_id=rep.replay_task,
@@ -736,6 +761,7 @@ class ChatService:
                 ChatOption(label="Rebuild the report", command="/report"),
             ],
         )
+        return self._next(session, sink, reply)
 
     # -- slash commands --------------------------------------------------------------
     def _command(
@@ -821,7 +847,7 @@ class ChatService:
                 run = self._qa.run(
                     project, approvals=approvals, sink=sink, grants=grants, cancel=cancel
                 )
-                return _qa_reply(run)
+                return self._next(session, sink, _qa_reply(run))
             case "export":
                 path = self._qa.export_cases(project, arg or "excel")
                 return done(
@@ -836,7 +862,7 @@ class ChatService:
                 run = self._qa.run(
                     project, approvals=approvals, sink=sink, grants=grants, cancel=cancel
                 )
-                return _qa_reply(run)
+                return self._next(session, sink, _qa_reply(run))
             case "report":
                 task = arg or self._latest_task(project)
                 return done(f"Report: {self._reports.build(project, task).html}")

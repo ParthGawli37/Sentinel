@@ -20,3 +20,9 @@
 - Picking an option is the person's explicit choice, so slash commands run without a second confirmation. Free-text proposals from the model still go through `ApprovalPort` (ADR-012).
 - The launcher follows whichever branch is checked out. After the PRs merge, `git checkout main` once.
 - Site URLs end up only in local project profiles (rule 9).
+
+**Update (2026-12-15, Parth's feedback).** The options after every run (a task, a QA run
+or a re-check) now come from the model looking at that result and the records
+(`NEXT_PROMPT`), so they change with what was found. The fixed options are only a
+fallback when the model offers none. After `/qa` writes cases, the options stay the
+agreed choice from ADR-014: run all, save as Excel or Word, show steps.

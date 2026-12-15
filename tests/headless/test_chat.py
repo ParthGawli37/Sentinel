@@ -114,6 +114,14 @@ def test_chat_answers_from_records_then_runs_a_confirmed_task(shop: Path) -> Non
                 evidence_ids=[],
             ),
             call("finish", summary="Cart returns 500.", passed=False),
+            _j(
+                type="answer",
+                text="The cart is down, so check checkout next.",
+                options=[
+                    {"label": "Test checkout", "command": "/qa checkout"},
+                    {"label": "Re-check the cart", "command": "/runcases", "recommended": True},
+                ],
+            ),
             _j(type="answer", text="The cart failed with HTTP 500."),
             _j(type="recheck", finding="", why="x"),
         ]
@@ -131,6 +139,10 @@ def test_chat_answers_from_records_then_runs_a_confirmed_task(shop: Path) -> Non
     assert second.kind == "task" and second.ran and "failed" in second.text
     assert second.report and Path(second.report).exists()
     assert yes.asked[0].target == f"Open {SITE}/cart"
+    # The next options come from the model's look at the result, not a fixed list.
+    assert "Next: The cart is down" in second.text
+    assert [o.command for o in second.options] == ["/runcases", "/qa checkout"]
+    assert "Cart returns 500." in (llm.requests[-1][-1].content or "")
 
     third = chat.turn(session, "and now?", approvals=yes, sink=sink)
     assert third.text == "The cart failed with HTTP 500."
@@ -182,6 +194,8 @@ def test_slash_commands(shop: Path) -> None:
                 evidence_ids=[],
             ),
             call("finish", summary="Cart returns 500.", passed=False),
+            "no ideas",  # next options after /run: none, so the fixed ones stay
+            "no ideas",  # next options after /recheck
             # /qa: design one case; HeadlessApprovalPort then declines running it.
             "plan",
             call(
@@ -208,7 +222,13 @@ def test_slash_commands(shop: Path) -> None:
     assert "No test cases" in say("/cases")
     assert "No runs yet" in say("/report")
     assert "Usage: /run" in say("/run")
-    assert "failed" in say(f"/run Open {SITE}/cart")
+    ran = chat.turn(
+        session,
+        f"/run Open {SITE}/cart",
+        approvals=HeadlessApprovalPort(),
+        sink=RecordingProgressSink(),
+    )
+    assert "failed" in ran.text and ran.options[0].command == "/findings"
     assert "[done]" in say("/status")
     fid = say("/findings").split()[1]
     assert "verified" in say(f"/recheck {fid}")
