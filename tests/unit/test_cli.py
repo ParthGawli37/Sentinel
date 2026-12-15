@@ -1,3 +1,4 @@
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ from sentinel.interfaces.cli import app as cli
 from sentinel.llm import FakeLLM, LLMClient
 from sentinel.llm.fake import call
 from sentinel.ports import ProgressSink
-from sentinel.services import ScheduleService, Services, TaskService, build_services
+from sentinel.services import ChatService, QAService, ScheduleService, TaskService, build_services
 from sentinel.tools import Toolkit, finish_tool, http_get_tool
 
 runner = CliRunner()
@@ -35,17 +36,12 @@ def _with_fake(
     tasks = TaskService(
         home, llm=factory, tools=lambda _p: Toolkit([http_get_tool(http), finish_tool()])
     )
-    services = Services(
-        home=home,
-        projects=base.projects,
-        providers=base.providers,
-        tasks=tasks,
-        reports=base.reports,
-        findings=base.findings,
-        knowledge=base.knowledge,
-        demo=base.demo,
-        devices=base.devices,
-        schedules=ScheduleService(home, tasks),
+    qa = QAService(home, tasks)
+    chat = ChatService(
+        home, llm=factory, tasks=tasks, qa=qa, findings=base.findings, reports=base.reports
+    )
+    services = dataclasses.replace(
+        base, tasks=tasks, schedules=ScheduleService(home, tasks), qa=qa, chat=chat
     )
     monkeypatch.setattr(cli, "_services", lambda headless=True: services)
 
@@ -174,3 +170,87 @@ def test_keys_commands(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert runner.invoke(cli.app, ["keys", "set", "ollama"], input="x\n").exit_code == 2
     assert "Removed." in runner.invoke(cli.app, ["keys", "remove", "nim"]).output
     assert "No key" in runner.invoke(cli.app, ["keys", "remove", "nim"]).output
+
+
+def test_qa_and_cases_commands(
+    home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
+    case = call(
+        "save_test_case",
+        title="Home page loads",
+        priority="high",
+        steps=["Open https://demo.test/"],
+        expected="Welcome heading",
+    )
+    llm = FakeLLM(
+        [
+            "plan",
+            case,
+            call("finish", summary="1 case", passed=True),
+            "plan",
+            call("http_get", url="https://demo.test/"),
+            call("case_result", status="passed", actual="Welcome shown", evidence_ids=[]),
+            call("finish", summary="ok", passed=True),
+            "plan",
+            case,
+            call("finish", summary="1 case", passed=True),
+        ]
+    )
+    _with_fake(monkeypatch, home, http, llm)
+    designed = runner.invoke(cli.app, ["qa", "design", "home page", "-p", "demo"])
+    assert designed.exit_code == 0 and "TC-01" in designed.output, designed.output
+    shown = runner.invoke(cli.app, ["cases", "show", "TC-01", "-p", "demo"])
+    assert "1. Open https://demo.test/" in shown.output
+    assert runner.invoke(cli.app, ["cases", "show", "TC-09", "-p", "demo"]).exit_code == 2
+    no_cases = runner.invoke(cli.app, ["qa", "run", "-p", "demo"])
+    assert no_cases.exit_code == 2 and "No approved" in no_cases.output
+    assert (
+        "1 case(s) approved"
+        in runner.invoke(cli.app, ["cases", "approve", "all", "-p", "demo"]).output
+    )
+    ran = runner.invoke(cli.app, ["qa", "run", "-p", "demo", "--no-input"])
+    assert ran.exit_code == 0 and "1 of 1 passed" in ran.output, ran.output
+    assert "HTML:" in runner.invoke(cli.app, ["qa", "report", "-p", "demo"]).output
+    edited = runner.invoke(
+        cli.app, ["cases", "edit", "TC-01", "-p", "demo", "--priority", "low", "--step", "Go"]
+    )
+    assert edited.exit_code == 0
+    assert (
+        runner.invoke(
+            cli.app, ["cases", "edit", "TC-01", "-p", "demo", "--priority", "urgent"]
+        ).exit_code
+        == 2
+    )
+    assert "low" in runner.invoke(cli.app, ["cases", "list", "-p", "demo"]).output
+    assert "Excel:" in runner.invoke(cli.app, ["cases", "export", "-p", "demo"]).output
+    assert "retired" in runner.invoke(cli.app, ["cases", "retire", "TC-01", "-p", "demo"]).output
+    full = runner.invoke(cli.app, ["qa", "full", "home", "-p", "demo"], input="n\n")
+    assert "Stopped after design" in full.output, full.output
+    missing = runner.invoke(cli.app, ["qa", "recheck", "fd_nope", "-p", "demo"])
+    assert missing.exit_code == 2
+
+
+def test_chat_command(home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert runner.invoke(cli.app, ["chat", "-p", "nope"]).exit_code == 2
+    runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
+    llm = FakeLLM(
+        [
+            '{"type": "answer", "text": "**No runs** yet."}',
+            '{"type": "task", "instruction": "Open https://demo.test/", "why": "asked"}',
+            "plan",
+            call("http_get", url="https://demo.test/"),
+            call("finish", summary="Home page loads.", passed=True),
+        ]
+    )
+    _with_fake(monkeypatch, home, http, llm)
+    out = runner.invoke(
+        cli.app,
+        ["chat", "-p", "demo"],
+        input="what failed?\n\ncheck home\ny\n/status\n/exit\n",
+    )
+    assert out.exit_code == 0, out.output
+    assert "No runs yet" in out.output and "passed: Home page loads." in out.output
+    assert "[done]" in out.output and "Bye." in out.output
+    again = runner.invoke(cli.app, ["chat", "-p", "demo", "--resume"], input="")
+    assert "check home" in again.output and "Bye." in again.output

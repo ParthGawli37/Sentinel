@@ -8,24 +8,27 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from sentinel.core.errors import NotFoundError
 from sentinel.core.ids import new_id
 from sentinel.core.redact import Redactor
 from sentinel.evidence.store import EvidenceItem, EvidenceStore
 from sentinel.history.store import HistoryStore, StepRecord, TaskRecord, TaskStatus
 from sentinel.llm.client import LLMClient
 from sentinel.orchestrator.agent import Agent
+from sentinel.orchestrator.replay import Replayer
 from sentinel.policy.audit import AuditLog
 from sentinel.policy.engine import EnvClass, Permission, PolicyEngine
 from sentinel.ports.contracts import ApprovalPort, ProgressEvent, ProgressSink
 from sentinel.reporting.findings import Finding, FindingStore
 from sentinel.runtime.cancellation import CancellationToken
-from sentinel.tools.contract import Toolkit
+from sentinel.tools.contract import Toolkit, ToolSpec
 from sentinel.tools.pipeline import ToolPipeline
 from sentinel.tools.registry import ToolRegistry
 from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.profiles import Project, ProjectStore
 
 ToolsFactory = Callable[[Project], Toolkit]
+ExtraTools = Callable[[Project], list[ToolSpec]]
 Reporter = Callable[[str, str], Path | None]
 
 
@@ -37,6 +40,15 @@ class TaskResult(BaseModel):
     steps: int
     findings: int = 0
     report: str | None = None
+
+
+class ReplayResult(BaseModel):
+    task_id: str
+    source_task: str
+    completed: bool
+    summary: str
+    original: list[StepRecord]
+    replayed: list[StepRecord]
 
 
 class TaskDetail(BaseModel):
@@ -90,7 +102,11 @@ class TaskService:
         cancel: CancellationToken | None = None,
         grants: Iterable[Permission] = (),
         max_steps: int = 20,
+        extra_tools: ExtraTools | None = None,
+        report: bool = True,
     ) -> TaskResult:
+        """Run one task with the agent. ``extra_tools`` adds tools for this task only
+        (the QA workflow uses it for ``save_test_case`` and ``case_result``)."""
         project = self._projects.open(project_name)
         toolkit: Toolkit | None = None
         try:
@@ -101,16 +117,9 @@ class TaskService:
             task_id = new_id("task")
             history.create_task(task_id, instruction)
             toolkit = self._tools(project)
-            registry = ToolRegistry(toolkit.specs)
-            pipeline = ToolPipeline(
-                registry=registry,
-                policy=PolicyEngine(grants),
-                approvals=approvals,
-                evidence=EvidenceStore(project.evidence_dir, project.db),
-                audit=AuditLog(project.db),
-                classify=_classifier(project),
-                redact=self._redact,
-            )
+            extra = extra_tools(project) if extra_tools else []
+            registry = ToolRegistry([*toolkit.specs, *extra])
+            pipeline = self._pipeline(project, registry, approvals, grants)
             agent = Agent(
                 llm=llm,
                 planner=planner,
@@ -135,12 +144,81 @@ class TaskService:
             if toolkit is not None:
                 toolkit.close()
             project.close()
-        report = self._reporter(project_name, task_id) if self._reporter else None
+        path = self._reporter(project_name, task_id) if self._reporter and report else None
         return TaskResult(
             task_id=task_id,
             findings=findings,
-            report=str(report) if report else None,
+            report=str(path) if path else None,
             **result.__dict__,
+        )
+
+    def replay(
+        self,
+        project_name: str,
+        source_task: str,
+        *,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: Iterable[Permission] = (),
+        upto_seq: int | None = None,
+    ) -> ReplayResult:
+        """Repeat a task's recorded actions without the model (a deterministic re-check).
+
+        Only actions on the system under test are repeated (see ``REPLAYABLE``), each
+        through the same tool pipeline, so policy, evidence and audit still apply.
+        """
+        project = self._projects.open(project_name)
+        toolkit: Toolkit | None = None
+        try:
+            history = HistoryStore(project.db, project.log_dir)
+            tee = _Tee(sink, history, self._redact)
+            original = history.steps(source_task)
+            if not original:
+                raise NotFoundError(f"Task {source_task} has no recorded steps to replay.")
+            task_id = new_id("task")
+            history.create_task(task_id, f"Re-check of {source_task}: replay without the model")
+            history.update(task_id, status=TaskStatus.EXECUTING)
+            toolkit = self._tools(project)
+            registry = ToolRegistry(toolkit.specs)
+            pipeline = self._pipeline(project, registry, approvals, grants)
+            replayer = Replayer(pipeline=pipeline, history=history, sink=tee)
+            outcome = replayer.run(task_id, original, upto_seq=upto_seq)
+            history.update(
+                task_id,
+                status=TaskStatus.DONE if outcome.completed else TaskStatus.FAILED,
+                summary=outcome.summary,
+            )
+            toolkit.close()
+            toolkit = None
+            replayed = history.steps(task_id)
+        finally:
+            if toolkit is not None:
+                toolkit.close()
+            project.close()
+        return ReplayResult(
+            task_id=task_id,
+            source_task=source_task,
+            completed=outcome.completed,
+            summary=outcome.summary,
+            original=[s for s in original if upto_seq is None or s.seq <= upto_seq],
+            replayed=replayed,
+        )
+
+    def _pipeline(
+        self,
+        project: Project,
+        registry: ToolRegistry,
+        approvals: ApprovalPort,
+        grants: Iterable[Permission],
+    ) -> ToolPipeline:
+        return ToolPipeline(
+            registry=registry,
+            policy=PolicyEngine(grants),
+            approvals=approvals,
+            evidence=EvidenceStore(project.evidence_dir, project.db),
+            audit=AuditLog(project.db),
+            classify=_classifier(project),
+            redact=self._redact,
         )
 
     def list(self, project_name: str, limit: int = 20) -> list[TaskRecord]:

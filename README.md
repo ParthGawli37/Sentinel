@@ -17,7 +17,7 @@ uv sync
 uv run sentinel doctor
 ```
 
-Later, to get the newest version: `git pull` then `uv sync`.
+Later, to get the newest version: `git pull` then `uv sync`. Close any window still running `sentinel` (for example `demo-site` or `watch`) first; otherwise `uv sync` fails with "os error 32" because `sentinel.exe` is in use.
 
 ## Try it on the built-in demo site (Windows cmd)
 
@@ -132,6 +132,32 @@ To start it automatically when you log in to Windows (adjust the folder):
 ```bat
 schtasks /Create /SC ONLOGON /TN "Sentinel watch" /TR "cmd /c cd /d C:\path\to\sentinel && uv run sentinel watch"
 ```
+
+## Chat with Sentinel
+
+```bat
+uv run sentinel chat -p demo-site
+```
+
+Ask questions in plain words ("what failed last time?", "why did step 3 fail?") and Sentinel answers from its stored runs, findings and test cases. Ask it to do something ("check the login page", "write test cases for search") and it shows what it will run and waits for your yes. Type `/help` for quick commands such as `/status`, `/findings`, `/verify fd_x`, `/report`, `/summary`, `/cases`, `/approve all`, `/qa AREA` and `/exit`. `--resume` continues the last chat. Ctrl+C stops the current run.
+
+## QA workflow: test cases, runs, re-checks
+
+Sentinel works like a tester: look around, write test cases, run them, check failures again, report.
+
+```bat
+uv run sentinel qa design "login and search" -p demo-site
+uv run sentinel cases list -p demo-site
+uv run sentinel cases show TC-01 -p demo-site
+uv run sentinel cases approve all -p demo-site
+uv run sentinel qa run -p demo-site
+```
+
+Or all at once, with one approval prompt after the cases are written: `uv run sentinel qa full "login and search" -p demo-site` (`--auto` skips the prompt).
+
+- Each failed case is **re-checked without the model**: Sentinel repeats the same clicks and typing and looks for the same error. If it shows again the finding becomes **verified**; if not, the case is marked *not reproduced* (likely flaky).
+- The QA report (`reports\qa_...\index.html`) shows pass rate, results by priority and each case with links to its run, plus `cases.xlsx` for Excel.
+- `sentinel cases edit TC-02 --priority low`, `cases retire`, `cases export`, `qa report`, and `qa recheck fd_x` (re-check any finding).
 
 ## Your own app
 

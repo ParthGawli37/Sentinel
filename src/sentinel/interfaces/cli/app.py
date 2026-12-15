@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from datetime import datetime
 from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.markdown import Markdown
+from rich.panel import Panel
 from rich.table import Table
 
 from sentinel import __version__
 from sentinel.core.errors import SentinelError
+from sentinel.history.cases import CaseStatus, TestCase
 from sentinel.interfaces.cli.ports import ConsoleApprovalPort, ConsoleProgressSink
 from sentinel.policy import EnvClass, Permission
 from sentinel.reporting import Verification
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services import CheckStatus, DoctorService, Services, TaskResult, build_services
+from sentinel.services.qa import QaRunResult
 
 app = typer.Typer(
     name="sentinel",
@@ -31,12 +36,16 @@ keys_app = typer.Typer(help="Store API keys in the OS keyring (Windows Credentia
 findings_app = typer.Typer(help="Review findings: list, verify or reject.")
 knowledge_app = typer.Typer(help="What Sentinel has learned about an app.")
 schedule_app = typer.Typer(help="Recurring tasks that `sentinel watch` runs unattended.")
+qa_app = typer.Typer(help="QA workflow: design test cases, run them, re-check failures, report.")
+cases_app = typer.Typer(help="Review test cases: list, show, approve, retire, edit, export.")
 app.add_typer(project_app, name="project")
 app.add_typer(models_app, name="models")
 app.add_typer(keys_app, name="keys")
 app.add_typer(findings_app, name="findings")
 app.add_typer(knowledge_app, name="knowledge")
 app.add_typer(schedule_app, name="schedule")
+app.add_typer(qa_app, name="qa")
+app.add_typer(cases_app, name="cases")
 console = Console()
 
 _STYLE = {CheckStatus.OK: "green", CheckStatus.WARN: "yellow", CheckStatus.MISSING: "red"}
@@ -50,6 +59,41 @@ def _services(headless: bool = True) -> Services:
 def _fail(exc: SentinelError) -> typer.Exit:
     console.print(f"[red]Error:[/] {exc}")
     return typer.Exit(code=2)
+
+
+AllowOpt = Annotated[
+    list[Permission] | None,
+    typer.Option(help="Grant a permission for this run (repeatable)."),
+]
+HeadedOpt = Annotated[bool, typer.Option(help="Show the browser window.")]
+
+
+def _background[T](work: Callable[[CancellationToken], T]) -> T:
+    """Run ``work`` in a thread so Ctrl+C cancels after the current step."""
+    cancel = CancellationToken()
+    outcome: list[T | SentinelError] = []
+
+    def target() -> None:
+        try:
+            outcome.append(work(cancel))
+        except SentinelError as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    try:
+        while worker.is_alive():
+            worker.join(0.2)
+    except KeyboardInterrupt:
+        console.print("[yellow]Cancelling after the current step... (Ctrl+C again to quit)[/]")
+        cancel.cancel()
+        worker.join()
+    if not outcome:
+        raise typer.Exit(code=2)
+    result = outcome[0]
+    if isinstance(result, SentinelError):
+        raise _fail(result)
+    return result
 
 
 @app.command()
@@ -561,3 +605,299 @@ def demo_site(port: int = 8765) -> None:
 
 def main() -> None:
     app()
+
+
+# -- QA workflow -----------------------------------------------------------------
+
+
+def _print_cases(cases: list[TestCase]) -> None:
+    if not cases:
+        console.print("No test cases yet. Write some with `sentinel qa design AREA`.")
+        return
+    table = Table("Case", "Priority", "Status", "Area", "Title")
+    for c in cases:
+        table.add_row(c.id, c.priority.value, c.status.value, c.area[:24], c.title)
+    console.print(table)
+
+
+def _print_qa_run(result: QaRunResult) -> None:
+    table = Table("Case", "Result", "Re-check", "Actual")
+    colours = {"passed": "green", "failed": "red", "blocked": "yellow", "error": "yellow"}
+    for v in result.runs:
+        st = v.run.status.value
+        table.add_row(
+            v.case.id, f"[{colours[st]}]{st}[/]", v.run.recheck.value or "-", v.run.actual[:80]
+        )
+    console.print(table)
+    passed = sum(1 for v in result.runs if v.run.status.value == "passed")
+    console.print(f"[bold]{passed} of {len(result.runs)} passed[/] (run {result.batch})")
+    if result.report:
+        console.print(f"Report: [link=file:///{result.report}]{result.report}[/link]")
+    if result.excel:
+        console.print(f"Excel:  {result.excel}")
+
+
+@qa_app.command("design")
+def qa_design(
+    area: Annotated[str, typer.Argument(help="What to test, e.g. 'login and sign-up'.")],
+    project: ProjectOpt,
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+    max_cases: Annotated[int, typer.Option(min=1, max=30)] = 8,
+) -> None:
+    """Stages 1-2: explore the area and write draft test cases for you to review."""
+    services = _services(headless=not headed)
+    result = _background(
+        lambda cancel: services.qa.design(
+            project,
+            area,
+            approvals=ConsoleApprovalPort(console),
+            sink=ConsoleProgressSink(console),
+            grants=allow or [],
+            cancel=cancel,
+            max_cases=max_cases,
+        )
+    )
+    _print_cases(result.cases)
+    console.print(
+        f"{len(result.cases)} draft case(s). "
+        f"Review: [bold]sentinel cases show TC-01 -p {project}[/]"
+        f"  Approve: [bold]sentinel cases approve all -p {project}[/]"
+        f"  Run: [bold]sentinel qa run -p {project}[/]"
+    )
+
+
+@qa_app.command("run")
+def qa_run(
+    project: ProjectOpt,
+    case: Annotated[
+        list[str] | None, typer.Option("--case", "-c", help="Only these cases.")
+    ] = None,
+    area: Annotated[str, typer.Option(help="Only approved cases in this area.")] = "",
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+    recheck: Annotated[bool, typer.Option(help="Replay failures without the model.")] = True,
+    no_input: Annotated[bool, typer.Option(help="Deny every approval prompt.")] = False,
+) -> None:
+    """Stages 3-5: run approved cases, re-check failures, write the QA report and Excel."""
+    services = _services(headless=not headed)
+    result = _background(
+        lambda cancel: services.qa.run(
+            project,
+            approvals=ConsoleApprovalPort(console, assume_no=no_input),
+            sink=ConsoleProgressSink(console),
+            case_ids=case or [],
+            area=area,
+            grants=allow or [],
+            cancel=cancel,
+            recheck=recheck,
+        )
+    )
+    _print_qa_run(result)
+
+
+@qa_app.command("full")
+def qa_full(
+    area: Annotated[str, typer.Argument(help="What to test, e.g. 'login and sign-up'.")],
+    project: ProjectOpt,
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+    auto: Annotated[bool, typer.Option(help="Approve the new cases without asking.")] = False,
+) -> None:
+    """All five stages: design, (you approve), run, re-check, report."""
+    services = _services(headless=not headed)
+    design, run = _background(
+        lambda cancel: services.qa.full(
+            project,
+            area,
+            approvals=ConsoleApprovalPort(console),
+            sink=ConsoleProgressSink(console),
+            grants=allow or [],
+            cancel=cancel,
+            auto=auto,
+        )
+    )
+    if run is None:
+        _print_cases(design.cases)
+        console.print("Stopped after design. Approve and run later with `sentinel qa run`.")
+        return
+    _print_qa_run(run)
+
+
+@qa_app.command("report")
+def qa_report(
+    project: ProjectOpt,
+    run: Annotated[str, typer.Argument(help="QA run ID (default: the latest).")] = "",
+) -> None:
+    """Rebuild a QA run's HTML report and Excel file."""
+    try:
+        html, excel = _services().qa.report(project, run)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"HTML:  {html}\nExcel: {excel}")
+
+
+@qa_app.command("recheck")
+def qa_recheck(finding_id: str, project: ProjectOpt, allow: AllowOpt = None) -> None:
+    """Replay the run that found a finding, without the model, and compare."""
+    services = _services()
+    rep = _background(
+        lambda _cancel: services.qa.recheck_finding(
+            project,
+            finding_id,
+            approvals=ConsoleApprovalPort(console),
+            sink=ConsoleProgressSink(console),
+            grants=allow or [],
+        )
+    )
+    colour = {"reproduced": "red", "not reproduced": "green"}.get(
+        rep.result.verdict.value, "yellow"
+    )
+    console.print(
+        f"[bold {colour}]{rep.result.verdict.value}[/]: {rep.result.reason}\n"
+        f"{rep.finding.id} is now [bold]{rep.finding.status.value}[/] (replay {rep.replay_task})"
+    )
+
+
+@cases_app.command("list")
+def cases_list(
+    project: ProjectOpt,
+    status: Annotated[CaseStatus | None, typer.Option(help="Only this status.")] = None,
+    area: str = "",
+) -> None:
+    """List test cases."""
+    try:
+        _print_cases(_services().qa.cases(project, status, area))
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+
+
+@cases_app.command("show")
+def cases_show(case_id: str, project: ProjectOpt) -> None:
+    """Show one test case in full."""
+    try:
+        c = _services().qa.case(project, case_id)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(
+        f"[bold]{c.id}[/] {c.title}  [dim]{c.priority.value} · {c.status.value} · {c.area}[/]"
+    )
+    if c.preconditions:
+        console.print(f"Preconditions: {c.preconditions}")
+    for i, step in enumerate(c.steps, 1):
+        console.print(f"  {i}. {step}")
+    console.print(f"Expected: {c.expected}")
+    if c.data:
+        console.print(f"Data: {c.data}")
+
+
+def _set_cases(project: str, ids: list[str], status: CaseStatus) -> None:
+    try:
+        changed = _services().qa.set_status(project, ids, status)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"{len(changed)} case(s) {status.value}: " + ", ".join(c.id for c in changed))
+
+
+@cases_app.command("approve")
+def cases_approve(
+    ids: Annotated[list[str], typer.Argument(help="Case IDs, or 'all' for every draft.")],
+    project: ProjectOpt,
+) -> None:
+    """Approve draft cases so `sentinel qa run` runs them."""
+    _set_cases(project, ids, CaseStatus.APPROVED)
+
+
+@cases_app.command("retire")
+def cases_retire(
+    ids: Annotated[list[str], typer.Argument(help="Case IDs.")], project: ProjectOpt
+) -> None:
+    """Stop running these cases (they stay in history)."""
+    _set_cases(project, ids, CaseStatus.RETIRED)
+
+
+@cases_app.command("edit")
+def cases_edit(
+    case_id: str,
+    project: ProjectOpt,
+    title: str | None = None,
+    priority: Annotated[str | None, typer.Option(help="high, medium or low.")] = None,
+    expected: str | None = None,
+    step: Annotated[list[str] | None, typer.Option(help="Replace all steps (repeat).")] = None,
+    data: str | None = None,
+) -> None:
+    """Edit a case's title, priority, steps, expected result or data."""
+    fields: dict[str, object] = {
+        k: v
+        for k, v in {
+            "title": title, "priority": priority, "expected": expected, "steps": step, "data": data,
+        }.items()
+        if v
+    }  # fmt: skip
+    try:
+        c = _services().qa.edit(project, case_id, **fields)
+    except (SentinelError, ValueError) as exc:
+        raise _fail(SentinelError(str(exc))) from exc
+    console.print(f"Updated {c.id}: {c.title}")
+
+
+@cases_app.command("export")
+def cases_export(project: ProjectOpt) -> None:
+    """Write all test cases to an Excel file."""
+    try:
+        console.print(f"Excel: {_services().qa.export_cases(project)}")
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+
+
+# -- chat --------------------------------------------------------------------------
+
+
+@app.command()
+def chat(
+    project: ProjectOpt,
+    resume: Annotated[bool, typer.Option(help="Continue the last chat.")] = False,
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+) -> None:
+    """Chat with Sentinel about a project. Ask questions or ask it to test something."""
+    services = _services(headless=not headed)
+    try:
+        session = services.chat.start(project, resume=resume)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(
+        Panel(
+            f"Project [bold]{session.project}[/]. Ask a question or say what to test.\n"
+            "Nothing runs until you say yes. /help for commands, /exit to leave.",
+            title="Sentinel chat",
+            expand=False,
+        )
+    )
+    for m in session.history[-6:]:
+        who = "[bold cyan]you[/]" if m.role == "user" else "[bold green]sentinel[/]"
+        console.print(f"[dim]{who}: {m.text[:200]}[/]")
+    approvals = ConsoleApprovalPort(console)
+    sink = ConsoleProgressSink(console)
+    while True:
+        try:
+            text = console.input("\n[bold cyan]you>[/] ")
+        except (EOFError, KeyboardInterrupt):
+            console.print("\nBye.")
+            return
+        if not text.strip():
+            continue
+        reply = _background(
+            lambda cancel, text=text: services.chat.turn(
+                session, text, approvals=approvals, sink=sink, grants=allow or [], cancel=cancel
+            )
+        )
+        if reply.kind == "exit":
+            console.print(reply.text)
+            return
+        style = {"error": "red", "answer": "green"}.get(reply.kind, "green")
+        console.print(f"[bold {style}]sentinel>[/]")
+        if reply.kind == "answer":
+            console.print(Markdown(reply.text))
+        else:
+            console.print(reply.text, markup=False, highlight=False)
