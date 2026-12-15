@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Literal
+
 from pydantic import BaseModel, Field, HttpUrl
 
 from sentinel.adapters.browser.playwright_adapter import BrowserSession, PageState
@@ -32,8 +35,40 @@ class NoArgs(BaseModel):
     pass
 
 
+class SelectArgs(BaseModel):
+    element: str = Field(description="Element ID of a <select> dropdown.")
+    option: str = Field(description="The option's visible label (or its value).")
+
+
+class DragArgs(BaseModel):
+    element: str = Field(description="Element ID to drag.")
+    target: str | None = Field(default=None, description="Element ID to drop onto.")
+    dx: int = Field(default=0, description="Without a target: pixels to move right (- left).")
+    dy: int = Field(default=0, description="Without a target: pixels to move down (- up).")
+
+
+class ScrollArgs(BaseModel):
+    element: str | None = Field(default=None, description="Element ID to scroll into view.")
+    dy: int = Field(default=600, description="Without an element: pixels to scroll down.")
+
+
+class UploadArgs(BaseModel):
+    element: str = Field(description="Element ID of a file input.")
+    files: list[str] = Field(description="File names from the project's uploads folder.")
+
+
+class DialogArgs(BaseModel):
+    action: Literal["accept", "dismiss"] = Field(
+        description="What to do with alert, confirm and prompt dialogs from now on."
+    )
+    prompt_text: str = Field(default="", description="Text to enter in prompt dialogs.")
+
+
 def browser_tools(
-    session: BrowserSession, knowledge: KnowledgeStore, screen: ScreenTracker
+    session: BrowserSession,
+    knowledge: KnowledgeStore,
+    screen: ScreenTracker,
+    uploads: Path | None = None,
 ) -> list[ToolSpec]:
     def capture() -> tuple[str, bytes]:
         return session.current_url, session.screenshot()
@@ -77,6 +112,42 @@ def browser_tools(
     def read(_a: NoArgs, ctx: ToolContext) -> ToolOutput:
         return page_output(session.read(), ctx, "read")
 
+    def dblclick(a: ElementArgs, ctx: ToolContext) -> ToolOutput:
+        return page_output(session.double_click(a.element), ctx, f"double-clicked {a.element}")
+
+    def hover(a: ElementArgs, ctx: ToolContext) -> ToolOutput:
+        return page_output(session.hover(a.element), ctx, f"hovered {a.element}")
+
+    def select(a: SelectArgs, ctx: ToolContext) -> ToolOutput:
+        return page_output(session.select(a.element, a.option), ctx, f"selected in {a.element}")
+
+    def drag(a: DragArgs, ctx: ToolContext) -> ToolOutput:
+        state = session.drag(a.element, a.target, a.dx, a.dy)
+        return page_output(state, ctx, f"dragged {a.element}")
+
+    def scroll(a: ScrollArgs, ctx: ToolContext) -> ToolOutput:
+        return page_output(session.scroll(a.element, a.dy), ctx, "scrolled")
+
+    def upload(a: UploadArgs, ctx: ToolContext) -> ToolOutput:
+        if uploads is None or not uploads.is_dir():
+            return ToolOutput(observation="No uploads folder is set up for this project.", ok=False)
+        available = sorted(f.name for f in uploads.iterdir() if f.is_file())
+        chosen: list[Path] = []
+        for name in a.files:
+            if name not in available:  # only plain names from the folder; no paths
+                return ToolOutput(
+                    observation=f"'{name}' is not in the uploads folder. Available: "
+                    + (", ".join(available) or "(empty)"),
+                    ok=False,
+                )
+            chosen.append(uploads / name)
+        return page_output(session.upload(a.element, chosen), ctx, f"uploaded to {a.element}")
+
+    def dialogs(a: DialogArgs, _ctx: ToolContext) -> ToolOutput:
+        session.dialog_action = a.action
+        session.prompt_text = a.prompt_text
+        return ToolOutput(observation=f"Dialogs will be {a.action}ed from now on.")
+
     def here(_a: object) -> str:
         return session.current_url or "sentinel:browser"
 
@@ -113,6 +184,63 @@ def browser_tools(
             Permission.EXECUTE,
             here,
             press,
+        ),
+        ToolSpec(
+            "browser_double_click",
+            "Double-click an element by its ID.",
+            ElementArgs,
+            Permission.EXECUTE,
+            here,
+            dblclick,
+        ),
+        ToolSpec(
+            "browser_hover",
+            "Move the mouse over an element (shows hover menus and tooltips).",
+            ElementArgs,
+            Permission.EXECUTE,
+            here,
+            hover,
+        ),
+        ToolSpec(
+            "browser_select",
+            "Choose an option in a <select> dropdown.",
+            SelectArgs,
+            Permission.EXECUTE,
+            here,
+            select,
+        ),
+        ToolSpec(
+            "browser_drag",
+            "Drag an element onto another element, or by dx/dy pixels (sliders).",
+            DragArgs,
+            Permission.EXECUTE,
+            here,
+            drag,
+        ),
+        ToolSpec(
+            "browser_scroll",
+            "Scroll an element into view, or scroll the page down by dy pixels.",
+            ScrollArgs,
+            Permission.READ,
+            here,
+            scroll,
+        ),
+        ToolSpec(
+            "browser_upload",
+            "Choose files for a file input. Only files from the project's uploads folder.",
+            UploadArgs,
+            Permission.WRITE,
+            here,
+            upload,
+        ),
+        ToolSpec(
+            "browser_dialogs",
+            "Set how alert/confirm/prompt dialogs are answered (default: accept). "
+            "Dialog messages appear in the next page state.",
+            DialogArgs,
+            Permission.EXECUTE,
+            here,
+            dialogs,
         ),
         ToolSpec(
             "browser_read",

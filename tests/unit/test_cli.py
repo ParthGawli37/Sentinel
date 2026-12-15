@@ -18,6 +18,7 @@ runner = CliRunner()
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("SENTINEL_HOME", str(tmp_path))
+    monkeypatch.setenv("SENTINEL_KEYRING", "off")
     for key in ("NVIDIA_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY"):
         monkeypatch.delenv(key, raising=False)
     return tmp_path
@@ -157,3 +158,19 @@ def test_schedule_commands(home: Path, http: HttpAdapter, monkeypatch: pytest.Mo
     for cmd in (["pause", "x"], ["resume", "x"], ["remove", "x"]):
         assert runner.invoke(cli.app, ["schedule", *cmd, "-p", "demo"]).exit_code == 2
     assert runner.invoke(cli.app, ["schedule", "list", "-p", "zz"]).exit_code == 2
+
+
+def test_keys_commands(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sentinel.workspace.keys import MemoryKeyStore
+
+    store = MemoryKeyStore()
+    services = build_services(home, {}, keys=store)
+    monkeypatch.setattr(cli, "_services", lambda headless=True: services)
+    out = runner.invoke(cli.app, ["keys", "set", "nim"], input="nvapi-secret-123\n")
+    assert out.exit_code == 0 and "nvapi-secret-123" not in out.output
+    assert store.values == {"nim": "nvapi-secret-123"}
+    listing = runner.invoke(cli.app, ["keys", "list"]).output
+    assert "keyring" in listing and "nvapi" not in listing
+    assert runner.invoke(cli.app, ["keys", "set", "ollama"], input="x\n").exit_code == 2
+    assert "Removed." in runner.invoke(cli.app, ["keys", "remove", "nim"]).output
+    assert "No key" in runner.invoke(cli.app, ["keys", "remove", "nim"]).output

@@ -83,3 +83,33 @@ def test_unknown_models_are_flagged(tmp_path: Path) -> None:
     specs = ["nim:nvidia/real", "nim:nvidia/typo", "groq:anything"]
     assert s.providers.unknown_models(specs, lister=lister) == ["nim:nvidia/typo"]
     assert s.providers.unknown_models(["nim:nvidia/typo"]) == []  # no key: skipped
+
+
+def test_keyring_comes_before_environment(tmp_path: Path) -> None:
+    from sentinel.workspace.keys import MemoryKeyStore
+
+    store = MemoryKeyStore({"groq": "gsk-from-keyring"})
+    s = build_services(
+        tmp_path, {"NVIDIA_API_KEY": "nvapi-env", "GROQ_API_KEY": "gsk-env"}, keys=store
+    )
+    by_name = {p.name: p for p in s.providers.status()}
+    assert by_name["groq"].key_source == "keyring" and by_name["nim"].key_source == "environment"
+    assert by_name["ollama"].key_source == "not needed" and by_name["openrouter"].key_source == ""
+    assert "gsk-from-keyring" in s.providers.secrets() and "gsk-env" not in s.providers.secrets()
+    s.providers.set_key("openrouter", "  sk-or-1  ")
+    assert store.values["openrouter"] == "sk-or-1"
+    with pytest.raises(ConfigError, match="empty"):
+        s.providers.set_key("nim", "   ")
+    assert s.providers.remove_key("groq") and "gsk-env" in s.providers.secrets()
+
+
+def test_keyring_store_without_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    import keyring
+    from keyring.backends.fail import Keyring as FailKeyring
+
+    from sentinel.workspace.keys import KeyringStore
+
+    monkeypatch.setattr(keyring, "get_keyring", lambda: FailKeyring())
+    keyring.set_keyring(FailKeyring())
+    store = KeyringStore()
+    assert store.get("nim") is None and store.delete("nim") is False

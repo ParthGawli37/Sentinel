@@ -13,34 +13,53 @@ from pathlib import Path
 from playwright.sync_api import (
     Browser,
     ConsoleMessage,
+    Dialog,
     Page,
     Playwright,
     Response,
     sync_playwright,
 )
+from playwright.sync_api import Error as PlaywrightError
 from pydantic import BaseModel, Field
 
 _TAG_ELEMENTS_JS = """
 () => {
-  const sel = 'a[href], button, input, select, textarea, [role=button], [role=link], [onclick]';
+  const sel = 'a[href], button, input, select, textarea, summary, [role=button], [role=link],' +
+              ' [role=tab], [role=slider], [onclick], [ondblclick], [draggable=true],' +
+              ' [contenteditable=true], .ui-slider-handle';
   const out = [];
   let n = 0;
-  for (const el of document.querySelectorAll(sel)) {
-    const r = el.getBoundingClientRect();
-    const style = window.getComputedStyle(el);
-    if (r.width === 0 || r.height === 0 || style.visibility === 'hidden') continue;
-    n += 1;
-    const id = 'e' + n;
-    el.setAttribute('data-sentinel-id', id);
-    const label = (el.getAttribute('aria-label') || el.innerText || el.value ||
+  const seen = new Set();
+  const visit = (root, shadow) => {
+    for (const el of root.querySelectorAll(sel)) {
+      if (n >= 120 || seen.has(el)) continue;
+      seen.add(el);
+      const r = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      if (r.width === 0 || r.height === 0 || style.visibility === 'hidden') continue;
+      n += 1;
+      const id = 'e' + n;
+      el.setAttribute('data-sentinel-id', id);
+      let label = (el.getAttribute('aria-label') || el.innerText || el.value ||
                    el.getAttribute('placeholder') || el.getAttribute('name') ||
-                   el.getAttribute('title') || '').trim().replace(/\\s+/g, ' ');
-    out.push({
-      id, tag: el.tagName.toLowerCase(), type: el.getAttribute('type') || '',
-      label: label.slice(0, 80), href: el.getAttribute('href') || ''
-    });
-    if (n >= 80) break;
-  }
+                   el.getAttribute('title') || el.id || '').trim().replace(/\\s+/g, ' ');
+      if (!label && el.id) {
+        const lab = document.querySelector('label[for="' + el.id + '"]');
+        if (lab) label = lab.innerText.trim();
+      }
+      const options = el.tagName === 'SELECT'
+        ? Array.from(el.options).slice(0, 15).map(o => o.label || o.value) : [];
+      out.push({
+        id, tag: el.tagName.toLowerCase(), type: el.getAttribute('type') || '',
+        label: label.slice(0, 80), href: el.getAttribute('href') || '',
+        options, shadow
+      });
+    }
+    for (const host of root.querySelectorAll('*')) {
+      if (host.shadowRoot) visit(host.shadowRoot, true);
+    }
+  };
+  visit(document, false);
   return out;
 }
 """
@@ -52,11 +71,31 @@ class Element(BaseModel):
     type: str = ""
     label: str = ""
     href: str = ""
+    options: list[str] = Field(default_factory=list[str])
+    shadow: bool = False
 
     def describe(self) -> str:
         kind = f"{self.tag}[{self.type}]" if self.type else self.tag
         extra = f" -> {self.href}" if self.href else ""
+        if self.options:
+            extra += " options: " + ", ".join(repr(o) for o in self.options)
+        if self.shadow:
+            extra += " (in shadow DOM)"
         return f"{self.id}: {kind} '{self.label}'{extra}"
+
+
+class StalePageError(Exception):
+    """The agent acted on element IDs from a page that is no longer showing."""
+
+
+class UnknownElementError(Exception):
+    """The agent named an element ID that is not on the current page."""
+
+
+def is_noise(url: str) -> bool:
+    """Requests whose failure says nothing about the app (browsers ask for these)."""
+    path = url.split("?", 1)[0].lower()
+    return path.endswith("/favicon.ico") or path.endswith("/apple-touch-icon.png")
 
 
 class PageState(BaseModel):
@@ -67,16 +106,26 @@ class PageState(BaseModel):
     elements: list[Element] = Field(default_factory=list[Element])
     console_errors: list[str] = Field(default_factory=list[str])
     failed_requests: list[str] = Field(default_factory=list[str])
+    dialogs: list[str] = Field(default_factory=list[str])
+    action: str = ""
+
+    def element(self, element_id: str) -> Element | None:
+        return next((e for e in self.elements if e.id == element_id), None)
 
     def summary(self, max_text: int = 1500) -> str:
-        lines = [f"URL: {self.url}", f"Title: {self.title}"]
+        lines: list[str] = []
+        if self.action:
+            lines.append(f"Done: {self.action}")
+        lines += [f"Now on page: '{self.title}' at {self.url}"]
         if self.status is not None:
             lines.append(f"HTTP status: {self.status}")
         if self.console_errors:
             lines.append("Console errors: " + " | ".join(self.console_errors[:5]))
         if self.failed_requests:
             lines.append("Failed requests: " + " | ".join(self.failed_requests[:5]))
-        lines.append("Interactive elements:")
+        if self.dialogs:
+            lines.append("Dialogs shown: " + " | ".join(self.dialogs[:5]))
+        lines.append("Interactive elements (IDs are valid for this page only):")
         if self.elements:
             lines.extend(f"  {e.describe()}" for e in self.elements)
         else:
@@ -102,6 +151,10 @@ class BrowserSession:
         self._page: Page | None = None
         self._console: list[str] = []
         self._failed: list[str] = []
+        self._dialogs: list[str] = []
+        self.dialog_action = "accept"
+        self.prompt_text = ""
+        self._last: PageState | None = None
 
     @property
     def current_url(self) -> str:
@@ -116,18 +169,29 @@ class BrowserSession:
             page.on("console", self._on_console)
             page.on("pageerror", lambda e: self._console.append(str(e)))
             page.on("response", self._on_response)
+            page.on("dialog", self._on_dialog)
             self._page = page
         return self._page
 
     def _on_console(self, msg: ConsoleMessage) -> None:
-        if msg.type == "error":
+        if msg.type == "error" and not is_noise(str(msg.location.get("url", ""))):
             self._console.append(msg.text)
 
     def _on_response(self, resp: Response) -> None:
-        if resp.status >= 400:
+        if resp.status >= 400 and not is_noise(resp.url):
             self._failed.append(f"{resp.status} {resp.url}")
 
-    def _state(self, status: int | None = None) -> PageState:
+    def _on_dialog(self, dialog: Dialog) -> None:
+        self._dialogs.append(f"{dialog.type}: '{dialog.message}' ({self.dialog_action}ed)")
+        if self.dialog_action == "accept":
+            if dialog.type == "prompt":
+                dialog.accept(self.prompt_text)
+            else:
+                dialog.accept()
+        else:
+            dialog.dismiss()
+
+    def _state(self, status: int | None = None, action: str = "") -> PageState:
         page = self._ensure()
         page.wait_for_load_state("domcontentloaded")
         raw: list[dict[str, str]] = page.evaluate(_TAG_ELEMENTS_JS)
@@ -140,32 +204,119 @@ class BrowserSession:
             elements=[Element.model_validate(e) for e in raw],
             console_errors=list(self._console),
             failed_requests=list(self._failed),
+            dialogs=list(self._dialogs),
+            action=action,
         )
         self._console.clear()
         self._failed.clear()
+        self._dialogs.clear()
+        self._last = state
         return state
 
     def goto(self, url: str) -> PageState:
         page = self._ensure()
         resp = page.goto(url, wait_until="domcontentloaded", timeout=30_000)
-        return self._state(resp.status if resp is not None else None)
+        return self._state(resp.status if resp is not None else None, action=f"opened {url}")
+
+    def _target(self, element_id: str) -> tuple[Page, str, str]:
+        """Check the ID belongs to the page on screen; return (page, selector, description)."""
+        page = self._ensure()
+        last = self._last
+        if last is None:
+            raise StalePageError("No page has been read yet. Open a page first.")
+        if page.url != last.url:
+            raise StalePageError(
+                f"The page changed to {page.url} since you last looked at {last.url}. "
+                "Call browser_read and use the new element IDs."
+            )
+        el = last.element(element_id)
+        if el is None:
+            known = f"e1..e{len(last.elements)}" if last.elements else "none"
+            raise UnknownElementError(
+                f"{element_id} is not on the current page '{last.title}' ({last.url}). "
+                f"Valid IDs here: {known}."
+            )
+        where = f"on '{last.title}'"
+        return page, f"[data-sentinel-id='{element_id}']", f"{el.describe()} {where}"
+
+    def _settle(self, page: Page) -> None:
+        page.wait_for_timeout(300)
 
     def click(self, element_id: str) -> PageState:
-        page = self._ensure()
-        page.click(f"[data-sentinel-id='{element_id}']", timeout=10_000)
-        page.wait_for_timeout(300)
-        return self._state()
+        page, sel, desc = self._target(element_id)
+        page.click(sel, timeout=10_000)
+        self._settle(page)
+        return self._state(action=f"clicked {desc}")
+
+    def double_click(self, element_id: str) -> PageState:
+        page, sel, desc = self._target(element_id)
+        page.dblclick(sel, timeout=10_000)
+        self._settle(page)
+        return self._state(action=f"double-clicked {desc}")
+
+    def hover(self, element_id: str) -> PageState:
+        page, sel, desc = self._target(element_id)
+        page.hover(sel, timeout=10_000)
+        self._settle(page)
+        return self._state(action=f"hovered over {desc}")
 
     def fill(self, element_id: str, text: str) -> PageState:
+        page, sel, desc = self._target(element_id)
+        page.fill(sel, text, timeout=10_000)
+        return self._state(action=f"typed {text!r} into {desc}")
+
+    def select(self, element_id: str, option: str) -> PageState:
+        page, sel, desc = self._target(element_id)
+        try:
+            page.select_option(sel, label=option, timeout=5_000)
+        except PlaywrightError:
+            page.select_option(sel, value=option, timeout=5_000)
+        self._settle(page)
+        return self._state(action=f"selected {option!r} in {desc}")
+
+    def drag(self, source_id: str, target_id: str | None, dx: int = 0, dy: int = 0) -> PageState:
+        page, src, desc = self._target(source_id)
+        if target_id:
+            _, dst, tdesc = self._target(target_id)
+            page.drag_and_drop(src, dst, timeout=10_000)
+            action = f"dragged {desc} onto {tdesc}"
+        else:
+            box = page.locator(src).bounding_box()
+            if box is None:
+                raise UnknownElementError(f"{source_id} has no position on screen.")
+            x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(x + dx, y + dy, steps=10)
+            page.mouse.up()
+            action = f"dragged {desc} by ({dx}, {dy}) pixels"
+        self._settle(page)
+        return self._state(action=action)
+
+    def scroll(self, element_id: str | None = None, dy: int = 600) -> PageState:
         page = self._ensure()
-        page.fill(f"[data-sentinel-id='{element_id}']", text, timeout=10_000)
-        return self._state()
+        if element_id:
+            page, sel, desc = self._target(element_id)
+            page.locator(sel).scroll_into_view_if_needed(timeout=10_000)
+            action = f"scrolled to {desc}"
+        else:
+            page.mouse.wheel(0, dy)
+            action = f"scrolled the page by {dy} pixels"
+        self._settle(page)
+        return self._state(action=action)
+
+    def upload(self, element_id: str, files: list[Path]) -> PageState:
+        page, sel, desc = self._target(element_id)
+        page.set_input_files(sel, [str(f) for f in files], timeout=10_000)
+        self._settle(page)
+        names = ", ".join(f.name for f in files)
+        return self._state(action=f"chose file(s) {names} in {desc}")
 
     def press(self, key: str) -> PageState:
         page = self._ensure()
         page.keyboard.press(key)
-        page.wait_for_timeout(300)
-        return self._state()
+        self._settle(page)
+        return self._state(action=f"pressed {key}")
 
     def read(self) -> PageState:
         return self._state()
@@ -179,6 +330,7 @@ class BrowserSession:
         if self._pw is not None:
             self._pw.stop()
         self._pw = self._browser = self._page = None
+        self._last = None
 
 
 def print_pdf(html_path: str, pdf_path: str, channel: str | None = None) -> None:

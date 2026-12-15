@@ -27,11 +27,13 @@ app = typer.Typer(
 )
 project_app = typer.Typer(help="Create and inspect projects (one per app under test).")
 models_app = typer.Typer(help="Find models and choose which ones Sentinel uses.")
+keys_app = typer.Typer(help="Store API keys in the OS keyring (Windows Credential Manager).")
 findings_app = typer.Typer(help="Review findings: list, verify or reject.")
 knowledge_app = typer.Typer(help="What Sentinel has learned about an app.")
 schedule_app = typer.Typer(help="Recurring tasks that `sentinel watch` runs unattended.")
 app.add_typer(project_app, name="project")
 app.add_typer(models_app, name="models")
+app.add_typer(keys_app, name="keys")
 app.add_typer(findings_app, name="findings")
 app.add_typer(knowledge_app, name="knowledge")
 app.add_typer(schedule_app, name="schedule")
@@ -119,9 +121,45 @@ def providers() -> None:
     """Show model providers and whether their API key is set."""
     table = Table("Provider", "Key", "Endpoint")
     for p in _services().providers.status():
-        key = "[green]set[/]" if p.configured else f"[red]missing[/] ({p.key_env})"
+        key = (
+            f"[green]set[/] ({p.key_source})"
+            if p.configured
+            else f"[red]missing[/] (sentinel keys set {p.name})"
+        )
         table.add_row(p.label, key if p.key_env else "[dim]not needed[/]", p.base_url)
     console.print(table)
+
+
+@keys_app.command("set")
+def keys_set(
+    provider: Annotated[str, typer.Argument(help="nim, groq or openrouter.")],
+) -> None:
+    """Save a provider's API key in the Windows Credential Manager (OS keyring)."""
+    value = typer.prompt(f"Paste the {provider} API key (hidden)", hide_input=True)
+    try:
+        _services().providers.set_key(provider, value)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"Saved the {provider} key in the OS keyring.")
+
+
+@keys_app.command("list")
+def keys_list() -> None:
+    """Show where each provider's key comes from. Never shows the key itself."""
+    table = Table("Provider", "Key from")
+    for p in _services().providers.status():
+        table.add_row(p.name, p.key_source or "[red]missing[/]")
+    console.print(table)
+
+
+@keys_app.command("remove")
+def keys_remove(provider: str) -> None:
+    """Delete a provider's key from the OS keyring."""
+    try:
+        removed = _services().providers.remove_key(provider)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print("Removed." if removed else "No key was stored in the keyring for it.")
 
 
 @models_app.command("list")

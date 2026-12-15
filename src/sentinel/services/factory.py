@@ -27,6 +27,7 @@ from sentinel.tools.browser import browser_tools
 from sentinel.tools.builtin import finish_tool, http_get_tool
 from sentinel.tools.common import ScreenTracker, common_tools
 from sentinel.tools.contract import Toolkit
+from sentinel.workspace.keys import KeyringStore, KeyStore, MemoryKeyStore
 from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.profiles import Project
 
@@ -50,10 +51,17 @@ def build_services(
     env: Mapping[str, str] | None = None,
     *,
     headless: bool = True,
+    keys: KeyStore | None = None,
 ) -> Services:
+    """``keys`` defaults to the OS keyring for a real run (no ``env`` given) and to an
+    empty in-memory store when an ``env`` is passed (tests), or SENTINEL_KEYRING=off."""
+    real = env is None
     env = dict(os.environ) if env is None else env
     home = home or sentinel_home(env)
-    providers = ProviderService(home, env)
+    if keys is None:
+        use_keyring = real and env.get("SENTINEL_KEYRING", "").lower() != "off"
+        keys = KeyringStore() if use_keyring else MemoryKeyStore()
+    providers = ProviderService(home, env, keys)
     channel = env.get("SENTINEL_BROWSER") or None
 
     def routed(role: str) -> Callable[[ProgressSink], LLMClient]:
@@ -73,7 +81,7 @@ def build_services(
         screen = ScreenTracker()
         session = BrowserSession(channel=channel, headless=headless)
         specs = [
-            *browser_tools(session, knowledge, screen),
+            *browser_tools(session, knowledge, screen, project.root / "uploads"),
             *common_tools(screen, knowledge, FindingStore(project.db)),
             http_get_tool(HttpAdapter()),
             finish_tool(),
