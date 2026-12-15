@@ -1,4 +1,5 @@
 import dataclasses
+import io
 from pathlib import Path
 
 import pytest
@@ -313,3 +314,15 @@ def test_setup_saves_key_and_models(home: Path, monkeypatch: pytest.MonkeyPatch)
         "planner": ["groq:x/nemotron-a"],
         "actor": ["groq:x/nemotron-a"],
     }
+
+
+def test_logo_face_beside_the_word_or_above_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rich.console import Console
+
+    for width, beside in ((120, True), (80, False)):
+        out = Console(width=width, record=True, file=io.StringIO())
+        monkeypatch.setattr(cli, "console", out)
+        cli._logo()  # type: ignore[attr-defined]
+        lines = out.export_text().splitlines()
+        assert len(lines) == (9 if beside else 14)
+        assert ("███   ███" in lines[4]) and (("██████" in lines[2]) is beside)

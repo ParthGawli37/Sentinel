@@ -881,13 +881,28 @@ GUIDE = (
 
 
 def _logo() -> None:
-    pad = " " * 21  # centres the face over the word
+    """The guardian face beside the word SENTINEL; above it in a narrow window."""
     eye = "[bold #e6ffb3]███[/][#00c853]"
-    for line in FACE.strip("\n").splitlines():
-        console.print(f"{pad}[#00c853]{line.replace('{eye}', eye)}[/]", highlight=False)
+    face = [f"[#00c853]{f.replace('{eye}', eye)}[/]" for f in FACE.strip("\n").splitlines()]
     colours = ["#87ff5f", "#5fff5f", "#00e676", "#00c853", "#00a844"]
-    for line, colour in zip(LOGO.strip("\n").splitlines(), colours, strict=False):
-        console.print(f"[bold {colour}]{line}[/]", highlight=False)
+    word = [
+        f"[bold {c}]{line}[/]"
+        for line, c in zip(LOGO.strip("\n").splitlines(), colours, strict=False)
+    ]
+    plain = FACE.strip("\n").replace("{eye}", "███").splitlines()
+    width = max(len(p) for p in plain) + 2
+    if console.width >= width + 4 + max(len(w) for w in LOGO.strip("\n").splitlines()):
+        top = (len(face) - len(word)) // 2
+        for i, line in enumerate(face):
+            pad = " " * (width - len(plain[i]))
+            j = i - top
+            right = word[j] if 0 <= j < len(word) else ""
+            console.print(f"{line}{pad}  {right}", highlight=False)
+        return
+    for line in face:
+        console.print(" " * 21 + line, highlight=False)
+    for line in word:
+        console.print(line, highlight=False)
 
 
 def _home_screen(services: Services) -> None:
