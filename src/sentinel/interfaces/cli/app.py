@@ -146,10 +146,17 @@ def models_use(
 ) -> None:
     """Set the model chain for a role, e.g. `models use actor nim:<id> groq:<id>`."""
     try:
-        saved = _services().providers.set_routes(role, routes)
+        providers = _services().providers
+        saved = providers.set_routes(role, routes)
     except SentinelError as exc:
         raise _fail(exc) from exc
     console.print(f"{role}: " + " -> ".join(saved))
+    for route in providers.unknown_models(saved):
+        provider = route.split(":", 1)[0]
+        console.print(
+            f"[yellow]Warning: {route} is not in the {provider} model list. "
+            f"Check the ID with `sentinel models list {provider}`.[/yellow]"
+        )
 
 
 @models_app.command("show")

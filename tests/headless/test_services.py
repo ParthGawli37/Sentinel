@@ -68,3 +68,18 @@ def test_device_service_and_android_toolkit(tmp_path: Path) -> None:
     assert names[0] == "android_install" and "browser_open" in names
     kit.close()
     project.close()
+
+
+def test_unknown_models_are_flagged(tmp_path: Path) -> None:
+    from sentinel.core.errors import ProviderError
+
+    s = build_services(tmp_path, {})
+
+    def lister(provider: str) -> list[str]:
+        if provider == "groq":
+            raise ProviderError("offline")
+        return ["nvidia/real"]
+
+    specs = ["nim:nvidia/real", "nim:nvidia/typo", "groq:anything"]
+    assert s.providers.unknown_models(specs, lister=lister) == ["nim:nvidia/typo"]
+    assert s.providers.unknown_models(["nim:nvidia/typo"]) == []  # no key: skipped

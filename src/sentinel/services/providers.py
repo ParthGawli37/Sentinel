@@ -7,7 +7,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from sentinel.core.errors import ConfigError
+from sentinel.core.errors import ConfigError, SentinelError
 from sentinel.llm.client import LLMClient, OpenAICompatClient
 from sentinel.llm.providers import PROVIDERS, ModelRoute, get_provider, resolve_key
 from sentinel.llm.router import FallbackHook, Router
@@ -44,6 +44,30 @@ class ProviderService:
 
     def list_models(self, provider: str) -> list[str]:
         return self._client(ModelRoute(provider=provider, model="-")).list_models()
+
+    def unknown_models(
+        self, specs: list[str], *, lister: Callable[[str], list[str]] | None = None
+    ) -> list[str]:
+        """Routes whose model the provider does not list. Best effort: a provider that
+        has no key or cannot be reached is skipped, so this never blocks `models use`."""
+        list_fn = lister or self.list_models
+        known: dict[str, list[str] | None] = {}
+        unknown: list[str] = []
+        for spec in specs:
+            route = ModelRoute.parse(spec)
+            if route.provider not in known:
+                provider = get_provider(route.provider)
+                if lister is None and provider.key_env and resolve_key(provider, self._env) is None:
+                    known[route.provider] = None
+                else:
+                    try:
+                        known[route.provider] = list_fn(route.provider)
+                    except SentinelError:
+                        known[route.provider] = None
+            models = known[route.provider]
+            if models is not None and route.model not in models:
+                unknown.append(str(route))
+        return unknown
 
     def routes(self) -> dict[str, list[str]]:
         roles = self._settings.load().roles
