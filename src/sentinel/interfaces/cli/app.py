@@ -859,6 +859,19 @@ LOGO = r"""
       ██ ██      ██  ██ ██    ██    ██ ██  ██ ██ ██      ██
  ███████ ███████ ██   ████    ██    ██ ██   ████ ███████ ███████"""
 
+# Sentinel's own guardian face (an original drawing): a round helmet, a visor band
+# with two glowing eyes ({eye} marks them) and a grille for a mouth.
+FACE = r"""
+     ▄▄▄███████▄▄▄
+  ▄██▀▀    █    ▀▀██▄
+ ██    ▄▄▄▄█▄▄▄▄    ██
+██  ▄█▀▀▀▀▀▀▀▀▀▀▀█▄  ██
+██  █  {eye}   {eye}  █  ██
+██  ▀█▄▄▄▄▄▄▄▄▄▄▄█▀  ██
+ ██   ▐█ █ █ █ █▌   ██
+  ▀██▄ ▀▀▀▀▀▀▀▀▀ ▄██▀
+     ▀▀▀█████▀▀▀"""
+
 GUIDE = (
     "[bold]Paste a site URL[/], type a [cyan]number[/] to pick "
     "([yellow]★[/] = recommended), or just type.\n"
@@ -868,6 +881,10 @@ GUIDE = (
 
 
 def _logo() -> None:
+    pad = " " * 21  # centres the face over the word
+    eye = "[bold #e6ffb3]███[/][#00c853]"
+    for line in FACE.strip("\n").splitlines():
+        console.print(f"{pad}[#00c853]{line.replace('{eye}', eye)}[/]", highlight=False)
     colours = ["#87ff5f", "#5fff5f", "#00e676", "#00c853", "#00a844"]
     for line, colour in zip(LOGO.strip("\n").splitlines(), colours, strict=False):
         console.print(f"[bold {colour}]{line}[/]", highlight=False)
