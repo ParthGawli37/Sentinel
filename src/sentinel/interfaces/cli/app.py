@@ -337,6 +337,21 @@ def report(
         console.print(f"PDF:  {files.pdf}")
 
 
+@app.command()
+def summary(
+    project: ProjectOpt,
+    pdf: Annotated[bool, typer.Option(help="Also print a PDF.")] = False,
+) -> None:
+    """One report across all runs of a project: trends and which issues are new or open."""
+    try:
+        files = _services().reports.summary(project, pdf=pdf)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"HTML: {files.html}")
+    if files.pdf:
+        console.print(f"PDF:  {files.pdf}")
+
+
 @findings_app.command("list")
 def findings_list(
     project: ProjectOpt,

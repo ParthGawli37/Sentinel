@@ -4,6 +4,8 @@ A local, terminal-first QA agent. Give it a task in plain language; it drives a 
 
 Status: early development. See [the week-one plan](docs/plan-week1.md) and [the blueprint](docs/blueprint.md).
 
+![A Sentinel task report: verdict, charts, run timeline and findings with screenshots](docs/images/report.png)
+
 ## Quick start (Windows)
 
 Needs [uv](https://docs.astral.sh/uv/) (`winget install astral-sh.uv`). uv installs Python 3.12 for you.
@@ -21,11 +23,14 @@ Later, to get the newest version: `git pull` then `uv sync`.
 
 Sentinel ships a tiny practice shop with bugs planted on purpose (a missing page, a broken search, a login message that says "undefined", a broken image). It uses Microsoft Edge, which every Windows PC has, so there is nothing else to install.
 
-1. Set your NIM key once, then open a **new** cmd window:
+1. Save your NIM key once. It goes into Windows Credential Manager, not a file. You paste it at a hidden prompt:
 
    ```bat
-   setx NVIDIA_API_KEY "nvapi-your-key"
+   uv run sentinel keys set nim
+   uv run sentinel keys list
    ```
+
+   (A `NVIDIA_API_KEY` environment variable also works; the keyring is checked first.)
 
 2. Choose the model (pick a Nemotron model whose card says it supports tool calling):
 
@@ -59,7 +64,27 @@ Sentinel ships a tiny practice shop with bugs planted on purpose (a missing page
    uv run sentinel knowledge show -p demo-site
    ```
 
-Run the same task again and Sentinel starts with what it learned (pages it has seen, notes it saved).
+Run the same task again and Sentinel starts with what it learned (pages it has seen, notes it saved). After a few runs, see the trend across all of them:
+
+```bat
+uv run sentinel summary -p demo-site
+```
+
+![The project summary: findings per run, outcomes, and which issues are new, still open or not seen](docs/images/summary.png)
+
+## Try it on a public practice site
+
+Sentinel can drive forms, dropdowns, checkboxes, alerts and prompts, hover menus, double-click, drag and drop, sliders, file upload and Shadow DOM. A public automation-practice page is a good place to see that. The site's address lives only in your local project, never in this repository.
+
+```bat
+uv run sentinel project create practice --url https://testautomationpractice.blogspot.com/ --env local
+mkdir "%LOCALAPPDATA%\Sentinel\projects\practice\uploads"
+echo hello> "%LOCALAPPDATA%\Sentinel\projects\practice\uploads\hello.txt"
+uv run sentinel run "Fill the form with test data, pick a country, try all three alert buttons, hover Point Me, double-click Copy Text, upload hello.txt and check the Shadow DOM section. Record anything that does not work." -p practice --headed --allow write
+uv run sentinel report TASK-ID -p practice --pdf
+```
+
+`--env local` lets clicks and typing run without asking each time. Uploads are a write, so they need `--allow write`, and only files in the project's `uploads` folder can be chosen.
 
 `sentinel doctor` lists what your machine has and what each capability still needs.
 
@@ -91,7 +116,7 @@ If more than one device is connected, set `ANDROID_SERIAL` to the one to use (se
 
 ## Run unattended (24/7)
 
-Schedule tasks, then leave `sentinel watch` running. Each run is headless: anything that would need your approval is **denied**, so grant what a schedule may do with `--allow`. Every run writes its normal report, and a schedule pauses itself after 3 failed runs in a row (for example an expired key or a site that's down).
+Schedule tasks, then leave `sentinel watch` running. Each run is headless: anything that would need your approval is **denied**, so grant what a schedule may do with `--allow`. Every run writes its normal report and refreshes the project summary (`reports\summary\index.html`), and a schedule pauses itself after 3 failed runs in a row (for example an expired key or a site that's down).
 
 ```bat
 uv run sentinel schedule add "Open every page in the header and record any errors" -p demo-site --every 60
@@ -110,8 +135,7 @@ schtasks /Create /SC ONLOGON /TN "Sentinel watch" /TR "cmd /c cd /d C:\path\to\s
 
 ## Your own app
 
-1. Put your model key in an environment variable (never in a file in this repo):
-   `setx NVIDIA_API_KEY "nvapi-..."` then open a new terminal. Groq (`GROQ_API_KEY`) and OpenRouter (`OPENROUTER_API_KEY`) work the same way; Ollama needs no key.
+1. Save your model key in the OS keyring: `uv run sentinel keys set nim` (also `groq`, `openrouter`; Ollama needs no key). Environment variables (`NVIDIA_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`) work too. Never put a key in a file in this repo.
 2. Pick the model chain Sentinel uses. Find an ID, then set it (later IDs are fallbacks):
 
    ```bat
@@ -138,7 +162,9 @@ Sentinel shows its plan, each step and the evidence it saved, and asks before an
 | `sentinel report <task> -p demo --pdf` | Rebuild the HTML report, plus a PDF |
 | `sentinel findings list/verify/reject` | Review findings; only a person marks them verified |
 | `sentinel knowledge show/note/forget -p demo` | What Sentinel remembers about the app |
-| `sentinel providers` | Which provider keys are set |
+| `sentinel summary -p demo` | One report across all runs: trend, new / open / not-seen issues |
+| `sentinel keys set/list/remove` | Provider keys in Windows Credential Manager |
+| `sentinel providers` | Which provider keys are set, and from where |
 
 Data lives in `%LOCALAPPDATA%\Sentinel` (override with `SENTINEL_HOME`), never in this repository.
 

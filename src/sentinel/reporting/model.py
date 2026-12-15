@@ -52,6 +52,23 @@ def _bars(items: list[tuple[str, int, str]], *, of_total: bool = False) -> list[
     return [Bar(label=k, value=v, color=c, share=(v / base if base else 0.0)) for k, v, c in items]
 
 
+def finding_shots(finding: Finding, by_id: dict[str, EvidenceItem]) -> list[EvidenceItem]:
+    """Screenshots for a finding: the ones the agent cited first (they show the page
+    where the problem was seen), then the one taken when it was recorded."""
+    shots = [by_id[i] for i in finding.evidence_ids if i in by_id and by_id[i].kind == "screenshot"]
+    return sorted(shots, key=lambda e: e.note.startswith("finding:"))
+
+
+def finding_page(finding: Finding, by_id: dict[str, EvidenceItem]) -> str:
+    """The page a finding is about: the URL in its first cited screenshot's note,
+    else where the browser was when it was recorded."""
+    for e in finding_shots(finding, by_id):
+        m = _URL.search(e.note)
+        if m:
+            return m.group(0)
+    return finding.url
+
+
 def step_outcome(step: StepRecord) -> str:
     if step.decision == "deny":
         return "denied"
@@ -142,22 +159,10 @@ class TaskReport(BaseModel):
         return {s.step: s.evidence for s in self.shots if s.step is not None}
 
     def finding_page(self, finding: Finding) -> str:
-        """The page a finding is about: the URL in its first cited screenshot's note,
-        else where the browser was when it was recorded."""
-        for e in self.finding_shots(finding):
-            m = _URL.search(e.note)
-            if m:
-                return m.group(0)
-        return finding.url
+        return finding_page(finding, self.evidence_by_id)
 
     def finding_shots(self, finding: Finding) -> list[EvidenceItem]:
-        """Screenshots for a finding: the ones the agent cited first (they show the page
-        where the problem was seen), then the one taken when it was recorded."""
-        by_id = self.evidence_by_id
-        shots = [
-            by_id[i] for i in finding.evidence_ids if i in by_id and by_id[i].kind == "screenshot"
-        ]
-        return sorted(shots, key=lambda e: e.note.startswith("finding:"))
+        return finding_shots(finding, self.evidence_by_id)
 
 
 def build_task_report(

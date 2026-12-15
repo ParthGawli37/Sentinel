@@ -41,10 +41,13 @@ class ScheduleService:
         tasks: TaskService,
         *,
         clock: Clock = lambda: datetime.now(UTC),
+        on_run: Callable[[str], None] | None = None,
     ) -> None:
+        """``on_run(project)`` runs after each scheduled run, e.g. to refresh the summary."""
         self._projects = ProjectStore(home)
         self._tasks = tasks
         self._clock = clock
+        self._on_run = on_run
 
     def add(
         self,
@@ -144,6 +147,11 @@ class ScheduleService:
                 report=None,
                 error=str(exc),
             )
+        if self._on_run is not None:
+            try:
+                self._on_run(project)
+            except SentinelError as exc:
+                sink.publish(ProgressEvent(kind="watch.summary_failed", message=str(exc)))
         updated = self._with(
             project,
             lambda s: s.record_run(

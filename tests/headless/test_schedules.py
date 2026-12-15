@@ -141,3 +141,26 @@ def test_watch_recovers_then_runs_until_stopped(home: Path, http: HttpAdapter) -
     assert count == 1
     kinds = [e.kind for e in sink.events]
     assert kinds[0] == "watch.recovered" and "watch.done" in kinds
+
+
+def test_watch_refreshes_summary_after_each_run(home: Path, http: HttpAdapter) -> None:
+    from sentinel.core.errors import NotFoundError
+
+    def factory(_s: ProgressSink) -> LLMClient:
+        return _llm(1)
+
+    tasks = TaskService(
+        home, llm=factory, tools=lambda _p: Toolkit([http_get_tool(http), finish_tool()])
+    )
+    seen: list[str] = []
+
+    def on_run(project: str) -> None:
+        seen.append(project)
+        raise NotFoundError("summary broke")
+
+    svc = ScheduleService(home, tasks, clock=Clock(), on_run=on_run)
+    svc.add("demo", "check", every_minutes=60)
+    sink = RecordingProgressSink()
+    assert len(svc.run_due(sink, CancellationToken())) == 1
+    assert seen == ["demo"]
+    assert any(e.kind == "watch.summary_failed" for e in sink.events)

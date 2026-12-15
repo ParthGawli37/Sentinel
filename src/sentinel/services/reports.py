@@ -9,13 +9,15 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from sentinel.evidence.store import EvidenceStore
-from sentinel.history.store import HistoryStore
+from sentinel.history.store import HistoryStore, TaskStatus
 from sentinel.reporting.findings import Finding, FindingStore, Verification
-from sentinel.reporting.html import render_html
-from sentinel.reporting.model import build_task_report
+from sentinel.reporting.html import render_html, render_summary
+from sentinel.reporting.model import build_task_report, finding_page
+from sentinel.reporting.summary import RunInput, build_summary
 from sentinel.workspace.profiles import ProjectStore
 
 PdfPrinter = Callable[[Path, Path], None]
+_ACTIVE = {TaskStatus.QUEUED, TaskStatus.PLANNING, TaskStatus.EXECUTING}
 
 
 class ReportFiles(BaseModel):
@@ -48,6 +50,45 @@ class ReportService:
         pdf_path: Path | None = None
         if pdf and self._pdf is not None:
             pdf_path = out / "report.pdf"
+            self._pdf(index, pdf_path)
+        return ReportFiles(html=str(index), pdf=str(pdf_path) if pdf_path else None)
+
+    def summary(self, project_name: str, *, pdf: bool = False, limit: int = 200) -> ReportFiles:
+        """One page across all runs. Builds any missing per-run reports so links work."""
+        project = self._projects.open(project_name)
+        reports = project.root / "reports"
+        try:
+            history = HistoryStore(project.db, project.log_dir)
+            store = EvidenceStore(project.evidence_dir, project.db)
+            findings = FindingStore(project.db)
+            runs: list[RunInput] = []
+            for task in history.list(limit):
+                if task.status in _ACTIVE:
+                    continue
+                found = findings.list(task.id)
+                by_id = {e.id: e for e in store.for_task(task.id)}
+                runs.append(
+                    RunInput(
+                        task=task,
+                        steps=len(history.steps(task.id)),
+                        findings=found,
+                        pages={f.id: finding_page(f, by_id) for f in found},
+                    )
+                )
+            summary = build_summary(
+                project=project.profile.name,
+                generated_at=datetime.now(UTC).isoformat(),
+                runs=runs,
+            )
+            missing = [r.task.id for r in runs if not (reports / r.task.id / "index.html").exists()]
+        finally:
+            project.close()
+        for task_id in missing:
+            self.build(project_name, task_id)
+        index = render_summary(summary, reports / "summary")
+        pdf_path: Path | None = None
+        if pdf and self._pdf is not None:
+            pdf_path = index.parent / "summary.pdf"
             self._pdf(index, pdf_path)
         return ReportFiles(html=str(index), pdf=str(pdf_path) if pdf_path else None)
 

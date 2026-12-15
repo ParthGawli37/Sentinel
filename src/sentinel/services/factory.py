@@ -93,6 +93,10 @@ def build_services(
         return Toolkit(specs=specs, closers=[session.close])
 
     reports = ReportService(home, pdf=lambda html, pdf: print_pdf(str(html), str(pdf), channel))
+
+    def refresh_summary(project: str) -> None:
+        reports.summary(project)
+
     tasks = TaskService(
         home,
         llm=llm,
@@ -111,5 +115,5 @@ def build_services(
         knowledge=KnowledgeService(home),
         demo=DemoService(home),
         devices=DeviceService(AdbClient()),
-        schedules=ScheduleService(home, tasks),
+        schedules=ScheduleService(home, tasks, on_run=refresh_summary),
     )

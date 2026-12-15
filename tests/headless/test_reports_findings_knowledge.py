@@ -52,6 +52,17 @@ def test_report_from_records(make_tasks: MakeTasks, home: Path) -> None:
     assert len(list((Path(files.html).parent / "evidence").iterdir())) == 3
 
 
+def test_summary_across_runs(make_tasks: MakeTasks, home: Path) -> None:
+    first = _task_with_finding(make_tasks, home)
+    second = _task_with_finding(make_tasks, home)
+    files = build_services(home, {}).reports.summary("demo")
+    html = Path(files.html).read_text(encoding="utf-8")
+    assert "demo: 2 runs" in html and "Broken page" in html and "2 of 2" in html
+    reports = Path(files.html).parent.parent
+    assert (reports / first / "index.html").exists() and (reports / second / "index.html").exists()
+    assert files.pdf is None
+
+
 def test_findings_triage(make_tasks: MakeTasks, home: Path) -> None:
     _task_with_finding(make_tasks, home)
     findings = build_services(home, {}).findings
