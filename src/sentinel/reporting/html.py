@@ -8,7 +8,7 @@ from pathlib import Path
 from jinja2 import Environment, PackageLoader, select_autoescape
 
 from sentinel.evidence.store import EvidenceItem
-from sentinel.reporting.model import TaskReport, evidence_filename
+from sentinel.reporting.model import OUTCOME_COLORS, TaskReport, evidence_filename, step_outcome
 
 ReadBlob = Callable[[EvidenceItem], bytes]
 
@@ -21,6 +21,8 @@ def _env() -> Environment:
         lstrip_blocks=True,
     )
     env.filters["evfile"] = evidence_filename  # pyright: ignore[reportUnknownMemberType]
+    env.filters["outcome"] = step_outcome  # pyright: ignore[reportUnknownMemberType]
+    env.globals["OUTCOME_COLORS"] = OUTCOME_COLORS  # pyright: ignore[reportUnknownMemberType]
     return env
 
 

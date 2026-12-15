@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 
 from pydantic import BaseModel
@@ -19,8 +20,51 @@ _EXT = {
 }
 
 
+_URL = re.compile(r"https?://\S+")
+
+
 def evidence_filename(item: EvidenceItem) -> str:
     return item.id + _EXT.get(item.media_type, ".bin")
+
+
+# Colours: status palette for severity and outcomes, one blue for magnitude bars.
+SEVERITY_COLORS = {
+    "critical": "#b42318",
+    "high": "#dc3c3d",
+    "medium": "#f18a59",
+    "low": "#8a94a6",
+}
+OUTCOME_COLORS = {"ok": "#0aac23", "problem": "#dc3c3d", "denied": "#fbb315"}
+BAR_BLUE = "#2370cd"
+
+
+class Bar(BaseModel):
+    """One bar of a chart. ``share`` is value / largest value (0..1), for widths."""
+
+    label: str
+    value: int
+    color: str
+    share: float
+
+
+def _bars(items: list[tuple[str, int, str]], *, of_total: bool = False) -> list[Bar]:
+    base = sum(v for _, v, _ in items) if of_total else max((v for _, v, _ in items), default=0)
+    return [Bar(label=k, value=v, color=c, share=(v / base if base else 0.0)) for k, v, c in items]
+
+
+def step_outcome(step: StepRecord) -> str:
+    if step.decision == "deny":
+        return "denied"
+    return "ok" if step.ok else "problem"
+
+
+class Shot(BaseModel):
+    """A screenshot placed in the gallery, tied to the step that took it."""
+
+    evidence: EvidenceItem
+    step: int | None
+    tool: str
+    caption: str
 
 
 class ReportCounts(BaseModel):
@@ -52,6 +96,68 @@ class TaskReport(BaseModel):
         if self.task.status.value != "done":
             return f"Incomplete ({self.task.status.value})"
         return "Issues found" if self.findings else "No issues found"
+
+    @property
+    def verdict_tone(self) -> str:
+        if self.task.status.value != "done":
+            return "warn"
+        return "bad" if self.findings else "ok"
+
+    @property
+    def severity_bars(self) -> list[Bar]:
+        return _bars([(k, v, SEVERITY_COLORS[k]) for k, v in self.counts.by_severity.items()])
+
+    @property
+    def outcome_bars(self) -> list[Bar]:
+        c = Counter(step_outcome(s) for s in self.steps)
+        items = [(k, c.get(k, 0), col) for k, col in OUTCOME_COLORS.items()]
+        return _bars(items, of_total=True)
+
+    @property
+    def tool_bars(self) -> list[Bar]:
+        c = Counter(s.tool for s in self.steps)
+        return _bars([(k, v, BAR_BLUE) for k, v in c.most_common()])
+
+    @property
+    def shots(self) -> list[Shot]:
+        """Every screenshot, in the order taken, captioned from its record."""
+        step_of = {eid: s for s in self.steps for eid in s.evidence_ids}
+        out: list[Shot] = []
+        for e in self.evidence:
+            if e.kind != "screenshot":
+                continue
+            st = step_of.get(e.id)
+            out.append(
+                Shot(
+                    evidence=e,
+                    step=st.seq if st else None,
+                    tool=st.tool if st else e.tool,
+                    caption=e.note,
+                )
+            )
+        return out
+
+    @property
+    def step_shot(self) -> dict[int, EvidenceItem]:
+        return {s.step: s.evidence for s in self.shots if s.step is not None}
+
+    def finding_page(self, finding: Finding) -> str:
+        """The page a finding is about: the URL in its first cited screenshot's note,
+        else where the browser was when it was recorded."""
+        for e in self.finding_shots(finding):
+            m = _URL.search(e.note)
+            if m:
+                return m.group(0)
+        return finding.url
+
+    def finding_shots(self, finding: Finding) -> list[EvidenceItem]:
+        """Screenshots for a finding: the ones the agent cited first (they show the page
+        where the problem was seen), then the one taken when it was recorded."""
+        by_id = self.evidence_by_id
+        shots = [
+            by_id[i] for i in finding.evidence_ids if i in by_id and by_id[i].kind == "screenshot"
+        ]
+        return sorted(shots, key=lambda e: e.note.startswith("finding:"))
 
 
 def build_task_report(
