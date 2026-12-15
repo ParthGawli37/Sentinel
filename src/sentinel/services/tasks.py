@@ -84,13 +84,22 @@ class TaskService:
         planner: Callable[[ProgressSink], LLMClient] | None = None,
         secrets: Iterable[str] = (),
         reporter: Reporter | None = None,
+        project_secrets: Callable[[str], Iterable[str]] | None = None,
     ) -> None:
+        """``project_secrets`` gives extra values to mask for one project, such as its
+        saved test-login password; it is read again at the start of every run."""
         self._projects = ProjectStore(home)
         self._llm = llm
         self._planner = planner
         self._tools = tools
-        self._redact = Redactor(secrets)
+        self._secrets = list(secrets)
+        self._project_secrets = project_secrets
+        self._redact = Redactor(self._secrets)
         self._reporter = reporter
+
+    def _mask_for(self, project: str) -> None:
+        extra = self._project_secrets(project) if self._project_secrets else ()
+        self._redact = Redactor([*self._secrets, *extra])
 
     def run(
         self,
@@ -108,6 +117,7 @@ class TaskService:
         """Run one task with the agent. ``extra_tools`` adds tools for this task only
         (the QA workflow uses it for ``save_test_case`` and ``case_result``)."""
         project = self._projects.open(project_name)
+        self._mask_for(project.profile.name)
         toolkit: Toolkit | None = None
         try:
             history = HistoryStore(project.db, project.log_dir)
@@ -168,6 +178,7 @@ class TaskService:
         through the same tool pipeline, so policy, evidence and audit still apply.
         """
         project = self._projects.open(project_name)
+        self._mask_for(project.profile.name)
         toolkit: Toolkit | None = None
         try:
             history = HistoryStore(project.db, project.log_dir)

@@ -12,6 +12,8 @@ from sentinel.llm.fake import call
 from sentinel.ports import ProgressSink
 from sentinel.services import ChatService, QAService, ScheduleService, TaskService, build_services
 from sentinel.tools import Toolkit, finish_tool, http_get_tool
+from sentinel.workspace.keys import MemoryKeyStore
+from sentinel.workspace.logins import LoginStore
 
 runner = CliRunner()
 
@@ -45,11 +47,33 @@ def _with_fake(
         findings=base.findings,
         reports=base.reports,
         providers=base.providers,
+        logins=LoginStore(KEYS),
     )
     services = dataclasses.replace(
         base, tasks=tasks, schedules=ScheduleService(home, tasks), qa=qa, chat=chat
     )
     monkeypatch.setattr(cli, "_services", lambda headless=True: services)
+
+
+KEYS = MemoryKeyStore()
+
+
+def test_chat_login_is_asked_hidden_and_never_echoed(
+    home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
+    _with_fake(monkeypatch, home, http, FakeLLM([]))
+    none = runner.invoke(cli.app, ["chat"], input="/login\n/exit\n")
+    assert "Paste the site's URL first" in none.output
+    out = runner.invoke(
+        cli.app,
+        ["chat", "-p", "demo"],
+        input="/login\nsomeone\nfake-pass-9\n/logout\n/logout\n/login\n \nx\n/exit\n",
+    )
+    assert out.exit_code == 0, out.output
+    assert "Login saved." in out.output and "fake-pass-9" not in out.output
+    assert "Saved login removed." in out.output and "No saved login" in out.output
+    assert "Both a user name and a password are needed." in out.output
 
 
 def test_version() -> None:

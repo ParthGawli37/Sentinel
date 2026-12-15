@@ -976,6 +976,34 @@ def _show_reply(reply: ChatReply) -> list[ChatOption]:
     return reply.options
 
 
+def _login(services: Services, project: str, *, forget: bool) -> None:
+    """Ask for a test login here, so the password never goes through the chat."""
+    if not project:
+        console.print("Paste the site's URL first, then type /login.")
+        return
+    if forget:
+        done = services.chat.forget_login(project)
+        console.print("Saved login removed." if done else "No saved login for this site.")
+        return
+    console.print(
+        f"[dim]Test account for {project}. It is kept in your OS keyring and only typed "
+        "into the site's login form.[/]"
+    )
+    try:
+        username = typer.prompt("User name").strip()
+        password = typer.prompt("Password (hidden)", hide_input=True)
+        services.chat.save_login(project, username, password)
+    except (typer.Abort, EOFError, KeyboardInterrupt):
+        console.print("\nNot saved.")
+        return
+    except SentinelError as exc:
+        console.print(f"[red]{exc}[/]")
+        return
+    console.print(
+        "[green]Login saved.[/] Ask me to log in and test, e.g. 'log in and check the dashboard'."
+    )
+
+
 def _chat_loop(
     project: str, *, resume: bool, allow: list[Permission], headed: bool, start: bool
 ) -> None:
@@ -1011,6 +1039,9 @@ def _chat_loop(
                 picked = options[int(text) - 1]
                 console.print(f"[dim]-> {picked.label}[/]")
                 text = picked.command
+            if text.lower() in ("/login", "/logout"):
+                _login(services, session.project, forget=text.lower() == "/logout")
+                continue
             reply = _background(
                 lambda cancel, text=text: services.chat.turn(
                     session, text, approvals=approvals, sink=sink, grants=allow, cancel=cancel

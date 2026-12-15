@@ -51,7 +51,8 @@ _TAG_ELEMENTS_JS = """
       const isChoice = tag === 'INPUT' && /^(checkbox|radio)$/i.test(el.type);
       const label = [
         el.getAttribute('aria-label'), forLabel && forLabel.innerText, ownText,
-        el.getAttribute('placeholder'), isChoice ? el.id : el.value, el.getAttribute('name'),
+        el.getAttribute('placeholder'),
+        isChoice || /^password$/i.test(el.type) ? el.id : el.value, el.getAttribute('name'),
         el.getAttribute('title'), el.id
       ].map(v => (v || '').trim().replace(/\\s+/g, ' ')).find(v => v) || '';
       const options = el.tagName === 'SELECT'
@@ -284,10 +285,12 @@ class BrowserSession:
         self._settle(page)
         return self._state(action=f"hovered over {desc}")
 
-    def fill(self, element_id: str, text: str) -> PageState:
+    def fill(self, element_id: str, text: str, *, shown_as: str = "") -> PageState:
+        """``shown_as`` names what was typed instead of showing it ("the saved password")."""
         page, sel, desc = self._target(element_id)
         page.fill(sel, text, timeout=10_000)
-        return self._state(action=f"typed {text!r} into {desc}")
+        shown = shown_as or repr(text)
+        return self._state(action=f"typed {shown} into {desc}")
 
     def select(self, element_id: str, option: str) -> PageState:
         page, sel, desc = self._target(element_id)

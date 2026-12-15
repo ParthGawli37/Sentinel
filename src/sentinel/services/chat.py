@@ -42,6 +42,7 @@ from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskService
 from sentinel.workspace.knowledge import KnowledgeStore
+from sentinel.workspace.logins import LoginStore
 from sentinel.workspace.profiles import Project, ProjectProfile, ProjectStore, Target
 
 SYSTEM_PROMPT = """You are Sentinel, a QA assistant in a terminal chat about one project.
@@ -66,6 +67,7 @@ Nothing runs until the person confirms, so propose freely.
 Project: {project}
 Targets:
 {targets}
+Saved test login: {login}
 
 Recent runs (newest first):
 {runs}
@@ -99,6 +101,7 @@ option first. Reply with an "answer" JSON object with "options"."""
 HELP = """Paste a site URL to start testing it, ask anything, or say what to test.
 Pick a numbered option by typing its number.
 Commands:
+  /login              save a test login for this site (password hidden)
   /projects           your projects
   /open NAME          switch to a project
   /demo               start the built-in demo site here
@@ -136,8 +139,20 @@ ALLOWED_OPTION_COMMANDS = (
     "/approve ",
     "/export ",
 )
+_PASSWORD = re.compile(r"\b(pass(word|wd|code)?|pwd|pin)\b", re.IGNORECASE)
+_SITE_WORDS = (
+    (EnvClass.LOCAL, re.compile(r"\b(my pc|my computer|this pc|local(host)?|on my)\b", re.I)),
+    (EnvClass.PRODUCTION, re.compile(r"\b(live|prod(uction)?|real users)\b", re.I)),
+    (EnvClass.STAGING, re.compile(r"\b(test|testing|staging|stage|qa|dev|uat)\b", re.I)),
+)
 _URL = re.compile(r"^(?:url\s*[:=]?\s*)?(https?://\S+)$", re.IGNORECASE)
 _JSON = re.compile(r"\{.*\}", re.DOTALL)
+_LOCAL_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "::1")  # noqa: S104 - a name, not a bind
+
+
+def _is_local(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in _LOCAL_HOSTS or host.endswith(".local")
 
 
 class ChatOption(BaseModel):
@@ -170,6 +185,7 @@ class ChatSession(BaseModel):
     id: str
     project: str
     history: list[ChatMessage]
+    pending_site: str = ""  # a pasted URL waiting for its site type
 
 
 class ProjectInfo(BaseModel):
@@ -215,6 +231,7 @@ class ChatService:
         providers: ProviderService | None = None,
         schedules: ScheduleService | None = None,
         demo: DemoService | None = None,
+        logins: LoginStore | None = None,
     ) -> None:
         self._projects = ProjectStore(home)
         self._llm = llm
@@ -227,6 +244,7 @@ class ChatService:
         self._schedules = schedules
         self._demo = demo
         self._demo_server: DemoServer | None = None
+        self._logins = logins
 
     # -- start screen ----------------------------------------------------------------
     def home(self) -> HomeStatus:
@@ -273,6 +291,21 @@ class ChatService:
         if self._providers is None:
             raise ConfigError("Key settings are not available here.")
         self._providers.set_key(provider, value)
+
+    def save_login(self, project_name: str, username: str, password: str) -> None:
+        """Keep a test-account login for a project in the OS keyring (rule 8)."""
+        if self._logins is None:
+            raise ConfigError("Saved logins are not available here.")
+        self._projects.get(project_name)
+        if not username.strip() or not password:
+            raise ConfigError("Both a user name and a password are needed.")
+        self._logins.set(project_name, username.strip(), password)
+
+    def forget_login(self, project_name: str) -> bool:
+        return bool(self._logins and project_name and self._logins.delete(project_name))
+
+    def has_login(self, project_name: str) -> bool:
+        return bool(self._logins and project_name and self._logins.get(project_name))
 
     def projects(self) -> list[ProjectInfo]:
         out: list[ProjectInfo] = []
@@ -335,11 +368,16 @@ class ChatService:
         text = text.strip()
         if not text:
             return ChatReply(kind="command", text="Type a question, a request or /help.")
-        self._save(session, "user", text)
+        secret = bool(_PASSWORD.search(text)) and not text.startswith("/")
+        self._save(session, "user", "(message with a password, not saved)" if secret else text)
         grants = list(grants)
         try:
             url = _URL.match(text)
-            if url:
+            if session.pending_site and not url and not text.startswith("/"):
+                reply = self._site_answer(session, text, sink, cancel)
+            elif secret:
+                reply = self._password_warning(session)
+            elif url:
                 reply = self._url(session, url.group(1), sink)
             elif text.startswith("/"):
                 reply = self._command(session, text, approvals, sink, grants, cancel)
@@ -430,11 +468,60 @@ class ChatService:
         return self._recheck(session, intent.finding, approvals, sink, grants)
 
     # -- sites ---------------------------------------------------------------------
+    def _password_warning(self, session: ChatSession) -> ChatReply:
+        lead = (
+            "Please don't type passwords in the chat: chat text goes to the model and into "
+            "the chat history. I did not save that message."
+        )
+        if not session.project:
+            return ChatReply(kind="error", text=lead + " Paste the site URL first.")
+        return ChatReply(
+            kind="error",
+            text=lead + " Use /login: you type the password hidden, it goes into the OS "
+            "keyring, and I type it into the login form without ever seeing it.",
+            options=[ChatOption(label="Save the login safely", command="/login", recommended=True)],
+        )
+
+    def _site_answer(
+        self,
+        session: ChatSession,
+        text: str,
+        sink: ProgressSink,
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """The person answered "what kind of site is it?" in words, not with a number."""
+        url = session.pending_site
+        env = next((e for e, words in _SITE_WORDS if words.search(text)), None)
+        note = ""
+        if env is EnvClass.LOCAL and not _is_local(url):
+            # "open it on my PC" about a site on the internet: the browser runs on this
+            # PC either way, so treat the site itself as a test site.
+            env = EnvClass.STAGING
+            note = "That site is on the internet, so I set it up as a test or staging site."
+        if env is None:
+            reply = self._site_question(url)
+            reply.text = "Which kind of site is it? Pick 1, 2 or 3.\n" + reply.text
+            return reply
+        session.pending_site = ""
+        reply = self._site(session, f"{env.value} {url}", sink, cancel)
+        if note:
+            reply.text = note + "\n" + reply.text
+        if _PASSWORD.search(text):
+            warning = self._password_warning(session)
+            reply.text = warning.text + "\n\n" + reply.text
+            reply.options = [*warning.options, *reply.options][:4]
+        return reply
+
     def _url(self, session: ChatSession, url: str, sink: ProgressSink) -> ChatReply:
         existing = self.project_for_url(url)
         if existing:
+            session.pending_site = ""
             session.project = existing
             return self._suggest(session, sink, f"This is project {existing}.")
+        session.pending_site = url
+        return self._site_question(url)
+
+    def _site_question(self, url: str) -> ChatReply:
         return ChatReply(
             kind="site",
             text=f"New site: {url}\nWhat kind of site is it? This sets what I may do there.",
@@ -488,6 +575,7 @@ class ChatService:
             raise ConfigError("Usage: /site staging|production|local URL") from exc
         name = self.add_site(url, env)
         session.project = name
+        session.pending_site = ""
         look = self._tasks.run(
             name,
             SCOUT_PROMPT.format(url=url),
@@ -701,6 +789,11 @@ class ChatService:
             )
         project = session.project
         match name:
+            case "login":
+                return done(
+                    "Type /login in the terminal: it asks for the user name and a hidden "
+                    "password and saves them in the OS keyring."
+                )
             case "suggest":
                 return self._suggest(session, sink)
             case "status":
@@ -777,6 +870,9 @@ class ChatService:
             steps = history.steps(recent[0].id)[-15:] if recent else []
             return SYSTEM_PROMPT.format(
                 project=p.profile.name,
+                login="yes (the agent logs in with browser_login)"
+                if self.has_login(p.profile.name)
+                else "none (the person can add one with /login)",
                 targets="\n".join(f"- {t.name}: {t.url} ({t.env.value})" for t in p.profile.targets)
                 or "(none)",
                 runs=_runs(p) or "(none)",

@@ -31,6 +31,7 @@ from sentinel.tools.common import ScreenTracker, common_tools
 from sentinel.tools.contract import Toolkit
 from sentinel.workspace.keys import KeyringStore, KeyStore, MemoryKeyStore
 from sentinel.workspace.knowledge import KnowledgeStore
+from sentinel.workspace.logins import LoginStore
 from sentinel.workspace.profiles import Project
 
 
@@ -66,6 +67,7 @@ def build_services(
         use_keyring = real and env.get("SENTINEL_KEYRING", "").lower() != "off"
         keys = KeyringStore() if use_keyring else MemoryKeyStore()
     providers = ProviderService(home, env, keys)
+    logins = LoginStore(keys)
     channel = env.get("SENTINEL_BROWSER") or None
 
     def routed(role: str) -> Callable[[ProgressSink], LLMClient]:
@@ -85,7 +87,13 @@ def build_services(
         screen = ScreenTracker()
         session = BrowserSession(channel=channel, headless=headless)
         specs = [
-            *browser_tools(session, knowledge, screen, project.root / "uploads"),
+            *browser_tools(
+                session,
+                knowledge,
+                screen,
+                project.root / "uploads",
+                login=lambda: logins.get(project.profile.name),
+            ),
             *common_tools(screen, knowledge, FindingStore(project.db)),
             http_get_tool(HttpAdapter()),
             finish_tool(),
@@ -107,6 +115,7 @@ def build_services(
         planner=planner,
         tools=tools,
         secrets=providers.secrets(),
+        project_secrets=lambda name: [s.password] if (s := logins.get(name)) else [],
         reporter=lambda project, task: Path(reports.build(project, task).html),
     )
     findings = FindingsService(home)
@@ -123,6 +132,7 @@ def build_services(
         providers=providers,
         schedules=schedules,
         demo=demo,
+        logins=logins,
     )
     return Services(
         home=home,

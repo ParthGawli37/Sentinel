@@ -10,6 +10,7 @@ import pytest
 
 from sentinel.adapters.api.http import HttpAdapter
 from sentinel.core.errors import ConfigError, ProviderError
+from sentinel.history.cases import CaseStore
 from sentinel.llm import FakeLLM, LLMClient, Message, ToolSchema
 from sentinel.llm.fake import call
 from sentinel.policy import EnvClass
@@ -416,3 +417,75 @@ def test_parse_intent_options() -> None:
     options = parse_intent(raw).options
     assert [o.label for o in options] == ["c", "a", "d", "e"]
     assert [o.recommended for o in options] == [True, False, False, False]
+
+
+def test_site_type_in_words_logins_and_the_password_guard(tmp_path: Path) -> None:
+    from sentinel.workspace.keys import MemoryKeyStore
+    from sentinel.workspace.logins import LoginStore
+
+    look = [
+        "plan",
+        call("finish", summary="A login page.", passed=True),
+        _j(type="answer", text="Log in first.", options=[]),
+    ]
+    llm = FakeLLM([*look, *look])
+    base = _chat(tmp_path, llm)
+    keys = MemoryKeyStore()
+    chat = ChatService(
+        tmp_path,
+        llm=base._llm,  # type: ignore[attr-defined]
+        tasks=base._tasks,  # type: ignore[attr-defined]
+        qa=base._qa,  # type: ignore[attr-defined]
+        findings=base._findings,  # type: ignore[attr-defined]
+        reports=base._reports,  # type: ignore[attr-defined]
+        logins=LoginStore(keys),
+    )
+    session = chat.start()
+    sink = RecordingProgressSink()
+    say = lambda text: chat.turn(session, text, approvals=_Yes(), sink=sink)  # noqa: E731
+
+    assert "Paste the site URL first" in say("my password is hunter-two").text
+    assert say("https://app.example.test/login").kind == "site"
+    again = say("no idea")
+    assert again.kind == "site" and again.text.startswith("Which kind of site")
+    ready = say("open it on my pc, user name is someone and password is fake-pass-1")
+    assert session.project == "example" and session.pending_site == ""
+    assert "on the internet, so I set it up as a test" in ready.text
+    assert "don't type passwords in the chat" in ready.text
+    assert ready.options[0].command == "/login"
+    target = chat._projects.get("example").targets[0]  # type: ignore[attr-defined]
+    assert target.env is EnvClass.STAGING
+    assert say("the password is fake-pass-2").options[0].command == "/login"
+    history = chat._with(  # type: ignore[attr-defined]
+        "example", lambda p: CaseStore(p.db).messages(session.id, 50)
+    )
+    assert not any("fake-pass" in m.text for m in history)
+    assert "(message with a password, not saved)" in [m.text for m in history]
+    assert "/login" in say("/login").text
+
+    assert "Saved test login: none" in chat.context("example")
+    with pytest.raises(ConfigError):
+        chat.save_login("example", " ", "x")
+    with pytest.raises(ConfigError):
+        base.save_login("example", "a", "b")
+    chat.save_login("example", " someone ", "fake-pass-3")
+    saved = LoginStore(keys).get("example")
+    assert saved is not None and saved.username == "someone"
+    assert "Saved test login: yes" in chat.context("example")
+    assert chat.forget_login("example") and not chat.forget_login("example")
+
+    say("http://localhost:3000/")
+    assert say("it runs on my computer").project == "localhost"
+    local = chat._projects.get("localhost").targets[0]  # type: ignore[attr-defined]
+    assert local.env is EnvClass.LOCAL
+
+
+def test_login_store_ignores_bad_values() -> None:
+    from sentinel.workspace.keys import MemoryKeyStore
+    from sentinel.workspace.logins import LoginStore
+
+    keys = MemoryKeyStore({"login:shop": "not json"})
+    store = LoginStore(keys)
+    assert store.get("shop") is None and store.get("other") is None
+    store.set("shop", "a", "b")
+    assert store.get("shop") is not None and store.delete("shop")

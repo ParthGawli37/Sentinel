@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -12,6 +13,7 @@ from sentinel.policy.engine import Permission
 from sentinel.tools.common import ScreenTracker
 from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
 from sentinel.workspace.knowledge import KnowledgeStore
+from sentinel.workspace.logins import SiteLogin
 
 
 class OpenArgs(BaseModel):
@@ -57,6 +59,14 @@ class UploadArgs(BaseModel):
     files: list[str] = Field(description="File names from the project's uploads folder.")
 
 
+class LoginArgs(BaseModel):
+    username_element: str = Field(description="Element ID of the user name / email / phone box.")
+    password_element: str = Field(description="Element ID of the password box.")
+    submit_element: str | None = Field(
+        default=None, description="Element ID of the log-in button to click afterwards."
+    )
+
+
 class DialogArgs(BaseModel):
     action: Literal["accept", "dismiss"] = Field(
         description="What to do with alert, confirm and prompt dialogs from now on."
@@ -69,7 +79,11 @@ def browser_tools(
     knowledge: KnowledgeStore,
     screen: ScreenTracker,
     uploads: Path | None = None,
+    login: Callable[[], SiteLogin | None] | None = None,
 ) -> list[ToolSpec]:
+    """``login`` returns the project's saved test login (or None): ``browser_login``
+    types it without the model ever seeing the password."""
+
     def capture() -> tuple[str, bytes]:
         return session.current_url, session.screenshot()
 
@@ -147,6 +161,24 @@ def browser_tools(
         session.dialog_action = a.action
         session.prompt_text = a.prompt_text
         return ToolOutput(observation=f"Dialogs will be {a.action}ed from now on.")
+
+    def log_in(a: LoginArgs, ctx: ToolContext) -> ToolOutput:
+        saved = login() if login else None
+        if saved is None:
+            return ToolOutput(
+                observation="No saved login for this project. Ask the person to type /login "
+                "in the chat (the password is entered hidden and kept in the OS keyring).",
+                ok=False,
+            )
+        session.fill(a.username_element, saved.username, shown_as="the saved user name")
+        state = session.fill(a.password_element, saved.password, shown_as="the saved password")
+        note = "typed the saved user name and the saved password"
+        if a.submit_element:
+            state = session.click(a.submit_element)
+            note += f", then clicked {a.submit_element}"
+        out = page_output(state, ctx, note)
+        out.observation = f"Login: {note}.\n{out.observation}"
+        return out
 
     def here(_a: object) -> str:
         return session.current_url or "sentinel:browser"
@@ -241,6 +273,16 @@ def browser_tools(
             Permission.EXECUTE,
             here,
             dialogs,
+        ),
+        ToolSpec(
+            "browser_login",
+            "Log in with the project's saved test account: types the saved user name and "
+            "password into the boxes you name (you never see the password), then clicks the "
+            "log-in button if given. Use this whenever a login form appears.",
+            LoginArgs,
+            Permission.EXECUTE,
+            here,
+            log_in,
         ),
         ToolSpec(
             "browser_read",
