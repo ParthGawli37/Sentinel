@@ -38,7 +38,13 @@ def _with_fake(
     )
     qa = QAService(home, tasks)
     chat = ChatService(
-        home, llm=factory, tasks=tasks, qa=qa, findings=base.findings, reports=base.reports
+        home,
+        llm=factory,
+        tasks=tasks,
+        qa=qa,
+        findings=base.findings,
+        reports=base.reports,
+        providers=base.providers,
     )
     services = dataclasses.replace(
         base, tasks=tasks, schedules=ScheduleService(home, tasks), qa=qa, chat=chat
@@ -254,3 +260,32 @@ def test_chat_command(home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyP
     assert "[done]" in out.output and "Bye." in out.output
     again = runner.invoke(cli.app, ["chat", "-p", "demo", "--resume"], input="")
     assert "check home" in again.output and "Bye." in again.output
+
+
+def test_bare_sentinel_start_screen_setup_and_numbers(
+    home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
+    _with_fake(monkeypatch, home, http, FakeLLM([]))
+    # provider 1, empty key (skipped), then pick option 1 (open demo), then 2 (status)
+    out = runner.invoke(cli.app, [], input="1\n\n1\n2\n9\n/exit\n")
+    assert out.exit_code == 0, out.output
+    assert "███" in out.output and "No model key is saved" in out.output
+    assert "Skipped" in out.output and "Add a key first" in out.output
+    assert "-> Open demo (https://demo.test)" in out.output
+    assert "Project demo. What should I do?" in out.output and "No runs yet." in out.output
+    assert "★ recommended" in out.output and "Bye." in out.output
+
+
+def test_setup_saves_key_and_models(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    services = build_services(home, {})
+    monkeypatch.setattr(cli, "_services", lambda headless=True: services)
+    monkeypatch.setattr(services.providers, "list_models", lambda _p: ["x/nemotron-a", "y/b"])
+    out = runner.invoke(cli.app, [], input="2\ngsk-abcdefghijklmnop\n\n7\n1\n1\n/exit\n")
+    assert out.exit_code == 0, out.output
+    assert "Saved in the OS keyring" in out.output and "1) x/nemotron-a" in out.output
+    assert "Type a number from 1 to 2" in out.output
+    assert services.providers.routes() == {
+        "planner": ["groq:x/nemotron-a"],
+        "actor": ["groq:x/nemotron-a"],
+    }

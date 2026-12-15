@@ -21,12 +21,12 @@ from sentinel.policy import EnvClass, Permission
 from sentinel.reporting import Verification
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services import CheckStatus, DoctorService, Services, TaskResult, build_services
+from sentinel.services.chat import ChatOption, ChatReply
 from sentinel.services.qa import QaRunResult
 
 app = typer.Typer(
     name="sentinel",
     help="Sentinel: a local, terminal-first QA agent.",
-    no_args_is_help=True,
     add_completion=False,
     pretty_exceptions_enable=False,
 )
@@ -852,52 +852,199 @@ def cases_export(project: ProjectOpt) -> None:
 
 # -- chat --------------------------------------------------------------------------
 
+LOGO = r"""
+ ███████ ███████ ███    ██ ████████ ██ ███    ██ ███████ ██
+ ██      ██      ████   ██    ██    ██ ████   ██ ██      ██
+ ███████ █████   ██ ██  ██    ██    ██ ██ ██  ██ █████   ██
+      ██ ██      ██  ██ ██    ██    ██ ██  ██ ██ ██      ██
+ ███████ ███████ ██   ████    ██    ██ ██   ████ ███████ ███████"""
 
-@app.command()
-def chat(
-    project: ProjectOpt,
-    resume: Annotated[bool, typer.Option(help="Continue the last chat.")] = False,
-    allow: AllowOpt = None,
-    headed: HeadedOpt = False,
+GUIDE = (
+    "[bold]Paste a site URL[/], type a [cyan]number[/] to pick "
+    "([yellow]★[/] = recommended), or just type.\n"
+    "[cyan]/help[/] commands · [cyan]/demo[/] practice site · [cyan]/exit[/] leave\n"
+    "Nothing runs until you pick it or say yes. Ctrl+C stops a run."
+)
+
+
+def _logo() -> None:
+    colours = ["#00d7ff", "#00afff", "#0087ff", "#005fff", "#5f5fff"]
+    for line, colour in zip(LOGO.strip("\n").splitlines(), colours, strict=False):
+        console.print(f"[bold {colour}]{line}[/]", highlight=False)
+
+
+def _home_screen(services: Services) -> None:
+    home = services.chat.home()
+    routes = home.routes
+    actor = " -> ".join(routes.get("actor") or []) or "[red]not set[/]"
+    planner = " -> ".join(routes.get("planner") or []) or "same as actor"
+    keys = ", ".join(home.keys) or "[red]none[/]"
+    _logo()
+    console.print(
+        f"[dim]v{__version__} · QA agent for web and Android · everything stays on this PC[/]\n"
+        f"  models  actor {actor}  ·  planner {planner}\n  keys    {keys}"
+    )
+    console.print(Panel(GUIDE, expand=False, border_style="blue"))
+
+
+def _setup(services: Services) -> Services:
+    """Ask for whatever is missing (key, models) right here. Returns fresh services so
+    a new key is also known to the secret filter."""
+    needs = services.chat.home().needs
+    changed = False
+    for need in needs:
+        console.print(f"[yellow]Setup:[/] {need.message}")
+        if need.kind == "key":
+            provider = need.provider
+            if provider == "nim" and not services.chat.home().routes.get("actor"):
+                choice = typer.prompt(
+                    "  Which provider? 1) NVIDIA NIM  2) Groq  3) OpenRouter", default="1"
+                )
+                provider = {"2": "groq", "3": "openrouter"}.get(choice.strip(), "nim")
+            value = typer.prompt(
+                f"  Paste your {provider} API key (hidden)", hide_input=True, default=""
+            )
+            if not value.strip():
+                console.print("  Skipped. Add it later with [bold]sentinel keys set[/].")
+                continue
+            try:
+                services.chat.save_key(provider, value.strip())
+            except SentinelError as exc:
+                console.print(f"  [red]{exc}[/]")
+                continue
+            console.print("  Saved in the OS keyring.")
+            changed = True
+            services = _services(headless=True)
+        elif need.kind == "models":
+            home = services.chat.home()
+            if not home.keys:
+                console.print("  Add a key first: [bold]sentinel keys set nim[/], then restart.")
+                continue
+            provider = home.keys[0]
+            hint = "nemotron" if provider == "nim" else ""
+            search = typer.prompt(
+                f"  Search {provider} models (part of a name; empty = all)", default=hint
+            )
+            try:
+                models = services.chat.find_models(provider, search)
+            except SentinelError as exc:
+                console.print(f"  [red]{exc}[/]  Set models later with `sentinel models use`.")
+                continue
+            if not models:
+                console.print("  No models match. Set them later with `sentinel models use`.")
+                continue
+            for i, m in enumerate(models, 1):
+                console.print(f"   {i:>2}) {m}")
+            console.print("  Pick a model that supports tool calling (see its model card).")
+            actor = models[_pick(len(models), "  Model for actions (number)") - 1]
+            planner = models[
+                _pick(
+                    len(models),
+                    "  Model for planning (number)",
+                    default=models.index(actor) + 1,
+                )
+                - 1
+            ]
+            services.chat.set_models(provider, actor, planner)
+            console.print(
+                f"  Using {provider}:{actor} (actions) and {provider}:{planner} (planning)."
+            )
+            changed = True
+    return _services(headless=True) if changed else services
+
+
+def _pick(count: int, question: str, default: int = 1) -> int:
+    while True:
+        raw = typer.prompt(question, default=str(default))
+        if raw.strip().isdigit() and 1 <= int(raw) <= count:
+            return int(raw)
+        console.print(f"  Type a number from 1 to {count}.")
+
+
+def _show_reply(reply: ChatReply) -> list[ChatOption]:
+    style = "red" if reply.kind == "error" else "green"
+    console.print(f"[bold {style}]sentinel>[/]")
+    if reply.kind == "answer":
+        console.print(Markdown(reply.text))
+    else:
+        console.print(reply.text, markup=False, highlight=False)
+    for i, o in enumerate(reply.options, 1):
+        star = " [yellow]★ recommended[/]" if o.recommended else ""
+        console.print(f"  [bold cyan]{i})[/] {o.label}{star}", highlight=False)
+    if reply.options:
+        console.print("  [dim]Type a number, or type your own idea.[/]")
+    return reply.options
+
+
+def _chat_loop(
+    project: str, *, resume: bool, allow: list[Permission], headed: bool, start: bool
 ) -> None:
-    """Chat with Sentinel about a project. Ask questions or ask it to test something."""
     services = _services(headless=not headed)
+    if start:
+        _home_screen(services)
+        services = _setup(services)
+        if headed:
+            services = _services(headless=False)
     try:
         session = services.chat.start(project, resume=resume)
     except SentinelError as exc:
         raise _fail(exc) from exc
-    console.print(
-        Panel(
-            f"Project [bold]{session.project}[/]. Ask a question or say what to test.\n"
-            "Nothing runs until you say yes. /help for commands, /exit to leave.",
-            title="Sentinel chat",
-            expand=False,
-        )
-    )
+    if not start:
+        console.print(Panel(GUIDE, title=f"Sentinel chat · {session.project}", expand=False))
     for m in session.history[-6:]:
         who = "[bold cyan]you[/]" if m.role == "user" else "[bold green]sentinel[/]"
         console.print(f"[dim]{who}: {m.text[:200]}[/]")
     approvals = ConsoleApprovalPort(console)
     sink = ConsoleProgressSink(console)
-    while True:
-        try:
-            text = console.input("\n[bold cyan]you>[/] ")
-        except (EOFError, KeyboardInterrupt):
-            console.print("\nBye.")
-            return
-        if not text.strip():
-            continue
-        reply = _background(
-            lambda cancel, text=text: services.chat.turn(
-                session, text, approvals=approvals, sink=sink, grants=allow or [], cancel=cancel
+    options = _show_reply(services.chat.welcome(session))
+    try:
+        while True:
+            where = f" [dim]({session.project})[/]" if session.project else ""
+            try:
+                text = console.input(f"\n[bold cyan]you{where}>[/] ").strip()
+            except (EOFError, KeyboardInterrupt):
+                console.print("\nBye.")
+                return
+            if not text:
+                continue
+            if text.isdigit() and 1 <= int(text) <= len(options):
+                picked = options[int(text) - 1]
+                console.print(f"[dim]-> {picked.label}[/]")
+                text = picked.command
+            reply = _background(
+                lambda cancel, text=text: services.chat.turn(
+                    session, text, approvals=approvals, sink=sink, grants=allow, cancel=cancel
+                )
             )
-        )
-        if reply.kind == "exit":
-            console.print(reply.text)
-            return
-        style = {"error": "red", "answer": "green"}.get(reply.kind, "green")
-        console.print(f"[bold {style}]sentinel>[/]")
-        if reply.kind == "answer":
-            console.print(Markdown(reply.text))
-        else:
-            console.print(reply.text, markup=False, highlight=False)
+            if reply.kind == "exit":
+                console.print(reply.text)
+                return
+            options = _show_reply(reply)
+    finally:
+        services.chat.stop_demo()
+
+
+@app.callback(invoke_without_command=True)
+def start(
+    ctx: typer.Context,
+    project: Annotated[str, typer.Option("--project", "-p", help="Open this project.")] = "",
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+    no_update: Annotated[
+        bool, typer.Option("--no-update", help="Skip the update check (launcher only).")
+    ] = False,
+) -> None:
+    """Sentinel: a local, terminal-first QA agent. Run with no command to start the chat."""
+    if ctx.invoked_subcommand is None:
+        _chat_loop(project, resume=False, allow=allow or [], headed=headed, start=True)
+
+
+@app.command()
+def chat(
+    project: Annotated[str, typer.Option("--project", "-p", help="Project name.")] = "",
+    resume: Annotated[bool, typer.Option(help="Continue the last chat.")] = False,
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+) -> None:
+    """Chat with Sentinel. Ask questions, paste a site URL, or ask it to test something."""
+    _chat_loop(project, resume=resume, allow=allow or [], headed=headed, start=False)

@@ -17,7 +17,15 @@ uv sync
 uv run sentinel doctor
 ```
 
-Later, to get the newest version: `git pull` then `uv sync`. Close any window still running `sentinel` (for example `demo-site` or `watch`) first; otherwise `uv sync` fails with "os error 32" because `sentinel.exe` is in use.
+Then make `sentinel` a command you can run from any terminal (once):
+
+```bat
+install.bat
+```
+
+Now open a new terminal and type **`sentinel`**. It updates itself, checks your key and models (and asks for anything missing), shows the start screen and opens the chat. Paste a site URL, pick a numbered option (★ is Sentinel's recommendation) or type your own idea. `sentinel --no-update` skips the update.
+
+Without the installer, run it from this folder with `uv run sentinel`. Later, to get the newest version by hand: `git pull` then `uv sync`. Close any window still running `sentinel` (for example `demo-site` or `watch`) first; otherwise `uv sync` fails with "os error 32" because `sentinel.exe` is in use.
 
 ## Try it on the built-in demo site (Windows cmd)
 
@@ -135,9 +143,7 @@ schtasks /Create /SC ONLOGON /TN "Sentinel watch" /TR "cmd /c cd /d C:\path\to\s
 
 ## Chat with Sentinel
 
-```bat
-uv run sentinel chat -p demo-site
-```
+Type `sentinel` (or `uv run sentinel chat -p demo-site` for one project). Paste a URL to start on a new site: Sentinel asks what kind of site it is (test, live or on your PC), takes a read-only first look, then suggests what to test as numbered options. Type `/demo` to start the built-in practice site in the same terminal.
 
 Ask questions in plain words ("what failed last time?", "why did step 3 fail?") and Sentinel answers from its stored runs, findings and test cases. Ask it to do something ("check the login page", "write test cases for search") and it shows what it will run and waits for your yes. Type `/help` for quick commands such as `/status`, `/findings`, `/verify fd_x`, `/report`, `/summary`, `/cases`, `/approve all`, `/qa AREA` and `/exit`. `--resume` continues the last chat. Ctrl+C stops the current run.
 

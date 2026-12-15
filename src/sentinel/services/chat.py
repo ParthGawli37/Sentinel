@@ -1,28 +1,31 @@
-"""ChatService: talk to Sentinel about one project, turn by turn (ADR-012).
+"""ChatService: talk to Sentinel, turn by turn (ADR-012, ADR-013).
 
 A chat turn never acts on its own. Questions are answered from stored records (runs,
-findings, test cases, QA results, knowledge). When the person asks for work, the
-model proposes it as JSON; a person confirms it through ``ApprovalPort``; then the
-existing services do it in the single agent loop. Slash commands skip the model.
+findings, test cases, QA results, knowledge). Sentinel suggests next steps as numbered
+options (its recommendation first); picking one, or confirming a proposal through
+``ApprovalPort``, is what runs work, through the existing services in the single
+agent loop. Slash commands skip the model.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, ValidationError
 
-from sentinel.core.errors import NotFoundError, ProviderError, SentinelError
+from sentinel.core.errors import ConfigError, NotFoundError, ProviderError, SentinelError
 from sentinel.core.ids import new_id
 from sentinel.history.cases import CaseStatus, CaseStore, ChatMessage
 from sentinel.history.store import HistoryStore
 from sentinel.llm.client import LLMClient
 from sentinel.llm.types import Message
-from sentinel.policy.engine import Permission
+from sentinel.policy.engine import EnvClass, Permission
 from sentinel.ports.contracts import (
     ApprovalDecision,
     ApprovalPort,
@@ -31,11 +34,15 @@ from sentinel.ports.contracts import (
 )
 from sentinel.reporting.findings import FindingStore, Verification
 from sentinel.runtime.cancellation import CancellationToken
-from sentinel.services.qa import QAService
+from sentinel.runtime.demo_server import DemoServer
+from sentinel.services.demo import DemoService
+from sentinel.services.providers import ProviderService
+from sentinel.services.qa import QaRunResult, QAService
 from sentinel.services.reports import FindingsService, ReportService
+from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskService
 from sentinel.workspace.knowledge import KnowledgeStore
-from sentinel.workspace.profiles import Project, ProjectStore
+from sentinel.workspace.profiles import Project, ProjectProfile, ProjectStore, Target
 
 SYSTEM_PROMPT = """You are Sentinel, a QA assistant in a terminal chat about one project.
 Answer only from the records below and the conversation. If the records do not say,
@@ -43,13 +50,18 @@ say you do not know and suggest a command or task that would find out. Keep answ
 short and plain. Quote IDs (task_..., fd_..., TC-..) exactly.
 
 Reply with ONE JSON object and nothing else:
-- {{"type": "answer", "text": "..."}} to answer or explain.
-- {{"type": "task", "instruction": "...", "why": "..."}} when the person asks you to
-  test, check, open or look at something in the app. Write a complete instruction.
+- {{"type": "answer", "text": "...", "options": [...]}} to answer or explain.
+- {{"type": "task", "instruction": "...", "why": "..."}} when the person describes
+  something to test or check in the app. Write a complete, step-by-step instruction.
 - {{"type": "qa", "area": "...", "why": "..."}} when they ask for test cases or a full
   QA pass of an area.
 - {{"type": "recheck", "finding": "fd_...", "why": "..."}} to re-check a finding.
 Nothing runs until the person confirms, so propose freely.
+
+"options" are 2 to 4 next steps you suggest, best first:
+{{"label": "short text", "command": "/run ...", "recommended": true}}. Allowed commands:
+/run INSTRUCTION, /qa AREA, /recheck FINDING_ID, /findings, /cases, /status, /report,
+/summary, /runcases, /approve all. Mark only your best option recommended.
 
 Project: {project}
 Targets:
@@ -73,22 +85,61 @@ Steps of the latest run:
 What Sentinel knows about the app:
 {knowledge}"""
 
-HELP = """Ask anything about this project, or ask Sentinel to test something.
+SCOUT_PROMPT = """First look at {url} (read-only).
+Open the page and read it. You may open links to other pages of the same site, but do
+not type, submit forms or press buttons. Use `remember` for useful facts: what the app
+is, the main pages and forms, and any test accounts or hints the page shows.
+Then call `finish` with two or three sentences on what the app is and what looks
+worth testing (passed = true)."""
+
+SUGGEST_PROMPT = """I just opened this site in the chat. In one or two sentences say what
+the app is (from the records), then suggest what to test first as options, your best
+option first. Reply with an "answer" JSON object with "options"."""
+
+HELP = """Paste a site URL to start testing it, ask anything, or say what to test.
+Pick a numbered option by typing its number.
 Commands:
+  /projects           your projects
+  /open NAME          switch to a project
+  /demo               start the built-in demo site here
   /status             recent runs
   /findings           findings and their status
   /verify ID          mark a finding verified (/reject ID to reject it)
   /report [TASK]      build a run report (default: the latest run)
   /summary            project summary page
   /cases              test cases
-  /approve IDS|all    approve draft test cases
+  /approve IDS|all    approve test cases
+  /runcases           run approved test cases
   /run TEXT           run a task now
   /qa AREA            full QA workflow for an area
   /recheck ID         replay a finding's run without the model
+  /schedule MIN TEXT  run TEXT every MIN minutes (needs `sentinel watch`)
+  /suggest            ask Sentinel what to test next
   /models             model routes
   /help, /exit"""
 
-Kind = Literal["answer", "task", "qa", "recheck", "command", "exit", "error"]
+Kind = Literal["answer", "task", "qa", "recheck", "command", "site", "exit", "error"]
+
+ALLOWED_OPTION_COMMANDS = (
+    "/run ",
+    "/qa ",
+    "/recheck ",
+    "/findings ",
+    "/cases ",
+    "/status ",
+    "/report ",
+    "/summary ",
+    "/runcases ",
+    "/approve ",
+)
+_URL = re.compile(r"^(?:url\s*[:=]?\s*)?(https?://\S+)$", re.IGNORECASE)
+_JSON = re.compile(r"\{.*\}", re.DOTALL)
+
+
+class ChatOption(BaseModel):
+    label: str
+    command: str
+    recommended: bool = False
 
 
 class Intent(BaseModel):
@@ -98,6 +149,7 @@ class Intent(BaseModel):
     area: str = ""
     finding: str = ""
     why: str = ""
+    options: list[ChatOption] = []
 
 
 class ChatReply(BaseModel):
@@ -106,6 +158,8 @@ class ChatReply(BaseModel):
     task_id: str | None = None
     report: str | None = None
     ran: bool = False
+    options: list[ChatOption] = []
+    project: str = ""
 
 
 class ChatSession(BaseModel):
@@ -114,8 +168,33 @@ class ChatSession(BaseModel):
     history: list[ChatMessage]
 
 
+class ProjectInfo(BaseModel):
+    name: str
+    url: str
+    env: str
+
+
+class SetupNeed(BaseModel):
+    kind: Literal["key", "models"]
+    provider: str = ""
+    message: str
+
+
+class HomeStatus(BaseModel):
+    routes: dict[str, list[str]]
+    keys: list[str]  # providers with a saved key
+    projects: list[ProjectInfo]
+    needs: list[SetupNeed]
+
+
 LlmFactory = Callable[[ProgressSink], LLMClient]
-_JSON = re.compile(r"\{.*\}", re.DOTALL)
+
+
+class _DenyAll:
+    """The first look is read-only: anything that would need approval is refused."""
+
+    def request(self, request: ApprovalRequest) -> ApprovalDecision:
+        return ApprovalDecision.DENY
 
 
 class ChatService:
@@ -129,6 +208,9 @@ class ChatService:
         findings: FindingsService,
         reports: ReportService,
         routes: Callable[[], dict[str, list[str]]] = dict,
+        providers: ProviderService | None = None,
+        schedules: ScheduleService | None = None,
+        demo: DemoService | None = None,
     ) -> None:
         self._projects = ProjectStore(home)
         self._llm = llm
@@ -136,11 +218,72 @@ class ChatService:
         self._qa = qa
         self._findings = findings
         self._reports = reports
-        self._routes = routes
+        self._routes = providers.routes if providers else routes
+        self._providers = providers
+        self._schedules = schedules
+        self._demo = demo
+        self._demo_server: DemoServer | None = None
+
+    # -- start screen ----------------------------------------------------------------
+    def home(self) -> HomeStatus:
+        """What the start screen shows, and what setup is still missing."""
+        routes = self._routes()
+        keys: list[str] = []
+        needs: list[SetupNeed] = []
+        if self._providers is not None:
+            status = {p.name: p for p in self._providers.status()}
+            keys = [n for n, p in status.items() if p.configured and p.key_env]
+            chain = routes.get("actor") or []
+            if chain:
+                provider = chain[0].split(":", 1)[0]  # the first choice must work
+                p = status.get(provider)
+                if p is not None and not p.configured:
+                    needs.append(
+                        SetupNeed(kind="key", provider=provider, message=f"No {p.label} key.")
+                    )
+            else:
+                if not keys:
+                    needs.append(
+                        SetupNeed(kind="key", provider="nim", message="No model key is saved.")
+                    )
+                needs.append(SetupNeed(kind="models", message="No model is chosen yet."))
+        return HomeStatus(routes=routes, keys=keys, projects=self.projects(), needs=needs)
+
+    def find_models(self, provider: str, contains: str = "", limit: int = 15) -> list[str]:
+        """Models a provider offers whose ID contains ``contains`` (for first-run setup)."""
+        if self._providers is None:
+            return []
+        words = contains.lower().split()
+        found = [
+            m for m in self._providers.list_models(provider) if all(w in m.lower() for w in words)
+        ]
+        return found[:limit]
+
+    def set_models(self, provider: str, actor: str, planner: str) -> None:
+        if self._providers is None:
+            raise ConfigError("Model settings are not available here.")
+        self._providers.set_routes("actor", [f"{provider}:{actor}"])
+        self._providers.set_routes("planner", [f"{provider}:{planner}"])
+
+    def save_key(self, provider: str, value: str) -> None:
+        if self._providers is None:
+            raise ConfigError("Key settings are not available here.")
+        self._providers.set_key(provider, value)
+
+    def projects(self) -> list[ProjectInfo]:
+        out: list[ProjectInfo] = []
+        for p in self._projects.list():
+            t = p.targets[0] if p.targets else None
+            out.append(
+                ProjectInfo(name=p.name, url=t.url if t else "", env=t.env.value if t else "")
+            )
+        return out
 
     # -- sessions ------------------------------------------------------------------
-    def start(self, project_name: str, *, resume: bool = False) -> ChatSession:
-        """A new session, or the last one (with its history) when ``resume``."""
+    def start(self, project_name: str = "", *, resume: bool = False) -> ChatSession:
+        """A new session (on no project yet when none is named), or the last one."""
+        if not project_name:
+            return ChatSession(id=new_id("chat"), project="", history=[])
 
         def open_(p: Project) -> ChatSession:
             store = CaseStore(p.db)
@@ -149,6 +292,30 @@ class ChatService:
             return ChatSession(id=sid or new_id("chat"), project=p.profile.name, history=history)
 
         return self._with(project_name, open_)
+
+    def welcome(self, session: ChatSession) -> ChatReply:
+        """The first options shown, before the person types anything."""
+        if session.project:
+            return ChatReply(
+                kind="command",
+                project=session.project,
+                text=f"Project {session.project}. What should I do?",
+                options=[
+                    ChatOption(label="Suggest what to test", command="/suggest", recommended=True),
+                    ChatOption(label="Show recent runs", command="/status"),
+                    ChatOption(label="Show findings", command="/findings"),
+                ],
+            )
+        options = [
+            ChatOption(label=f"Open {p.name} ({p.url or 'no URL'})", command=f"/open {p.name}")
+            for p in self.projects()
+            if p.name != "demo-site"
+        ][:3]
+        options.append(ChatOption(label="Start the built-in demo site", command="/demo"))
+        options[0].recommended = True
+        return ChatReply(
+            kind="command", text="Paste a site URL to test, or pick one:", options=options
+        )
 
     # -- one turn ------------------------------------------------------------------
     def turn(
@@ -167,15 +334,42 @@ class ChatService:
         self._save(session, "user", text)
         grants = list(grants)
         try:
-            if text.startswith("/"):
+            url = _URL.match(text)
+            if url:
+                reply = self._url(session, url.group(1), sink)
+            elif text.startswith("/"):
                 reply = self._command(session, text, approvals, sink, grants, cancel)
+            elif not session.project:
+                reply = ChatReply(
+                    kind="command",
+                    text="First paste the URL of the site to test, or pick one:",
+                    options=self.welcome(session).options,
+                )
             else:
                 reply = self._ask(session, text, approvals, sink, grants, cancel)
         except SentinelError as exc:
             reply = ChatReply(kind="error", text=str(exc))
+        reply.project = session.project
         if reply.kind != "exit":
             self._save(session, "sentinel", reply.text)
         return reply
+
+    def _model(
+        self, session: ChatSession, text: str, sink: ProgressSink, *, saved: bool
+    ) -> Intent | ChatReply:
+        history = self._with(session.project, lambda p: CaseStore(p.db).messages(session.id, 20))
+        if saved:
+            history = history[:-1]  # this turn's text, added below
+        messages = [Message(role="system", content=self.context(session.project))]
+        for m in history:
+            role: Literal["user", "assistant"] = "user" if m.role == "user" else "assistant"
+            messages.append(Message(role=role, content=m.text))
+        messages.append(Message(role="user", content=text))
+        try:
+            raw = self._llm(sink).complete(messages, []).message.content
+        except ProviderError as exc:
+            return ChatReply(kind="error", text=f"The model is not reachable: {exc}")
+        return parse_intent(raw)
 
     def _ask(
         self,
@@ -186,19 +380,13 @@ class ChatService:
         grants: list[Permission],
         cancel: CancellationToken | None,
     ) -> ChatReply:
-        history = self._with(session.project, lambda p: CaseStore(p.db).messages(session.id, 20))
-        messages = [Message(role="system", content=self.context(session.project))]
-        for m in history[:-1]:  # the last one is this turn's text
-            role: Literal["user", "assistant"] = "user" if m.role == "user" else "assistant"
-            messages.append(Message(role=role, content=m.text))
-        messages.append(Message(role="user", content=text))
-        try:
-            raw = self._llm(sink).complete(messages, []).message.content
-        except ProviderError as exc:
-            return ChatReply(kind="error", text=f"The model is not reachable: {exc}")
-        intent = parse_intent(raw)
+        intent = self._model(session, text, sink, saved=True)
+        if isinstance(intent, ChatReply):
+            return intent
         if intent.type == "answer":
-            return ChatReply(kind="answer", text=intent.text or "(no answer)")
+            return ChatReply(
+                kind="answer", text=intent.text or "(no answer)", options=intent.options
+            )
         return self._act(session, intent, approvals, sink, grants, cancel)
 
     def _act(
@@ -226,12 +414,122 @@ class ChatService:
             )
         )
         if answer is not ApprovalDecision.ALLOW:
-            return ChatReply(kind=intent.type, text="OK, not running it.")
+            return ChatReply(
+                kind=intent.type,
+                text="OK, not running it. Tell me what to change, or pick something else.",
+                options=intent.options,
+            )
         if intent.type == "task":
             return self._run_task(session, intent.instruction, approvals, sink, grants, cancel)
         if intent.type == "qa":
             return self._run_qa(session, intent.area, approvals, sink, grants, cancel)
         return self._recheck(session, intent.finding, approvals, sink, grants)
+
+    # -- sites ---------------------------------------------------------------------
+    def _url(self, session: ChatSession, url: str, sink: ProgressSink) -> ChatReply:
+        existing = self.project_for_url(url)
+        if existing:
+            session.project = existing
+            return self._suggest(session, sink, f"This is project {existing}.")
+        return ChatReply(
+            kind="site",
+            text=f"New site: {url}\nWhat kind of site is it? This sets what I may do there.",
+            options=[
+                ChatOption(
+                    label="Test or staging site: I ask before clicking and typing",
+                    command=f"/site staging {url}",
+                    recommended=True,
+                ),
+                ChatOption(
+                    label="Live production site: look only, never change anything",
+                    command=f"/site production {url}",
+                ),
+                ChatOption(label="Running on my PC: I act freely", command=f"/site local {url}"),
+            ],
+        )
+
+    def project_for_url(self, url: str) -> str:
+        host = _host(url)
+        for p in self._projects.list():
+            if host and any(_host(t.url) == host for t in p.targets):
+                return p.name
+        return ""
+
+    def add_site(self, url: str, env: EnvClass) -> str:
+        """Create a project for a site, named after its host (www.shop.com -> shop).
+        The URL is kept only in the local profile (rule 9)."""
+        if not _host(url):
+            raise ConfigError(f"Not a web address: {url}")
+        existing = self.project_for_url(url)
+        if existing:
+            return existing
+        base = _name_for(url)
+        taken = {p.name for p in self._projects.list()}
+        name, n = base, 2
+        while name in taken:
+            name, n = f"{base}-{n}", n + 1
+        self._projects.create(
+            ProjectProfile(name=name, targets=[Target(name="default", url=url, env=env)])
+        )
+        return name
+
+    def _site(
+        self, session: ChatSession, arg: str, sink: ProgressSink, cancel: CancellationToken | None
+    ) -> ChatReply:
+        kind, _, url = arg.partition(" ")
+        url = url.strip()
+        try:
+            env = EnvClass(kind.lower())
+        except ValueError as exc:
+            raise ConfigError("Usage: /site staging|production|local URL") from exc
+        name = self.add_site(url, env)
+        session.project = name
+        look = self._tasks.run(
+            name,
+            SCOUT_PROMPT.format(url=url),
+            approvals=_DenyAll(),
+            sink=sink,
+            cancel=cancel,
+            max_steps=8,
+            report=False,
+        )
+        return self._suggest(session, sink, f"Project {name} is ready. {look.summary}".strip())
+
+    def _suggest(self, session: ChatSession, sink: ProgressSink, lead: str = "") -> ChatReply:
+        intent = self._model(session, SUGGEST_PROMPT, sink, saved=False)
+        if isinstance(intent, ChatReply):
+            intent.text = "\n".join(t for t in (lead, intent.text) if t)
+            return intent
+        text = intent.text if intent.type == "answer" else ""
+        options = intent.options or [
+            ChatOption(
+                label="Quick check: open every page and record errors",
+                command="/run Open every page linked from the home page and record any errors",
+                recommended=True,
+            ),
+            ChatOption(label="Full QA pass of the main flows", command="/qa main user flows"),
+        ]
+        return ChatReply(
+            kind="answer", text="\n".join(t for t in (lead, text) if t), options=options
+        )
+
+    def start_demo(self) -> str:
+        """Start the built-in demo site in the background, in this process."""
+        if self._demo is None:
+            raise ConfigError("The demo site is not available here.")
+        if self._demo_server is None:
+            try:
+                server = self._demo.server(8765)
+            except OSError:  # port taken, for example by another window
+                server = self._demo.server(0)
+            server.start()
+            self._demo_server = server
+        return self._demo_server.url
+
+    def stop_demo(self) -> None:
+        if self._demo_server is not None:
+            self._demo_server.stop()
+            self._demo_server = None
 
     # -- actions -------------------------------------------------------------------
     def _run_task(
@@ -252,11 +550,28 @@ class ChatService:
             cancel=cancel,
         )
         verdict = {True: "passed", False: "failed", None: r.status.value}[r.passed]
+        found = self._findings.list(session.project, r.task_id)
+        options: list[ChatOption] = []
+        if found:
+            options += [
+                ChatOption(label=f"Show the {len(found)} finding(s)", command="/findings"),
+                ChatOption(
+                    label=f"Re-check {found[0].id} without the model",
+                    command=f"/recheck {found[0].id}",
+                ),
+            ]
+        options.append(ChatOption(label="Rebuild the report", command="/report"))
+        if self._schedules is not None:
+            options.append(
+                ChatOption(label="Run this every day", command=f"/schedule 1440 {instruction}")
+            )
+        options[0].recommended = True
         return ChatReply(
             kind="task",
             ran=True,
             task_id=r.task_id,
             report=r.report,
+            options=options,
             text=f"{r.task_id} {verdict}: {r.summary}\n{r.findings} finding(s)."
             + (f"\nReport: {r.report}" if r.report else ""),
         )
@@ -279,23 +594,13 @@ class ChatService:
                 kind="qa",
                 ran=True,
                 task_id=design.task_id,
-                text=f"{len(design.cases)} draft case(s):\n{cases}\n"
-                "Not run yet. Approve with /approve all, then /qa again or `sentinel qa run`.",
+                text=f"{len(design.cases)} draft case(s):\n{cases}\nNot run yet.",
+                options=[
+                    ChatOption(label="Approve them all", command="/approve all", recommended=True),
+                    ChatOption(label="Show the cases", command="/cases"),
+                ],
             )
-        passed = sum(1 for v in run.runs if v.run.status.value == "passed")
-        lines = [
-            f"  {v.case.id} {v.run.status.value}"
-            + (f" (re-check: {v.run.recheck.value})" if v.run.recheck.value else "")
-            for v in run.runs
-        ]
-        return ChatReply(
-            kind="qa",
-            ran=True,
-            report=run.report,
-            text=f"{passed} of {len(run.runs)} passed.\n"
-            + "\n".join(lines)
-            + (f"\nReport: {run.report}\nExcel: {run.excel}" if run.report else ""),
-        )
+        return _qa_reply(run)
 
     def _recheck(
         self,
@@ -314,6 +619,10 @@ class ChatService:
             task_id=rep.replay_task,
             text=f"{rep.result.verdict.value}: {rep.result.reason}\n"
             f"{rep.finding.id} is now {rep.finding.status.value}.",
+            options=[
+                ChatOption(label="Show findings", command="/findings", recommended=True),
+                ChatOption(label="Rebuild the report", command="/report"),
+            ],
         )
 
     # -- slash commands --------------------------------------------------------------
@@ -328,21 +637,48 @@ class ChatService:
     ) -> ChatReply:
         name, _, arg = text[1:].partition(" ")
         name, arg = name.lower(), arg.strip()
-        project = session.project
 
-        def done(body: str) -> ChatReply:
-            return ChatReply(kind="command", text=body)
+        def done(body: str, options: list[ChatOption] | None = None) -> ChatReply:
+            return ChatReply(kind="command", text=body, options=options or [])
 
         def need(what: str) -> str:
             if not arg:
                 raise NotFoundError(f"Usage: /{name} {what}")
             return arg
 
+        # These work before a project is chosen.
         match name:
             case "exit" | "quit" | "q":
                 return ChatReply(kind="exit", text="Bye.")
             case "help" | "?":
                 return done(HELP)
+            case "projects":
+                rows = [f"- {p.name}: {p.url} ({p.env})" for p in self.projects()]
+                return done("\n".join(rows) or "No projects yet. Paste a site URL.")
+            case "open":
+                session.project = self._projects.get(need("PROJECT")).name
+                return self.welcome(session)
+            case "site":
+                return self._site(session, need("staging|production|local URL"), sink, cancel)
+            case "demo":
+                url = self.start_demo()
+                session.project = "demo-site"
+                return self._suggest(session, sink, f"Demo site running at {url}.")
+            case "models":
+                routes = self._routes()
+                body = "\n".join(f"{r}: {' -> '.join(c) or '(not set)'}" for r, c in routes.items())
+                return done(body or "No model routes set.")
+            case _:
+                pass
+        if not session.project:
+            return done(
+                "Pick a project first: paste a site URL, or use /open NAME.",
+                self.welcome(session).options,
+            )
+        project = session.project
+        match name:
+            case "suggest":
+                return self._suggest(session, sink)
             case "status":
                 return done(self._with(project, _runs) or "No runs yet.")
             case "findings":
@@ -357,16 +693,31 @@ class ChatService:
                 return done(f"{f.id} is now {f.status.value}: {f.title}")
             case "approve":
                 changed = self._qa.set_status(project, need("IDS|all").split(), CaseStatus.APPROVED)
-                return done(f"Approved: {', '.join(c.id for c in changed) or 'none'}")
+                run_them = ChatOption(
+                    label="Run the approved cases", command="/runcases", recommended=True
+                )
+                return done(f"Approved: {', '.join(c.id for c in changed) or 'none'}", [run_them])
+            case "runcases":
+                run = self._qa.run(
+                    project, approvals=approvals, sink=sink, grants=grants, cancel=cancel
+                )
+                return _qa_reply(run)
             case "report":
                 task = arg or self._latest_task(project)
                 return done(f"Report: {self._reports.build(project, task).html}")
             case "summary":
                 return done(f"Summary: {self._reports.summary(project).html}")
-            case "models":
-                routes = self._routes()
-                body = "\n".join(f"{r}: {' -> '.join(c) or '(not set)'}" for r, c in routes.items())
-                return done(body or "No model routes set.")
+            case "schedule":
+                minutes, _, what = need("MINUTES INSTRUCTION").partition(" ")
+                if self._schedules is None or not minutes.isdigit() or not what.strip():
+                    raise ConfigError("Usage: /schedule MINUTES INSTRUCTION")
+                s = self._schedules.add(
+                    project, what.strip(), every_minutes=int(minutes), grants=grants
+                )
+                return done(
+                    f"Scheduled {s.id}: every {s.every_minutes} min. "
+                    "It runs while `sentinel watch` is running."
+                )
             case "run":
                 return self._run_task(session, need("INSTRUCTION"), approvals, sink, grants, cancel)
             case "qa":
@@ -411,7 +762,10 @@ class ChatService:
         return self._with(project_name, latest)
 
     def _save(self, session: ChatSession, role: str, text: str) -> None:
-        self._with(session.project, lambda p: CaseStore(p.db).add_message(session.id, role, text))
+        if session.project:
+            self._with(
+                session.project, lambda p: CaseStore(p.db).add_message(session.id, role, text)
+            )
 
     def _with[T](self, project_name: str, fn: Callable[[Project], T]) -> T:
         project = self._projects.open(project_name)
@@ -422,14 +776,71 @@ class ChatService:
 
 
 def parse_intent(raw: str) -> Intent:
-    """The model's JSON reply; plain text (or broken JSON) is treated as an answer."""
+    """The model's JSON reply; plain text (or broken JSON) is treated as an answer.
+    Options whose command is not allowed (or has no argument where one is needed) are
+    dropped, at most 4 are kept, and the one recommended is put first."""
+    intent = Intent(type="answer", text=(raw or "").strip())
     match = _JSON.search(raw or "")
     if match:
-        try:
-            return Intent.model_validate(json.loads(match.group(0)))
-        except (ValueError, ValidationError):
-            pass
-    return Intent(type="answer", text=(raw or "").strip())
+        with contextlib.suppress(ValueError, ValidationError):
+            intent = Intent.model_validate(json.loads(match.group(0)))
+    bare_ok = ("/findings", "/cases", "/status", "/report", "/summary", "/runcases")
+    options = [
+        o
+        for o in intent.options
+        if o.label.strip()
+        and (o.command.strip() + " ").startswith(ALLOWED_OPTION_COMMANDS)
+        and (" " in o.command.strip() or o.command.strip() in bare_ok)
+    ][:4]
+    best = [o for o in options if o.recommended][:1]
+    rest = [o for o in options if o not in best]
+    for o in rest:
+        o.recommended = False
+    intent.options = best + rest
+    return intent
+
+
+def _qa_reply(run: QaRunResult) -> ChatReply:
+    passed = sum(1 for v in run.runs if v.run.status.value == "passed")
+    failed = any(v.run.status.value == "failed" for v in run.runs)
+    lines = [
+        f"  {v.case.id} {v.run.status.value}"
+        + (f" (re-check: {v.run.recheck.value})" if v.run.recheck.value else "")
+        for v in run.runs
+    ]
+    options = [
+        ChatOption(label="Show findings", command="/findings", recommended=failed),
+        ChatOption(label="Show test cases", command="/cases", recommended=not failed),
+        ChatOption(label="Run the cases again", command="/runcases"),
+    ]
+    options.sort(key=lambda o: not o.recommended)
+    return ChatReply(
+        kind="qa",
+        ran=True,
+        report=run.report,
+        options=options,
+        text=f"{passed} of {len(run.runs)} passed.\n"
+        + "\n".join(lines)
+        + (f"\nReport: {run.report}\nExcel: {run.excel}" if run.report else ""),
+    )
+
+
+def _host(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    return host.removeprefix("www.")
+
+
+def _name_for(url: str) -> str:
+    """A project name from a URL's host: shop.example.com -> example, saucedemo.com ->
+    saucedemo, localhost -> localhost."""
+    parts = [p for p in _host(url).split(".") if p]
+    if len(parts) >= 3 and parts[-2] in ("co", "com", "org", "net", "gov", "ac"):
+        word = parts[-3]  # example.co.uk
+    elif len(parts) >= 2:
+        word = parts[-2]
+    else:
+        word = parts[0] if parts else "site"
+    return re.sub(r"[^a-z0-9-]+", "-", word).strip("-") or "site"
 
 
 def _runs(p: Project, limit: int = 8) -> str:

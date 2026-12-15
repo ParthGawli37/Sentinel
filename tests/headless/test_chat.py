@@ -9,9 +9,10 @@ import httpx2
 import pytest
 
 from sentinel.adapters.api.http import HttpAdapter
-from sentinel.core.errors import ProviderError
+from sentinel.core.errors import ConfigError, ProviderError
 from sentinel.llm import FakeLLM, LLMClient, Message, ToolSchema
 from sentinel.llm.fake import call
+from sentinel.policy import EnvClass
 from sentinel.ports import (
     ApprovalDecision,
     ApprovalRequest,
@@ -27,7 +28,7 @@ from sentinel.services import (
     ReportService,
     TaskService,
 )
-from sentinel.services.chat import parse_intent
+from sentinel.services.chat import ChatReply, parse_intent
 from sentinel.tools import ScreenTracker, Toolkit, common_tools, finish_tool, http_get_tool
 from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.profiles import Project
@@ -232,3 +233,174 @@ def test_parse_intent() -> None:
     assert parse_intent('{"type": "boom"}').type == "answer"
     assert parse_intent('```json\n{"type": "qa", "area": "login"}\n```').area == "login"
     assert parse_intent("").text == ""
+
+
+def _full(home: Path, llm: LLMClient) -> ChatService:
+    """A chat service with providers, schedules and the demo site wired in."""
+    from sentinel.services import DemoService, ScheduleService, build_services
+
+    base = _chat(home, llm)
+    services = build_services(home, {})
+    return ChatService(
+        home,
+        llm=base._llm,  # type: ignore[attr-defined]
+        tasks=base._tasks,  # type: ignore[attr-defined]
+        qa=base._qa,  # type: ignore[attr-defined]
+        findings=base._findings,  # type: ignore[attr-defined]
+        reports=base._reports,  # type: ignore[attr-defined]
+        providers=services.providers,
+        schedules=ScheduleService(home, base._tasks),  # type: ignore[attr-defined]
+        demo=DemoService(home),
+    )
+
+
+def test_home_status_and_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    chat = _full(tmp_path, FakeLLM([]))
+    home = chat.home()
+    assert [n.kind for n in home.needs] == ["key", "models"] and home.projects == []
+    chat.save_key("groq", "gsk-test-value-123456")
+    assert [n.kind for n in chat.home().needs] == ["models"]
+    monkeypatch.setattr(
+        chat._providers, "list_models", lambda _p: ["a/llama-70b", "b/mixtral", "c/llama-8b"]
+    )  # type: ignore[union-attr]
+    assert chat.find_models("groq", "llama") == ["a/llama-70b", "c/llama-8b"]
+    chat.set_models("groq", "a/llama-70b", "c/llama-8b")
+    assert chat.home().needs == []
+    assert chat.home().routes == {"planner": ["groq:c/llama-8b"], "actor": ["groq:a/llama-70b"]}
+    chat._providers.set_routes("actor", ["nim:x"])  # type: ignore[union-attr]
+    assert [(n.kind, n.provider) for n in chat.home().needs] == [("key", "nim")]
+
+    bare = _chat(tmp_path, FakeLLM([]))  # no providers: nothing to set up, no helpers
+    assert bare.home().needs == [] and bare.find_models("nim") == []
+    with pytest.raises(ConfigError):
+        bare.set_models("nim", "a", "b")
+    with pytest.raises(ConfigError):
+        bare.save_key("nim", "x")
+    with pytest.raises(ConfigError):
+        bare.start_demo()
+
+
+def test_paste_url_pick_site_type_first_look_and_options(tmp_path: Path) -> None:
+    suggestion = _j(
+        type="answer",
+        text="A small shop.",
+        options=[
+            {"label": "Look around", "command": "/run Open every page"},
+            {"label": "QA the cart", "command": "/qa cart", "recommended": True},
+            {"label": "Delete everything", "command": "rm -rf /"},
+        ],
+    )
+    llm = FakeLLM(
+        [
+            # first look (read-only task)
+            "plan",
+            call("http_get", url=SITE + "/"),
+            call("remember", text="Shop with a cart."),
+            call("finish", summary="A shop with a cart page.", passed=True),
+            suggestion,
+            suggestion,  # pasting the URL again opens the same project
+        ]
+    )
+    chat = _full(tmp_path, llm)
+    session = chat.start()
+    sink = RecordingProgressSink()
+    say = lambda text: chat.turn(session, text, approvals=_Yes(), sink=sink)  # noqa: E731
+
+    early = say("what can you do?")
+    assert "paste the URL" in early.text and early.options[-1].command == "/demo"
+    assert "Pick a project first" in say("/status").text
+
+    site = say(f"url: {SITE}/")
+    assert site.kind == "site" and site.options[0].command == f"/site staging {SITE}/"
+    assert site.options[0].recommended and len(site.options) == 3
+
+    ready = say(site.options[0].command)
+    assert ready.project == "shop" and session.project == "shop"
+    assert "A shop with a cart page." in ready.text and "A small shop." in ready.text
+    assert [o.command for o in ready.options] == ["/qa cart", "/run Open every page"]
+    assert ready.options[0].recommended and not ready.options[1].recommended
+    look = chat._tasks.list("shop")[0]  # type: ignore[attr-defined]
+    assert look.instruction.startswith("First look at") and "(read-only)" in look.instruction
+
+    again = say("https://www.shop.test/")
+    assert again.project == "shop" and "This is project shop." in again.text
+    assert chat.add_site(f"{SITE}/other", EnvClass.STAGING) == "shop"
+    assert chat.add_site("https://shop.example.org", EnvClass.LOCAL) == "example"
+    assert chat.add_site("https://api.example.co.uk", EnvClass.LOCAL) == "example-2"
+    assert chat.add_site("http://localhost:3000", EnvClass.LOCAL) == "localhost"
+    with pytest.raises(ConfigError):
+        chat.add_site("not a url", EnvClass.LOCAL)
+    assert "Usage: /site" in say("/site weird https://x.test").text
+    assert "shop: https://shop.test" in say("/projects").text
+    assert say("/open nope").kind == "error"
+    opened = say("/open example")
+    assert opened.project == "example" and opened.options[0].command == "/suggest"
+
+
+def test_demo_schedule_and_case_options(tmp_path: Path) -> None:
+    llm = FakeLLM(
+        [
+            _j(type="answer", text="The demo shop.", options=[]),
+            "plan",
+            call(
+                "save_test_case",
+                title="Home loads",
+                priority="high",
+                steps=["Open the home page"],
+                expected="It loads",
+            ),
+            call("finish", summary="1 case", passed=True),
+            "plan",
+            call("case_result", status="passed", actual="Loaded", evidence_ids=[]),
+            call("finish", summary="ok", passed=True),
+        ]
+    )
+    chat = _full(tmp_path, llm)
+    session = chat.start()
+    welcome = chat.welcome(session)
+    assert welcome.options == [welcome.options[0]] and welcome.options[0].command == "/demo"
+
+    def say(text: str, approvals: object = None) -> ChatReply:
+        return chat.turn(
+            session,
+            text,
+            approvals=approvals or HeadlessApprovalPort(),  # type: ignore[arg-type]
+            sink=RecordingProgressSink(),
+        )
+
+    demo = say("/demo")
+    assert session.project == "demo-site" and "Demo site running at http://127.0.0.1" in demo.text
+    assert demo.options[0].recommended  # the fallback options when the model gives none
+    assert chat.start_demo() == chat.start_demo()  # started once
+    chat.stop_demo()
+    chat.stop_demo()
+
+    scheduled = say("/schedule 60 Open the home page")
+    assert "every 60 min" in scheduled.text
+    assert "Usage: /schedule" in say("/schedule soon").text
+
+    drafted = say("/qa home page")
+    assert drafted.options[0].command == "/approve all"
+    approved = say("/approve all")
+    assert approved.options[0].command == "/runcases"
+    ran = say("/runcases")
+    assert "1 of 1 passed" in ran.text and ran.options[0].command == "/cases"
+
+
+def test_parse_intent_options() -> None:
+    raw = _j(
+        type="answer",
+        text="hi",
+        options=[
+            {"label": "a", "command": "/findings"},
+            {"label": "b", "command": "/run"},
+            {"label": "", "command": "/cases"},
+            {"label": "c", "command": "/report", "recommended": True},
+            {"label": "d", "command": "/qa x", "recommended": True},
+            {"label": "e", "command": "/status"},
+            {"label": "f", "command": "/summary"},
+        ],
+    )
+    options = parse_intent(raw).options
+    assert [o.label for o in options] == ["c", "a", "d", "e"]
+    assert [o.recommended for o in options] == [True, False, False, False]

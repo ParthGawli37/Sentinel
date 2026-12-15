@@ -1,6 +1,6 @@
 # Plan: one command, one terminal, guided chat
 
-Status: **proposed**, waiting for Parth's approval (15 Dec 2026). Builds on `sentinel chat` (ADR-012, PR #6).
+Status: **approved and built** (15 Dec 2026). Parth agreed to number options and auto-update on every start. Decision: ADR-013. Builds on `sentinel chat` (ADR-012, PR #6).
 
 ## What Parth asked for
 
@@ -66,3 +66,10 @@ About 1 day: launcher and auto-update → start screen and setup check → URL t
 ## Not included
 
 Arrow-key menus (numbers work everywhere, including cmd; arrow keys need a new library), voice, a web UI, TickBoxes (still waiting on supervisor approval).
+
+## As built (differences from the plan above)
+
+- `install.bat` puts the command in `%LOCALAPPDATA%\Microsoft\WindowsApps` (already on PATH), so PATH is not edited.
+- The setup check covers the key and the models. A missing browser is still reported by `sentinel doctor`, not at start.
+- After a run, the "what next" options come from records (findings, re-check, report, schedule), not from the model. Answers and first suggestions use model options, limited to allowed commands.
+- `/schedule MIN TEXT` adds a recurring task; it runs while `sentinel watch` is running.

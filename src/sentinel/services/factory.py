@@ -111,6 +111,8 @@ def build_services(
     )
     findings = FindingsService(home)
     qa = QAService(home, tasks)
+    schedules = ScheduleService(home, tasks, on_run=refresh_summary)
+    demo = DemoService(home)
     chat = ChatService(
         home,
         llm=planner,
@@ -118,7 +120,9 @@ def build_services(
         qa=qa,
         findings=findings,
         reports=reports,
-        routes=providers.routes,
+        providers=providers,
+        schedules=schedules,
+        demo=demo,
     )
     return Services(
         home=home,
@@ -128,9 +132,9 @@ def build_services(
         reports=reports,
         findings=findings,
         knowledge=KnowledgeService(home),
-        demo=DemoService(home),
+        demo=demo,
         devices=DeviceService(AdbClient()),
-        schedules=ScheduleService(home, tasks, on_run=refresh_summary),
+        schedules=schedules,
         qa=qa,
         chat=chat,
     )
