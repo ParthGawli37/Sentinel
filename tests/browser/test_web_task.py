@@ -38,6 +38,7 @@ def test_web_task_records_finding_report_and_knowledge(
         return llm
 
     services.tasks._llm = factory  # type: ignore[attr-defined]
+    services.tasks._planner = factory  # type: ignore[attr-defined]
     result = services.tasks.run(
         "demo-site",
         "Check the pricing page",

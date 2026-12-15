@@ -16,7 +16,7 @@ After the demo: 24/7 unattended runs (scheduler, recovery, emergency stop), test
 - Day 2 stores tasks, steps, evidence index and audit with the standard-library `sqlite3` module (`sentinel.storage.db`). SQLAlchemy 2 + Alembic replace it when the schema needs migrations.
 - The `openai` SDK (3.x) now depends on `httpx2`, a fork of httpx; Sentinel uses `httpx2` directly so one HTTP stack is installed.
 - Keys come from environment variables; OS keyring storage is added after the demo.
-- Only the `actor` role is used so far; `planner` falls back to the `actor` chain.
+- The `planner` role writes the plan and the `actor` role runs the tool steps; an unset `planner` uses the `actor` chain.
 - Day 3: the browser defaults to Microsoft Edge on Windows (Playwright `msedge` channel) so no browser download is needed; elsewhere bundled Chromium. `SENTINEL_BROWSER` overrides it (`chromium`, `chrome`, `msedge`).
 - Day 3: elements are addressed by short IDs (`e1`, `e2`...) that the adapter writes as a `data-sentinel-id` attribute on the page under test. This touches the DOM of the page (attributes only).
 - Day 3: Playwright and Jinja2 are core dependencies rather than a `web` extra, so `uv sync` is the only install step for the demo.

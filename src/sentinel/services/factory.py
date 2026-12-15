@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -56,11 +56,17 @@ def build_services(
     providers = ProviderService(home, env)
     channel = env.get("SENTINEL_BROWSER") or None
 
-    def llm(sink: ProgressSink) -> LLMClient:
-        def on_fallback(src: str, dst: str) -> None:
-            sink.publish(ProgressEvent(kind="provider.fallback", message=f"{src} -> {dst}"))
+    def routed(role: str) -> Callable[[ProgressSink], LLMClient]:
+        def build(sink: ProgressSink) -> LLMClient:
+            def on_fallback(src: str, dst: str) -> None:
+                sink.publish(ProgressEvent(kind="provider.fallback", message=f"{src} -> {dst}"))
 
-        return providers.router("actor", on_fallback=on_fallback)
+            return providers.router(role, on_fallback=on_fallback)
+
+        return build
+
+    llm = routed("actor")
+    planner = routed("planner")  # falls back to the actor chain when unset
 
     def tools(project: Project) -> Toolkit:
         knowledge = KnowledgeStore(project.db)
@@ -82,6 +88,7 @@ def build_services(
     tasks = TaskService(
         home,
         llm=llm,
+        planner=planner,
         tools=tools,
         secrets=providers.secrets(),
         reporter=lambda project, task: Path(reports.build(project, task).html),

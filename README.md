@@ -32,7 +32,11 @@ Sentinel ships a tiny practice shop with bugs planted on purpose (a missing page
    ```bat
    uv run sentinel models list nim --contains nemotron
    uv run sentinel models use actor nim:<model-id>
+   uv run sentinel models use planner nim:<model-id>
+   uv run sentinel models show
    ```
+
+   The planner writes the plan; the actor runs the steps. Skip the planner line to use the actor for both.
 
 3. Start the demo site in this window and leave it running:
 

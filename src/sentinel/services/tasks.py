@@ -69,11 +69,13 @@ class TaskService:
         *,
         llm: Callable[[ProgressSink], LLMClient],
         tools: ToolsFactory,
+        planner: Callable[[ProgressSink], LLMClient] | None = None,
         secrets: Iterable[str] = (),
         reporter: Reporter | None = None,
     ) -> None:
         self._projects = ProjectStore(home)
         self._llm = llm
+        self._planner = planner
         self._tools = tools
         self._redact = Redactor(secrets)
         self._reporter = reporter
@@ -95,6 +97,7 @@ class TaskService:
             history = HistoryStore(project.db, project.log_dir)
             tee = _Tee(sink, history, self._redact)
             llm = self._llm(tee)
+            planner = self._planner(tee) if self._planner else None
             task_id = new_id("task")
             history.create_task(task_id, instruction)
             toolkit = self._tools(project)
@@ -110,6 +113,7 @@ class TaskService:
             )
             agent = Agent(
                 llm=llm,
+                planner=planner,
                 registry=registry,
                 pipeline=pipeline,
                 history=history,

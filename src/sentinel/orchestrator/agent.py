@@ -58,6 +58,7 @@ class Agent:
         self,
         *,
         llm: LLMClient,
+        planner: LLMClient | None = None,
         registry: ToolRegistry,
         pipeline: ToolPipeline,
         history: HistoryStore,
@@ -65,6 +66,7 @@ class Agent:
         max_steps: int = 20,
     ) -> None:
         self._llm = llm
+        self._planner = planner or llm
         self._registry = registry
         self._pipeline = pipeline
         self._history = history
@@ -107,7 +109,7 @@ class Agent:
         # PLANNING
         self._history.update(task_id, status=TaskStatus.PLANNING)
         self._emit("task.planning", task_id)
-        plan_reply = self._llm.complete(
+        plan_reply = self._planner.complete(
             [system, Message(role="user", content=PLAN_PROMPT.format(instruction=instruction))],
             [],
         )
