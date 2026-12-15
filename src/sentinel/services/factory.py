@@ -14,11 +14,13 @@ from sentinel.core.paths import sentinel_home
 from sentinel.llm.client import LLMClient
 from sentinel.ports.contracts import ProgressEvent, ProgressSink
 from sentinel.reporting.findings import FindingStore
+from sentinel.services.chat import ChatService
 from sentinel.services.demo import DemoService
 from sentinel.services.devices import DeviceService
 from sentinel.services.knowledge import KnowledgeService
 from sentinel.services.projects import ProjectService
 from sentinel.services.providers import ProviderService
+from sentinel.services.qa import QAService
 from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskService
@@ -44,6 +46,8 @@ class Services:
     demo: DemoService
     devices: DeviceService
     schedules: ScheduleService
+    qa: QAService
+    chat: ChatService
 
 
 def build_services(
@@ -105,15 +109,28 @@ def build_services(
         secrets=providers.secrets(),
         reporter=lambda project, task: Path(reports.build(project, task).html),
     )
+    findings = FindingsService(home)
+    qa = QAService(home, tasks)
+    chat = ChatService(
+        home,
+        llm=planner,
+        tasks=tasks,
+        qa=qa,
+        findings=findings,
+        reports=reports,
+        routes=providers.routes,
+    )
     return Services(
         home=home,
         projects=ProjectService(home),
         providers=providers,
         tasks=tasks,
         reports=reports,
-        findings=FindingsService(home),
+        findings=findings,
         knowledge=KnowledgeService(home),
         demo=DemoService(home),
         devices=DeviceService(AdbClient()),
         schedules=ScheduleService(home, tasks, on_run=refresh_summary),
+        qa=qa,
+        chat=chat,
     )

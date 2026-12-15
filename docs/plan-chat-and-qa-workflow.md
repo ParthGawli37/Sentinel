@@ -1,6 +1,6 @@
 # Plan: chat interface and QA workflow
 
-Status: **proposed**, waiting for Parth's approval (15 Dec 2026). Nothing here is built yet.
+Status: **approved and built** (15 Dec 2026). Parth chose the terminal chat and the approval gate after Design. Decisions: ADR-011 (test cases and replay re-check), ADR-012 (terminal chat). See "As built" at the end for differences from this plan.
 
 ## Why
 
@@ -69,3 +69,12 @@ New records (SQLite, per project): `test_cases`, `case_runs`, `chat_messages`. M
 
 1. Terminal chat now (recommended), or do you want to change ADR-001 for a local web chat page?
 2. Should cases wait for your approval after Design by default (recommended), or run straight through?
+
+## As built (differences from the plan above)
+
+- Commands are split by stage: `sentinel qa design AREA`, `sentinel qa run`, `sentinel qa full AREA [--auto]`, `sentinel qa report [RUN]`, `sentinel qa recheck FINDING`, and `sentinel cases list/show/approve/retire/edit/export`.
+- The QA run has its own report page (`reports/<qa run>/index.html`) and `cases.xlsx`, linked to each case's task report. It is not merged into the task report or the project summary yet, and has no PDF yet.
+- Assess and Design are one task: the agent explores and saves `remember` notes, then writes cases.
+- The re-check gives three results: reproduced (finding verified), not reproduced (likely flaky), could not replay.
+- Chat proposals are shown as one line to confirm (y/n), not a plan you can edit; the plan is shown when the task starts. There is no `/schedule` command; `/cases`, `/approve`, `/run`, `/qa` and `/recheck` were added.
+- The chat uses the planner model.

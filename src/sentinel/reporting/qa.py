@@ -1,0 +1,161 @@
+"""QA run report (one batch of test-case runs) and the Excel export of cases and results.
+
+Built only from stored case, run and finding records (CLAUDE.md rule 6).
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel
+
+from sentinel.history.cases import CaseRun, Recheck, RunStatus, TestCase
+from sentinel.reporting.findings import Finding
+from sentinel.reporting.model import OUTCOME_COLORS, SEVERITY_COLORS
+
+STATUS_COLORS = {
+    RunStatus.PASSED.value: OUTCOME_COLORS["ok"],
+    RunStatus.FAILED.value: OUTCOME_COLORS["problem"],
+    RunStatus.BLOCKED.value: OUTCOME_COLORS["denied"],
+    RunStatus.ERROR.value: SEVERITY_COLORS["low"],
+}
+PRIORITIES = ("high", "medium", "low")
+
+
+class QaRow(BaseModel):
+    case: TestCase
+    run: CaseRun
+    findings: list[Finding]
+
+
+class StatusBar(BaseModel):
+    status: str
+    value: int
+    share: float
+    color: str
+
+
+class QaReport(BaseModel):
+    project: str
+    batch: str
+    generated_at: str
+    rows: list[QaRow]
+    counts: dict[str, int]
+    bars: list[StatusBar]
+    pass_rate: float
+    by_priority: dict[str, dict[str, int]]
+    rechecks: dict[str, int]
+
+    @property
+    def verdict(self) -> str:
+        bad = self.counts["failed"] + self.counts["blocked"] + self.counts["error"]
+        return "All cases passed" if self.rows and not bad else f"{bad} case(s) need attention"
+
+
+def build_qa_report(
+    *,
+    project: str,
+    batch: str,
+    generated_at: str,
+    cases: dict[str, TestCase],
+    runs: list[CaseRun],
+    findings_by_task: dict[str, list[Finding]],
+) -> QaReport:
+    rows = [
+        QaRow(case=cases[r.case_id], run=r, findings=findings_by_task.get(r.task_id, []))
+        for r in runs
+        if r.case_id in cases
+    ]
+    c = Counter(r.run.status.value for r in rows)
+    counts = {s.value: c.get(s.value, 0) for s in RunStatus}
+    total = len(rows)
+    bars = [
+        StatusBar(status=k, value=v, share=v / total if total else 0.0, color=STATUS_COLORS[k])
+        for k, v in counts.items()
+    ]
+    executed = counts["passed"] + counts["failed"]
+    by_priority = {
+        p: {s.value: sum(1 for r in rows if r.case.priority.value == p and r.run.status is s)
+            for s in RunStatus}
+        for p in PRIORITIES
+    }  # fmt: skip
+    rc = Counter(r.run.recheck.value for r in rows if r.run.recheck is not Recheck.NONE)
+    return QaReport(
+        project=project,
+        batch=batch,
+        generated_at=generated_at,
+        rows=sorted(rows, key=lambda r: r.case.seq),
+        counts=counts,
+        bars=bars,
+        pass_rate=counts["passed"] / executed if executed else 0.0,
+        by_priority=by_priority,
+        rechecks={k.value: rc.get(k.value, 0) for k in Recheck if k is not Recheck.NONE},
+    )
+
+
+def write_excel(path: Path, cases: list[TestCase], report: QaReport | None = None) -> Path:
+    """Test cases sheet, plus a results sheet for one QA run when given."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    wb = Workbook()
+    head_font = Font(bold=True, color="FFFFFF")
+    head_fill = PatternFill("solid", fgColor="0F1B2D")
+    wrap = Alignment(wrap_text=True, vertical="top")
+
+    def sheet(ws: Any, header: list[str], rows: list[list[str]], widths: list[int]) -> None:
+        ws.append(header)
+        for cell in ws[1]:
+            cell.font = head_font
+            cell.fill = head_fill
+        for row in rows:
+            ws.append(row)
+        for col, width in enumerate(widths, start=1):
+            ws.column_dimensions[chr(64 + col)].width = width
+        for row in ws.iter_rows(min_row=2):
+            for cell in row:
+                cell.alignment = wrap
+        ws.freeze_panes = "A2"
+
+    ws = wb.active or wb.create_sheet()
+    ws.title = "Test cases"
+    sheet(
+        ws,
+        ["ID", "Title", "Area", "Priority", "Preconditions", "Steps", "Expected", "Data", "Status"],
+        [
+            [
+                c.id, c.title, c.area, c.priority.value, c.preconditions,
+                "\n".join(f"{i}. {s}" for i, s in enumerate(c.steps, 1)),
+                c.expected, c.data, c.status.value,
+            ]
+            for c in cases
+        ],
+        [8, 40, 16, 10, 24, 60, 40, 24, 10],
+    )  # fmt: skip
+    if report is not None:
+        res = wb.create_sheet(f"Results {report.batch[-8:]}")
+        fills = {k: PatternFill("solid", fgColor=v.lstrip("#")) for k, v in STATUS_COLORS.items()}
+        sheet(
+            res,
+            ["Case", "Title", "Priority", "Result", "Actual", "Re-check", "Findings", "Task"],
+            [
+                [
+                    r.case.id, r.case.title, r.case.priority.value, r.run.status.value,
+                    r.run.actual, r.run.recheck.value, ", ".join(f.id for f in r.findings),
+                    r.run.task_id,
+                ]
+                for r in report.rows
+            ],
+            [8, 40, 10, 10, 50, 16, 24, 20],
+        )  # fmt: skip
+        for row in res.iter_rows(min_row=2, min_col=4, max_col=4):
+            for cell in row:
+                fill = fills.get(str(cell.value))
+                if fill is not None:
+                    cell.fill = fill
+                    cell.font = Font(bold=True, color="FFFFFF")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(path)
+    return path

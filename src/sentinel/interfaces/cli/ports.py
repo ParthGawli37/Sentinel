@@ -61,5 +61,16 @@ class ConsoleProgressSink:
                 )
                 if event.data.get("report"):
                     c.print(f"  report: {event.data['report']}")
+            case "qa.designed":
+                c.print(Panel(event.message, title="New test cases", expand=False))
+            case "qa.case":
+                c.print(f"\n[bold cyan]Test case[/] {event.message}")
+            case "qa.recheck":
+                c.print(f"[magenta]Re-check[/] {event.message} (no model, same actions)")
+            case "qa.result":
+                colour = {"passed": "green", "failed": "red"}.get(
+                    str(event.data.get("status", "")), "yellow"
+                )
+                c.print(f"[bold {colour}]Result[/] {event.message}")
             case _:
                 c.print(f"[dim]{event.kind}: {event.message}[/]")

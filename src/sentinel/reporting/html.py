@@ -15,6 +15,7 @@ from sentinel.reporting.model import (
     evidence_filename,
     step_outcome,
 )
+from sentinel.reporting.qa import QaReport
 from sentinel.reporting.summary import RUN_COLORS, ProjectSummary
 
 ReadBlob = Callable[[EvidenceItem], bytes]
@@ -51,4 +52,11 @@ def render_summary(summary: ProjectSummary, out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     index = out_dir / "index.html"
     index.write_text(_env().get_template("summary.html.j2").render(s=summary), encoding="utf-8")
+    return index
+
+
+def render_qa(report: QaReport, out_dir: Path) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    index = out_dir / "index.html"
+    index.write_text(_env().get_template("qa_report.html.j2").render(q=report), encoding="utf-8")
     return index

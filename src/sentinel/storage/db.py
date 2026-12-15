@@ -88,6 +88,40 @@ CREATE TABLE IF NOT EXISTS schedules (
     failures INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS test_cases (
+    id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    area TEXT NOT NULL,
+    priority TEXT NOT NULL,
+    preconditions TEXT NOT NULL,
+    steps TEXT NOT NULL,
+    expected TEXT NOT NULL,
+    data TEXT NOT NULL,
+    status TEXT NOT NULL,
+    source_task TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS case_runs (
+    id TEXT PRIMARY KEY,
+    batch TEXT NOT NULL,
+    case_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    actual TEXT NOT NULL,
+    evidence_ids TEXT NOT NULL,
+    recheck TEXT NOT NULL DEFAULT '',
+    recheck_task TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat_messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    session TEXT NOT NULL,
+    role TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id TEXT NOT NULL,
