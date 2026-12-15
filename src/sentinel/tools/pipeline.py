@@ -125,11 +125,14 @@ class ToolPipeline:
                 ).id
             )
         self._record(ctx, spec, target, decision, "ok" if output.ok else "error")
+        if output.on_stored is not None:
+            output.on_stored(ids)
 
         # 5. compact observation for the model
         text = self._redact(output.observation)
         if len(text) > MAX_OBSERVATION:
             text = text[:MAX_OBSERVATION] + "\n[truncated; full output stored as evidence]"
+        text += "\nEvidence: " + ", ".join(ids)
         return Observation(name, output.ok, decision, text, ids)
 
     def _record(

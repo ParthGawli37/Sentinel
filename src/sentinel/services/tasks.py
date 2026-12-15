@@ -17,13 +17,16 @@ from sentinel.orchestrator.agent import Agent
 from sentinel.policy.audit import AuditLog
 from sentinel.policy.engine import EnvClass, Permission, PolicyEngine
 from sentinel.ports.contracts import ApprovalPort, ProgressEvent, ProgressSink
+from sentinel.reporting.findings import Finding, FindingStore
 from sentinel.runtime.cancellation import CancellationToken
-from sentinel.tools.contract import ToolSpec
+from sentinel.tools.contract import Toolkit
 from sentinel.tools.pipeline import ToolPipeline
 from sentinel.tools.registry import ToolRegistry
+from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.profiles import Project, ProjectStore
 
-ToolsFactory = Callable[[], Iterable[ToolSpec]]
+ToolsFactory = Callable[[Project], Toolkit]
+Reporter = Callable[[str, str], Path | None]
 
 
 class TaskResult(BaseModel):
@@ -32,12 +35,15 @@ class TaskResult(BaseModel):
     summary: str
     passed: bool | None
     steps: int
+    findings: int = 0
+    report: str | None = None
 
 
 class TaskDetail(BaseModel):
     task: TaskRecord
     steps: list[StepRecord]
     evidence: list[EvidenceItem]
+    findings: list[Finding]
 
 
 class _Tee:
@@ -63,12 +69,16 @@ class TaskService:
         *,
         llm: Callable[[ProgressSink], LLMClient],
         tools: ToolsFactory,
+        planner: Callable[[ProgressSink], LLMClient] | None = None,
         secrets: Iterable[str] = (),
+        reporter: Reporter | None = None,
     ) -> None:
         self._projects = ProjectStore(home)
         self._llm = llm
+        self._planner = planner
         self._tools = tools
         self._redact = Redactor(secrets)
+        self._reporter = reporter
 
     def run(
         self,
@@ -82,13 +92,16 @@ class TaskService:
         max_steps: int = 20,
     ) -> TaskResult:
         project = self._projects.open(project_name)
+        toolkit: Toolkit | None = None
         try:
             history = HistoryStore(project.db, project.log_dir)
             tee = _Tee(sink, history, self._redact)
             llm = self._llm(tee)
+            planner = self._planner(tee) if self._planner else None
             task_id = new_id("task")
             history.create_task(task_id, instruction)
-            registry = ToolRegistry(self._tools())
+            toolkit = self._tools(project)
+            registry = ToolRegistry(toolkit.specs)
             pipeline = ToolPipeline(
                 registry=registry,
                 policy=PolicyEngine(grants),
@@ -100,6 +113,7 @@ class TaskService:
             )
             agent = Agent(
                 llm=llm,
+                planner=planner,
                 registry=registry,
                 pipeline=pipeline,
                 history=history,
@@ -112,10 +126,22 @@ class TaskService:
                 project=project.profile.name,
                 targets=[f"{t.name}: {t.url} ({t.env.value})" for t in project.profile.targets],
                 cancel=cancel or CancellationToken(),
+                knowledge=KnowledgeStore(project.db).prompt_context(),
             )
-            return TaskResult(task_id=task_id, **result.__dict__)
+            toolkit.close()
+            toolkit = None
+            findings = len(FindingStore(project.db).list(task_id))
         finally:
+            if toolkit is not None:
+                toolkit.close()
             project.close()
+        report = self._reporter(project_name, task_id) if self._reporter else None
+        return TaskResult(
+            task_id=task_id,
+            findings=findings,
+            report=str(report) if report else None,
+            **result.__dict__,
+        )
 
     def list(self, project_name: str, limit: int = 20) -> list[TaskRecord]:
         return self._with_history(project_name, lambda h, _p: h.list(limit))
@@ -126,6 +152,7 @@ class TaskService:
                 task=h.get(task_id),
                 steps=h.steps(task_id),
                 evidence=EvidenceStore(p.evidence_dir, p.db).for_task(task_id),
+                findings=FindingStore(p.db).list(task_id),
             )
 
         return self._with_history(project_name, read)
@@ -148,6 +175,13 @@ class TaskService:
 def _classifier(project: Project) -> Callable[[str], EnvClass]:
     def classify(target: str) -> EnvClass:
         if target.startswith(("http://", "https://")):
+            return project.profile.env_for(target)
+        if target == "android://device":
+            # Before an app is in the foreground, a device action takes the class of the
+            # project's first Android target (the device is attached for that app).
+            apps = [t for t in project.profile.targets if t.url.startswith("android://")]
+            return apps[0].env if apps else EnvClass.UNCLASSIFIED
+        if target.startswith("android://"):
             return project.profile.env_for(target)
         if target.startswith("sentinel:"):
             return EnvClass.LOCAL

@@ -6,11 +6,16 @@ import pytest
 
 from sentinel.core.errors import NotFoundError, ProviderError
 from sentinel.history import TaskStatus
-from sentinel.llm import FakeLLM, Message, ToolSchema
+from sentinel.llm import FakeLLM, LLMClient, Message, ToolSchema
 from sentinel.llm.fake import call
+from sentinel.llm.providers import ModelRoute
 from sentinel.policy import Permission
 from sentinel.ports import HeadlessApprovalPort, RecordingProgressSink
 from sentinel.runtime.cancellation import CancellationToken
+from sentinel.services import ProviderService
+from sentinel.services.tasks import TaskService
+from sentinel.tools.builtin import finish_tool
+from sentinel.tools.contract import Toolkit
 from tests.conftest import MakeTasks
 
 
@@ -124,3 +129,34 @@ def test_recover_and_missing_project(make_tasks: MakeTasks, home: Path) -> None:
     assert tasks.recover("demo") == []
     with pytest.raises(NotFoundError):
         tasks.list("missing")
+
+
+def test_planner_model_writes_the_plan_and_actor_runs_the_steps(home: Path) -> None:
+    planner = FakeLLM(["1. open home page"])
+    actor = FakeLLM([call("finish", summary="ok", passed=True)])
+    tasks = TaskService(
+        home,
+        llm=lambda _s: actor,
+        planner=lambda _s: planner,
+        tools=lambda _p: Toolkit([finish_tool()]),
+    )
+    result = tasks.run("demo", "x", approvals=HeadlessApprovalPort(), sink=RecordingProgressSink())
+    assert result.status is TaskStatus.DONE
+    assert len(planner.requests) == 1
+    assert len(actor.requests) == 1
+    assert "1. open home page" in [m.content for m in actor.requests[0]]
+
+
+def test_planner_role_falls_back_to_actor(tmp_path: Path) -> None:
+    providers = ProviderService(tmp_path, {})
+    used: list[str] = []
+
+    def factory(route: ModelRoute) -> LLMClient:
+        used.append(str(route))
+        return FakeLLM([])
+
+    providers.set_routes("actor", ["nim:actor-model"])
+    providers.router("planner", factory=factory)
+    providers.set_routes("planner", ["nim:planner-model"])
+    providers.router("planner", factory=factory)
+    assert used == ["nim:actor-model", "nim:planner-model"]

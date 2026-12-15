@@ -3,18 +3,33 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from sentinel.adapters.android.adb import AdbClient
 from sentinel.adapters.api.http import HttpAdapter
+from sentinel.adapters.browser.playwright_adapter import BrowserSession, print_pdf
 from sentinel.core.paths import sentinel_home
 from sentinel.llm.client import LLMClient
 from sentinel.ports.contracts import ProgressEvent, ProgressSink
+from sentinel.reporting.findings import FindingStore
+from sentinel.services.demo import DemoService
+from sentinel.services.devices import DeviceService
+from sentinel.services.knowledge import KnowledgeService
 from sentinel.services.projects import ProjectService
 from sentinel.services.providers import ProviderService
+from sentinel.services.reports import FindingsService, ReportService
+from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskService
+from sentinel.tools.android import android_tools
+from sentinel.tools.browser import browser_tools
 from sentinel.tools.builtin import finish_tool, http_get_tool
+from sentinel.tools.common import ScreenTracker, common_tools
+from sentinel.tools.contract import Toolkit
+from sentinel.workspace.keys import KeyringStore, KeyStore, MemoryKeyStore
+from sentinel.workspace.knowledge import KnowledgeStore
+from sentinel.workspace.profiles import Project
 
 
 @dataclass(frozen=True)
@@ -23,24 +38,82 @@ class Services:
     projects: ProjectService
     providers: ProviderService
     tasks: TaskService
+    reports: ReportService
+    findings: FindingsService
+    knowledge: KnowledgeService
+    demo: DemoService
+    devices: DeviceService
+    schedules: ScheduleService
 
 
-def build_services(home: Path | None = None, env: Mapping[str, str] | None = None) -> Services:
+def build_services(
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    *,
+    headless: bool = True,
+    keys: KeyStore | None = None,
+) -> Services:
+    """``keys`` defaults to the OS keyring for a real run (no ``env`` given) and to an
+    empty in-memory store when an ``env`` is passed (tests), or SENTINEL_KEYRING=off."""
+    real = env is None
     env = dict(os.environ) if env is None else env
     home = home or sentinel_home(env)
-    providers = ProviderService(home, env)
+    if keys is None:
+        use_keyring = real and env.get("SENTINEL_KEYRING", "").lower() != "off"
+        keys = KeyringStore() if use_keyring else MemoryKeyStore()
+    providers = ProviderService(home, env, keys)
+    channel = env.get("SENTINEL_BROWSER") or None
 
-    def llm(sink: ProgressSink) -> LLMClient:
-        def on_fallback(src: str, dst: str) -> None:
-            sink.publish(ProgressEvent(kind="provider.fallback", message=f"{src} -> {dst}"))
+    def routed(role: str) -> Callable[[ProgressSink], LLMClient]:
+        def build(sink: ProgressSink) -> LLMClient:
+            def on_fallback(src: str, dst: str) -> None:
+                sink.publish(ProgressEvent(kind="provider.fallback", message=f"{src} -> {dst}"))
 
-        return providers.router("actor", on_fallback=on_fallback)
+            return providers.router(role, on_fallback=on_fallback)
 
-    http = HttpAdapter()
+        return build
+
+    llm = routed("actor")
+    planner = routed("planner")  # falls back to the actor chain when unset
+
+    def tools(project: Project) -> Toolkit:
+        knowledge = KnowledgeStore(project.db)
+        screen = ScreenTracker()
+        session = BrowserSession(channel=channel, headless=headless)
+        specs = [
+            *browser_tools(session, knowledge, screen, project.root / "uploads"),
+            *common_tools(screen, knowledge, FindingStore(project.db)),
+            http_get_tool(HttpAdapter()),
+            finish_tool(),
+        ]
+        targets = project.profile.targets
+        if any(t.url.startswith("android://") for t in targets):
+            adb = AdbClient(serial=env.get("ANDROID_SERIAL") or None)
+            specs[0:0] = android_tools(adb, targets, knowledge, screen)
+        return Toolkit(specs=specs, closers=[session.close])
+
+    reports = ReportService(home, pdf=lambda html, pdf: print_pdf(str(html), str(pdf), channel))
+
+    def refresh_summary(project: str) -> None:
+        reports.summary(project)
+
     tasks = TaskService(
         home,
         llm=llm,
-        tools=lambda: [http_get_tool(http), finish_tool()],
+        planner=planner,
+        tools=tools,
         secrets=providers.secrets(),
+        reporter=lambda project, task: Path(reports.build(project, task).html),
     )
-    return Services(home=home, projects=ProjectService(home), providers=providers, tasks=tasks)
+    return Services(
+        home=home,
+        projects=ProjectService(home),
+        providers=providers,
+        tasks=tasks,
+        reports=reports,
+        findings=FindingsService(home),
+        knowledge=KnowledgeService(home),
+        demo=DemoService(home),
+        devices=DeviceService(AdbClient()),
+        schedules=ScheduleService(home, tasks, on_run=refresh_summary),
+    )

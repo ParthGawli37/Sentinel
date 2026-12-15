@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 
 from sentinel.services import CheckStatus, DoctorService
-from sentinel.services.doctor import _first_line, _has_module, _http_ok, _run
+from sentinel.services.doctor import _first_line, _has_module, _http_ok, _run, _which
 
 
 def _service(
@@ -81,3 +81,5 @@ def test_default_probes_behave_on_a_real_machine() -> None:
     assert _first_line("Picked up JAVA_TOOL_OPTIONS: x\nopenjdk 17") == "openjdk 17"
     assert _first_line("Picked up X") == "Picked up X"
     assert DoctorService().check().checks[0].name == "Python"
+    assert _which("definitely-not-a-real-command-xyz") is None
+    _which("adb")  # searches the SDK folders too; result depends on the machine

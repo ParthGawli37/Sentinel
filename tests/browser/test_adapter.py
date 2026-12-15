@@ -1,0 +1,42 @@
+from sentinel.adapters.browser import BrowserSession, Element
+
+
+def _id(elements: list[Element], label: str) -> str:
+    for e in elements:
+        if e.label.lower() == label.lower():
+            return e.id
+    raise AssertionError(f"no element labelled {label}: {[e.label for e in elements]}")
+
+
+def test_open_tags_elements_and_reads_text(session: BrowserSession, site: str) -> None:
+    state = session.goto(site + "/index.html")
+    assert state.status == 200 and state.title == "Bluebird Shop - Home"
+    assert "Welcome to Bluebird Shop" in state.text
+    assert any(e.label == "Products" for e in state.elements)
+    assert "e1:" in state.summary()
+    assert session.screenshot().startswith(b"\x89PNG")
+
+
+def test_missing_page_and_broken_image_are_reported(session: BrowserSession, site: str) -> None:
+    assert session.goto(site + "/pricing.html").status == 404
+    about = session.goto(site + "/about.html")
+    assert any("images/team.png" in f for f in about.failed_requests)
+
+
+def test_search_bug_shows_a_console_error(session: BrowserSession, site: str) -> None:
+    state = session.goto(site + "/products.html")
+    state = session.fill(_id(state.elements, "Search products"), "mug")
+    state = session.click(_id(state.elements, "Search"))
+    assert any("nmae" in e or "toLowerCase" in e for e in state.console_errors)
+
+
+def test_wrong_password_shows_undefined_and_login_works(session: BrowserSession, site: str) -> None:
+    s = session.goto(site + "/login.html")
+    s = session.fill(_id(s.elements, "Email"), "demo@example.com")
+    s = session.fill(_id(s.elements, "Password"), "wrong")
+    s = session.press("Enter")
+    assert "undefined" in s.text
+    s = session.fill(_id(s.elements, "Password"), "demo123")
+    s = session.click(next(e.id for e in s.elements if e.type == "submit"))
+    s = session.read()
+    assert "logged in as demo@example.com" in s.text

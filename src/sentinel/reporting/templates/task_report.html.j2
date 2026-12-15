@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sentinel report · {{ r.project }} · {{ r.task.id }}</title>
+<style>
+{% include '_style.css.j2' %}
+</style>
+</head>
+<body>
+{% set c = r.counts %}
+<header class="hero">
+  <div class="wrap">
+    <div class="brand">Sentinel · QA report</div>
+    <h1>{{ r.task.instruction }}</h1>
+    <div>
+      <span class="pill pill-{{ r.verdict_tone }}">{{ '✔' if r.verdict_tone == 'ok' else ('✖' if r.verdict_tone == 'bad' else '!') }} {{ r.verdict }}</span>
+      <span class="meta">Project <b>{{ r.project }}</b> · task <b>{{ r.task.id }}</b> · generated {{ r.generated_at[:16].replace('T',' ') }} UTC</span>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="kpis">
+    <div class="kpi"><div class="v">{{ c.steps }}</div><div class="l">steps run</div></div>
+    <div class="kpi{{ ' alert' if c.findings else '' }}"><div class="v">{{ c.findings }}</div><div class="l">findings</div></div>
+    <div class="kpi{{ ' alert' if (c.by_severity.critical + c.by_severity.high) else '' }}"><div class="v">{{ c.by_severity.critical + c.by_severity.high }}</div><div class="l">critical or high</div></div>
+    <div class="kpi"><div class="v">{{ c.screenshots }}</div><div class="l">screenshots ({{ c.evidence }} evidence items)</div></div>
+    <div class="kpi"><div class="v">{{ c.steps_denied }}</div><div class="l">actions blocked by policy</div></div>
+  </div>
+
+  <section class="charts">
+    <div class="card chart">
+      <h3>Findings by severity</h3>
+      <div class="sub">{{ c.findings }} finding{{ '' if c.findings == 1 else 's' }} in total</div>
+      {% for b in r.severity_bars %}
+      <div class="hbar" title="{{ b.label }}: {{ b.value }}">
+        <span class="lab">{{ b.label }}</span>
+        <div class="track"><div class="fill" style="width:{{ '%.1f' % (b.share * 100) }}%;background:{{ b.color }}"></div></div>
+        <span class="val">{{ b.value }}</span>
+      </div>
+      {% endfor %}
+    </div>
+
+    <div class="card chart">
+      <h3>Step outcomes</h3>
+      <div class="sub">Share of {{ c.steps }} steps</div>
+      <div class="stack">
+        {% for b in r.outcome_bars if b.value %}<span style="flex:{{ b.value }};background:{{ b.color }}" title="{{ b.label }}: {{ b.value }}"></span>{% endfor %}
+      </div>
+      <div class="legend">
+        {% for b in r.outcome_bars %}
+        <div><span class="sw" style="background:{{ b.color }}"></span><span style="text-transform:capitalize">{{ b.label }}</span><b>{{ b.value }} <span class="muted small">({{ '%.0f' % (b.share * 100) }}%)</span></b></div>
+        {% endfor %}
+      </div>
+    </div>
+
+    <div class="card chart">
+      <h3>Tools used</h3>
+      <div class="sub">Steps per tool</div>
+      {% for b in r.tool_bars %}
+      <div class="hbar tools" title="{{ b.label }}: {{ b.value }}">
+        <span class="lab" style="text-transform:none"><code>{{ b.label }}</code></span>
+        <div class="track"><div class="fill" style="width:{{ '%.1f' % (b.share * 100) }}%;background:{{ b.color }}"></div></div>
+        <span class="val">{{ b.value }}</span>
+      </div>
+      {% else %}<p class="muted">No steps.</p>{% endfor %}
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Run timeline</h2>
+    <div class="timeline">
+      {% for s in r.steps %}{% set o = s | outcome %}
+      <a href="#step-{{ s.seq }}" class="tick{{ ' find' if s.tool == 'record_finding' else '' }}" style="background:{{ OUTCOME_COLORS[o] }}{{ ';color:#0b0b0b' if o == 'denied' else '' }}" title="Step {{ s.seq }} · {{ s.tool }} · {{ o }}">{{ s.seq }}</a>
+      {% endfor %}
+    </div>
+    <div class="tl-legend">
+      <span><span class="sw" style="background:#0aac23"></span>OK</span>
+      <span><span class="sw" style="background:#dc3c3d"></span>Problem seen</span>
+      <span><span class="sw" style="background:#fbb315"></span>Blocked by policy</span>
+      <span><span class="dot"></span>Finding recorded</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Summary from the agent</h2>
+    <p style="white-space:pre-line;margin:0">{{ r.task.summary or "No summary." }}</p>
+    <p class="muted small" style="margin-bottom:0">This is the agent's own wording. All counts, charts and tables in this report come from stored records.</p>
+  </section>
+
+  <section class="card">
+    <h2>Findings <span class="count">({{ c.findings }})</span></h2>
+    {% if not r.findings %}<p class="muted">No findings were recorded.</p>{% else %}
+    <table>
+      <thead><tr><th>#</th><th>Severity</th><th>Finding</th><th>Status</th><th>Page</th><th>Evidence</th></tr></thead>
+      <tbody>
+      {% for f in r.findings %}
+      <tr>
+        <td class="num">{{ loop.index }}</td>
+        <td><span class="sev sev-{{ f.severity.value }}">{{ f.severity.value }}</span></td>
+        <td><a href="#{{ f.id }}">{{ f.title }}</a></td>
+        <td><span class="status status-{{ f.status.value }}">{{ f.status.value }}</span></td>
+        {% set page = r.finding_page(f) %}<td class="small">{% if page %}<a href="{{ page }}">{{ page.rstrip('/').split('/')[-1] or page }}</a>{% else %}<span class="muted">-</span>{% endif %}</td>
+        <td class="num">{{ f.evidence_ids | length }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </section>
+
+  {% for f in r.findings %}{% set shots = r.finding_shots(f) %}
+  <section class="card finding" id="{{ f.id }}">
+    <div>
+      <span class="sev sev-{{ f.severity.value }}">{{ f.severity.value }}</span>
+      <span class="status status-{{ f.status.value }}">{{ f.status.value }}</span>
+      <h3>{{ loop.index }}. {{ f.title }}</h3>
+      {% set page = r.finding_page(f) %}<div class="muted small">{{ f.id }}{% if page %} · <a href="{{ page }}">{{ page }}</a>{% endif %}</div>
+      <dl>
+        <dt>What</dt><dd>{{ f.description }}</dd>
+        <dt>Expected</dt><dd>{{ f.expected }}</dd>
+        <dt>Actual</dt><dd>{{ f.actual }}</dd>
+        <dt>Evidence</dt><dd class="ev">
+          {% for eid in f.evidence_ids %}{% set e = r.evidence_by_id.get(eid) %}{% if e %}<a href="evidence/{{ e | evfile }}">{{ eid }}</a> <span class="muted">({{ e.kind }})</span>{% else %}<span class="res-problem">{{ eid }} (missing)</span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
+        </dd>
+        {% if f.status_note %}<dt>Review note</dt><dd>{{ f.status_note }}</dd>{% endif %}
+      </dl>
+    </div>
+    <div>
+      {% if shots %}
+      <a class="shot-main" href="evidence/{{ shots[0] | evfile }}"><img src="evidence/{{ shots[0] | evfile }}" alt="{{ shots[0].note }}"></a>
+      <div class="muted small" style="margin-top:4px">{{ shots[0].note }}</div>
+      {% if shots | length > 1 %}<div class="shot-more">{% for e in shots[1:] %}<a href="evidence/{{ e | evfile }}"><img class="thumb" src="evidence/{{ e | evfile }}" alt="{{ e.note }}"></a>{% endfor %}</div>{% endif %}
+      {% else %}<div class="noshot">No screenshot cited</div>{% endif %}
+    </div>
+  </section>
+  {% endfor %}
+
+  {% if r.shots %}
+  <section class="card">
+    <h2>Screenshots <span class="count">({{ r.shots | length }})</span></h2>
+    <div class="gallery">
+      {% for s in r.shots %}
+      <a class="shot" href="evidence/{{ s.evidence | evfile }}" style="color:inherit">
+        <img src="evidence/{{ s.evidence | evfile }}" alt="{{ s.caption }}" loading="lazy">
+        <div class="cap"><b>{% if s.step is not none %}Step {{ s.step }} · {% endif %}<code>{{ s.tool }}</code></b><span class="u">{{ s.caption }}</span></div>
+      </a>
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
+
+  <section class="card">
+    <h2>Plan</h2>
+    <pre>{{ r.task.plan or "No plan recorded." }}</pre>
+  </section>
+
+  <section class="card">
+    <h2>Steps <span class="count">({{ c.steps }})</span></h2>
+    <table>
+      <thead><tr><th>#</th><th>Screen</th><th>Tool</th><th>Arguments</th><th>Result</th><th>Evidence</th></tr></thead>
+      <tbody>
+      {% set step_shot = r.step_shot %}
+      {% for s in r.steps %}{% set o = s | outcome %}
+      <tr id="step-{{ s.seq }}">
+        <td class="num">{{ s.seq }}</td>
+        <td>{% set e = step_shot.get(s.seq) %}{% if e %}<a href="evidence/{{ e | evfile }}"><img class="thumb" src="evidence/{{ e | evfile }}" alt="{{ e.note }}" loading="lazy"></a>{% endif %}</td>
+        <td><code>{{ s.tool }}</code></td>
+        <td><code>{{ s.arguments[:160] }}</code></td>
+        <td><span class="res res-{{ o }}">{{ {'ok':'✔ ok','problem':'✖ problem','denied':'⛔ denied'}[o] }}</span>
+          <details><summary>observation</summary><pre>{{ s.observation[:2500] }}</pre></details></td>
+        <td class="small">{% for eid in s.evidence_ids %}{% set e = r.evidence_by_id.get(eid) %}{% if e %}<a href="evidence/{{ e | evfile }}">{{ e.kind }}</a>{% if not loop.last %}<br>{% endif %}{% endif %}{% endfor %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <details>
+      <summary style="font-size:15px;color:var(--ink);font-weight:600">Evidence register ({{ c.evidence }} items, hash-checked)</summary>
+      <table style="margin-top:12px">
+        <thead><tr><th>ID</th><th>Kind</th><th>Tool</th><th>Note</th><th>Bytes</th><th>SHA-256</th></tr></thead>
+        <tbody>
+        {% for e in r.evidence %}
+        <tr id="{{ e.id }}">
+          <td><a href="evidence/{{ e | evfile }}">{{ e.id }}</a></td>
+          <td>{{ e.kind }}</td><td><code>{{ e.tool }}</code></td><td>{{ e.note[:90] }}</td>
+          <td class="num">{{ e.size }}</td><td><code>{{ e.sha256[:16] }}…</code></td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </details>
+  </section>
+
+  <footer>Each evidence file was checked against its SHA-256 when this report was built. Findings stay "unverified" until a person confirms them with <code>sentinel findings verify</code>.</footer>
+</main>
+</body>
+</html>

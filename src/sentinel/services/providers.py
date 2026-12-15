@@ -7,10 +7,11 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from sentinel.core.errors import ConfigError
+from sentinel.core.errors import ConfigError, SentinelError
 from sentinel.llm.client import LLMClient, OpenAICompatClient
 from sentinel.llm.providers import PROVIDERS, ModelRoute, get_provider, resolve_key
 from sentinel.llm.router import FallbackHook, Router
+from sentinel.workspace.keys import KeyStore, MemoryKeyStore
 from sentinel.workspace.settings import ROLES, SettingsStore
 
 
@@ -20,15 +21,50 @@ class ProviderStatus(BaseModel):
     base_url: str
     key_env: str | None
     configured: bool
+    key_source: str = ""  # "keyring", "environment", "not needed" or ""
 
 
 ClientFactory = Callable[[ModelRoute], LLMClient]
 
 
 class ProviderService:
-    def __init__(self, home: Path, env: Mapping[str, str]) -> None:
+    def __init__(self, home: Path, env: Mapping[str, str], keys: KeyStore | None = None) -> None:
         self._settings = SettingsStore(home)
-        self._env = env
+        self._keys: KeyStore = keys or MemoryKeyStore()
+        self._from_env = dict(env)
+        self._env: dict[str, str] = {}
+        self._reload()
+
+    def _reload(self) -> None:
+        """Keyring first, then the environment variable (so `setx` keeps working)."""
+        merged = dict(self._from_env)
+        for p in PROVIDERS.values():
+            if p.key_env and (k := self._keys.get(p.name)):
+                merged[p.key_env] = k
+        self._env = merged
+
+    def _source(self, name: str) -> str:
+        p = get_provider(name)
+        if p.key_env is None:
+            return "not needed"
+        if self._keys.get(name):
+            return "keyring"
+        return "environment" if self._from_env.get(p.key_env) else ""
+
+    def set_key(self, provider: str, value: str) -> None:
+        p = get_provider(provider)
+        if p.key_env is None:
+            raise ConfigError(f"{p.label} runs locally and needs no key.")
+        value = value.strip()
+        if not value:
+            raise ConfigError("The key is empty.")
+        self._keys.set(p.name, value)
+        self._reload()
+
+    def remove_key(self, provider: str) -> bool:
+        removed = self._keys.delete(get_provider(provider).name)
+        self._reload()
+        return removed
 
     def status(self) -> list[ProviderStatus]:
         return [
@@ -38,12 +74,37 @@ class ProviderService:
                 base_url=p.base_url,
                 key_env=p.key_env,
                 configured=resolve_key(p, self._env) is not None,
+                key_source=self._source(p.name),
             )
             for p in PROVIDERS.values()
         ]
 
     def list_models(self, provider: str) -> list[str]:
         return self._client(ModelRoute(provider=provider, model="-")).list_models()
+
+    def unknown_models(
+        self, specs: list[str], *, lister: Callable[[str], list[str]] | None = None
+    ) -> list[str]:
+        """Routes whose model the provider does not list. Best effort: a provider that
+        has no key or cannot be reached is skipped, so this never blocks `models use`."""
+        list_fn = lister or self.list_models
+        known: dict[str, list[str] | None] = {}
+        unknown: list[str] = []
+        for spec in specs:
+            route = ModelRoute.parse(spec)
+            if route.provider not in known:
+                provider = get_provider(route.provider)
+                if lister is None and provider.key_env and resolve_key(provider, self._env) is None:
+                    known[route.provider] = None
+                else:
+                    try:
+                        known[route.provider] = list_fn(route.provider)
+                    except SentinelError:
+                        known[route.provider] = None
+            models = known[route.provider]
+            if models is not None and route.model not in models:
+                unknown.append(str(route))
+        return unknown
 
     def routes(self) -> dict[str, list[str]]:
         roles = self._settings.load().roles

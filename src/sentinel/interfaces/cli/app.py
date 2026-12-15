@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from datetime import datetime
 from typing import Annotated
 
 import typer
@@ -13,6 +14,7 @@ from sentinel import __version__
 from sentinel.core.errors import SentinelError
 from sentinel.interfaces.cli.ports import ConsoleApprovalPort, ConsoleProgressSink
 from sentinel.policy import EnvClass, Permission
+from sentinel.reporting import Verification
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services import CheckStatus, DoctorService, Services, TaskResult, build_services
 
@@ -25,16 +27,24 @@ app = typer.Typer(
 )
 project_app = typer.Typer(help="Create and inspect projects (one per app under test).")
 models_app = typer.Typer(help="Find models and choose which ones Sentinel uses.")
+keys_app = typer.Typer(help="Store API keys in the OS keyring (Windows Credential Manager).")
+findings_app = typer.Typer(help="Review findings: list, verify or reject.")
+knowledge_app = typer.Typer(help="What Sentinel has learned about an app.")
+schedule_app = typer.Typer(help="Recurring tasks that `sentinel watch` runs unattended.")
 app.add_typer(project_app, name="project")
 app.add_typer(models_app, name="models")
+app.add_typer(keys_app, name="keys")
+app.add_typer(findings_app, name="findings")
+app.add_typer(knowledge_app, name="knowledge")
+app.add_typer(schedule_app, name="schedule")
 console = Console()
 
 _STYLE = {CheckStatus.OK: "green", CheckStatus.WARN: "yellow", CheckStatus.MISSING: "red"}
 ProjectOpt = Annotated[str, typer.Option("--project", "-p", help="Project name.")]
 
 
-def _services() -> Services:
-    return build_services()
+def _services(headless: bool = True) -> Services:
+    return build_services(headless=headless)
 
 
 def _fail(exc: SentinelError) -> typer.Exit:
@@ -86,10 +96,11 @@ def project_target(
     name: str,
     url: str,
     env: Annotated[EnvClass, typer.Option(help="Environment class.")] = EnvClass.STAGING,
+    apk: Annotated[str | None, typer.Option(help="APK file for an android:// target.")] = None,
 ) -> None:
-    """Add or replace a target URL on a project."""
+    """Add or replace a target: a web URL, or android://<package> with --apk."""
     try:
-        _services().projects.add_target(project, name=name, url=url, env=env)
+        _services().projects.add_target(project, name=name, url=url, env=env, apk=apk)
     except SentinelError as exc:
         raise _fail(exc) from exc
     console.print(f"Target [bold]{name}[/] -> {url} ({env.value})")
@@ -110,9 +121,45 @@ def providers() -> None:
     """Show model providers and whether their API key is set."""
     table = Table("Provider", "Key", "Endpoint")
     for p in _services().providers.status():
-        key = "[green]set[/]" if p.configured else f"[red]missing[/] ({p.key_env})"
+        key = (
+            f"[green]set[/] ({p.key_source})"
+            if p.configured
+            else f"[red]missing[/] (sentinel keys set {p.name})"
+        )
         table.add_row(p.label, key if p.key_env else "[dim]not needed[/]", p.base_url)
     console.print(table)
+
+
+@keys_app.command("set")
+def keys_set(
+    provider: Annotated[str, typer.Argument(help="nim, groq or openrouter.")],
+) -> None:
+    """Save a provider's API key in the Windows Credential Manager (OS keyring)."""
+    value = typer.prompt(f"Paste the {provider} API key (hidden)", hide_input=True)
+    try:
+        _services().providers.set_key(provider, value)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"Saved the {provider} key in the OS keyring.")
+
+
+@keys_app.command("list")
+def keys_list() -> None:
+    """Show where each provider's key comes from. Never shows the key itself."""
+    table = Table("Provider", "Key from")
+    for p in _services().providers.status():
+        table.add_row(p.name, p.key_source or "[red]missing[/]")
+    console.print(table)
+
+
+@keys_app.command("remove")
+def keys_remove(provider: str) -> None:
+    """Delete a provider's key from the OS keyring."""
+    try:
+        removed = _services().providers.remove_key(provider)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print("Removed." if removed else "No key was stored in the keyring for it.")
 
 
 @models_app.command("list")
@@ -137,10 +184,17 @@ def models_use(
 ) -> None:
     """Set the model chain for a role, e.g. `models use actor nim:<id> groq:<id>`."""
     try:
-        saved = _services().providers.set_routes(role, routes)
+        providers = _services().providers
+        saved = providers.set_routes(role, routes)
     except SentinelError as exc:
         raise _fail(exc) from exc
     console.print(f"{role}: " + " -> ".join(saved))
+    for route in providers.unknown_models(saved):
+        provider = route.split(":", 1)[0]
+        console.print(
+            f"[yellow]Warning: {route} is not in the {provider} model list. "
+            f"Check the ID with `sentinel models list {provider}`.[/yellow]"
+        )
 
 
 @models_app.command("show")
@@ -159,10 +213,11 @@ def run(
         typer.Option(help="Grant a permission for this task (repeatable)."),
     ] = None,
     no_input: Annotated[bool, typer.Option(help="Deny every approval prompt.")] = False,
-    max_steps: Annotated[int, typer.Option(min=1, max=200)] = 20,
+    max_steps: Annotated[int, typer.Option(min=1, max=200)] = 25,
+    headed: Annotated[bool, typer.Option(help="Show the browser window.")] = False,
 ) -> None:
     """Run a QA task: plan, act through tools, collect evidence, report."""
-    services = _services()
+    services = _services(headless=not headed)
     cancel = CancellationToken()
     outcome: list[TaskResult | SentinelError] = []
 
@@ -200,8 +255,11 @@ def run(
     verdict = "" if result.passed is None else (" PASSED" if result.passed else " FOUND ISSUES")
     console.print(
         f"\n[bold {colour}]{result.status.value.upper()}{verdict}[/] "
-        f"({result.steps} steps, task {result.task_id})\n{result.summary}"
+        f"({result.steps} steps, {result.findings} findings, task {result.task_id})\n"
+        f"{result.summary}"
     )
+    if result.report:
+        console.print(f"\nReport: [link=file:///{result.report}]{result.report}[/link]")
     if result.status.value != "done":
         raise typer.Exit(code=1)
 
@@ -261,6 +319,244 @@ def recover(project: ProjectOpt) -> None:
     except SentinelError as exc:
         raise _fail(exc) from exc
     console.print(f"Marked {len(ids)} task(s) interrupted." if ids else "Nothing to recover.")
+
+
+@app.command()
+def report(
+    task_id: str,
+    project: ProjectOpt,
+    pdf: Annotated[bool, typer.Option(help="Also print a PDF.")] = False,
+) -> None:
+    """Rebuild a task's HTML report (and optionally a PDF) from stored records."""
+    try:
+        files = _services().reports.build(project, task_id, pdf=pdf)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"HTML: {files.html}")
+    if files.pdf:
+        console.print(f"PDF:  {files.pdf}")
+
+
+@app.command()
+def summary(
+    project: ProjectOpt,
+    pdf: Annotated[bool, typer.Option(help="Also print a PDF.")] = False,
+) -> None:
+    """One report across all runs of a project: trends and which issues are new or open."""
+    try:
+        files = _services().reports.summary(project, pdf=pdf)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"HTML: {files.html}")
+    if files.pdf:
+        console.print(f"PDF:  {files.pdf}")
+
+
+@findings_app.command("list")
+def findings_list(
+    project: ProjectOpt,
+    task: Annotated[str | None, typer.Option(help="Only this task.")] = None,
+) -> None:
+    """List findings with severity and verification status."""
+    try:
+        items = _services().findings.list(project, task)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    table = Table("Finding", "Severity", "Status", "Title", "Evidence")
+    for f in items:
+        table.add_row(f.id, f.severity.value, f.status.value, f.title, str(len(f.evidence_ids)))
+    console.print(table)
+
+
+def _set_status(project: str, finding_id: str, status: Verification, note: str) -> None:
+    try:
+        f = _services().findings.set_status(project, finding_id, status, note)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"{f.id}: {f.status.value}")
+
+
+@findings_app.command("verify")
+def findings_verify(finding_id: str, project: ProjectOpt, note: str = "") -> None:
+    """Confirm a finding is real (only a person does this)."""
+    _set_status(project, finding_id, Verification.VERIFIED, note)
+
+
+@findings_app.command("reject")
+def findings_reject(finding_id: str, project: ProjectOpt, note: str = "") -> None:
+    """Mark a finding as not a real problem."""
+    _set_status(project, finding_id, Verification.REJECTED, note)
+
+
+@knowledge_app.command("show")
+def knowledge_show(project: ProjectOpt) -> None:
+    """Pages and notes Sentinel remembers for this app."""
+    try:
+        k = _services().knowledge.show(project)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    pages = Table("Page", "Title", "Visits", "Last seen")
+    for p in k.pages:
+        pages.add_row(p.url, p.title, str(p.visits), p.last_seen[:19])
+    console.print(pages)
+    for n in k.notes:
+        console.print(f"- {n.text} [dim]({n.source})[/]")
+
+
+@knowledge_app.command("note")
+def knowledge_note(text: str, project: ProjectOpt) -> None:
+    """Add a note Sentinel will read on every future run (test accounts, quirks...)."""
+    try:
+        _services().knowledge.add_note(project, text)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print("Noted.")
+
+
+@knowledge_app.command("forget")
+def knowledge_forget(project: ProjectOpt) -> None:
+    """Delete everything Sentinel learned about this app."""
+    try:
+        _services().knowledge.forget(project)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print("Forgotten.")
+
+
+@app.command()
+def devices() -> None:
+    """List Android devices and emulators that ADB can see."""
+    try:
+        found = _services().devices.list()
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    if not found:
+        console.print("No devices. Start an emulator in Android Studio (Device Manager).")
+    table = Table("Serial", "State", "Model", "Emulator")
+    for d in found:
+        table.add_row(d.serial, d.state, d.model, "yes" if d.emulator else "no")
+    console.print(table)
+
+
+@schedule_app.command("add")
+def schedule_add(
+    instruction: str,
+    project: ProjectOpt,
+    every: Annotated[int, typer.Option(help="Minutes between runs (at least 5).")] = 60,
+    allow: Annotated[
+        list[Permission] | None,
+        typer.Option(help="Permission granted to every run (repeatable)."),
+    ] = None,
+    max_steps: Annotated[int, typer.Option(min=1, max=200)] = 25,
+) -> None:
+    """Run a task every N minutes while `sentinel watch` is running."""
+    try:
+        s = _services().schedules.add(
+            project, instruction, every_minutes=every, grants=allow or [], max_steps=max_steps
+        )
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"Scheduled {s.id}: every {s.every_minutes} min. Start it with: sentinel watch")
+
+
+@schedule_app.command("list")
+def schedule_list(
+    project: Annotated[str | None, typer.Option("--project", "-p")] = None,
+) -> None:
+    """List schedules, their next run and last result."""
+    try:
+        by_project = _services().schedules.list(project)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    table = Table("Project", "Schedule", "Every", "Next run (UTC)", "Last", "State", "Task")
+    for name, items in by_project.items():
+        for s in items:
+            state = "on" if s.enabled else ("paused after failures" if s.failures else "paused")
+            table.add_row(
+                name,
+                s.id,
+                f"{s.every_minutes} min",
+                s.next_run.isoformat()[:16].replace("T", " "),
+                s.last_status or "-",
+                state,
+                s.instruction[:50],
+            )
+    console.print(table)
+
+
+def _toggle(project: str, sid: str, enabled: bool) -> None:
+    try:
+        s = _services().schedules.set_enabled(project, sid, enabled)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"{s.id}: {'on' if s.enabled else 'paused'}")
+
+
+@schedule_app.command("pause")
+def schedule_pause(schedule_id: str, project: ProjectOpt) -> None:
+    """Stop a schedule from running."""
+    _toggle(project, schedule_id, False)
+
+
+@schedule_app.command("resume")
+def schedule_resume(schedule_id: str, project: ProjectOpt) -> None:
+    """Turn a schedule back on (also clears its failure count)."""
+    _toggle(project, schedule_id, True)
+
+
+@schedule_app.command("remove")
+def schedule_remove(schedule_id: str, project: ProjectOpt) -> None:
+    """Delete a schedule."""
+    try:
+        _services().schedules.remove(project, schedule_id)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"Removed {schedule_id}.")
+
+
+@app.command()
+def watch(
+    poll: Annotated[float, typer.Option(help="Seconds between checks for due tasks.")] = 30.0,
+) -> None:
+    """Run scheduled tasks unattended until Ctrl+C. Approval prompts are denied."""
+    services = _services()
+    stop = threading.Event()
+    cancel = CancellationToken()
+    console.print(
+        f"[bold]Sentinel watch[/] started {datetime.now():%Y-%m-%d %H:%M}. "
+        "Unattended: anything needing approval is denied. Ctrl+C to stop."
+    )
+    sink = ConsoleProgressSink(console)
+    worker = threading.Thread(
+        target=lambda: services.schedules.watch(sink, stop, poll_seconds=poll, cancel=cancel),
+        daemon=True,
+    )
+    worker.start()
+    try:
+        while worker.is_alive():
+            worker.join(0.5)
+    except KeyboardInterrupt:
+        console.print("[yellow]Stopping after the current step...[/]")
+        cancel.cancel("watch stopped")
+        stop.set()
+        worker.join()
+
+
+@app.command("demo-site")
+def demo_site(port: int = 8765) -> None:
+    """Serve the built-in practice site (with planted bugs) and create its project."""
+    server = _services().demo.server(port)
+    console.print(
+        f"Demo site running at [bold]{server.url}[/] (project [bold]demo-site[/]).\n"
+        "In another terminal, try:\n"
+        '  sentinel run "Explore the demo site, try the search and the login, '
+        'and record any bugs" -p demo-site\n'
+        "Press Ctrl+C to stop."
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.stop()
 
 
 def main() -> None:

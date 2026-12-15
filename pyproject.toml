@@ -6,14 +6,17 @@ readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "httpx2>=2.18",
+    "jinja2>=3.1",
+    "keyring>=25.7.0",
     "openai>=1.60",
+    "playwright>=1.49",
     "pydantic>=2.9",
     "rich>=13.9",
     "typer>=0.15",
 ]
 
 [project.optional-dependencies]
-web = ["playwright>=1.49"]
+web = []
 
 [project.scripts]
 sentinel = "sentinel.interfaces.cli.app:main"
