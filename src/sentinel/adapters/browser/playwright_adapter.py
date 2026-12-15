@@ -40,13 +40,16 @@ _TAG_ELEMENTS_JS = """
       n += 1;
       const id = 'e' + n;
       el.setAttribute('data-sentinel-id', id);
-      let label = (el.getAttribute('aria-label') || el.innerText || el.value ||
-                   el.getAttribute('placeholder') || el.getAttribute('name') ||
-                   el.getAttribute('title') || el.id || '').trim().replace(/\\s+/g, ' ');
-      if (!label && el.id) {
-        const lab = document.querySelector('label[for="' + el.id + '"]');
-        if (lab) label = lab.innerText.trim();
-      }
+      const tag = el.tagName;
+      const forLabel = el.id
+        ? root.querySelector('label[for="' + CSS.escape(el.id) + '"]') : null;
+      const ownText = (tag === 'SELECT' || tag === 'TEXTAREA') ? '' : (el.innerText || '');
+      const isChoice = tag === 'INPUT' && /^(checkbox|radio)$/i.test(el.type);
+      const label = [
+        el.getAttribute('aria-label'), forLabel && forLabel.innerText, ownText,
+        el.getAttribute('placeholder'), isChoice ? el.id : el.value, el.getAttribute('name'),
+        el.getAttribute('title'), el.id
+      ].map(v => (v || '').trim().replace(/\\s+/g, ' ')).find(v => v) || '';
       const options = el.tagName === 'SELECT'
         ? Array.from(el.options).slice(0, 15).map(o => o.label || o.value) : [];
       out.push({
