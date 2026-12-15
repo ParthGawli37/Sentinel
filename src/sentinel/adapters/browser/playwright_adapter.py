@@ -7,6 +7,7 @@ selectors. IDs are refreshed after every action.
 
 from __future__ import annotations
 
+import contextlib
 import sys
 from pathlib import Path
 
@@ -219,6 +220,9 @@ class BrowserSession:
     def goto(self, url: str) -> PageState:
         page = self._ensure()
         resp = page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+        # Let images and scripts finish so their errors are caught; don't hang on slow ads.
+        with contextlib.suppress(PlaywrightError):
+            page.wait_for_load_state("load", timeout=5_000)
         return self._state(resp.status if resp is not None else None, action=f"opened {url}")
 
     def _target(self, element_id: str) -> tuple[Page, str, str]:
