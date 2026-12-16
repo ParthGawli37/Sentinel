@@ -15,6 +15,7 @@ from sentinel.core.paths import sentinel_home
 from sentinel.llm.client import LLMClient
 from sentinel.ports.contracts import ProgressEvent, ProgressSink
 from sentinel.reporting.findings import FindingStore
+from sentinel.services.auto import AutoService
 from sentinel.services.chat import ChatService
 from sentinel.services.demo import DemoService
 from sentinel.services.devices import DeviceService
@@ -49,6 +50,7 @@ class Services:
     devices: DeviceService
     schedules: ScheduleService
     qa: QAService
+    auto: AutoService
     chat: ChatService
 
 
@@ -131,6 +133,7 @@ def build_services(
     qa = QAService(home, tasks)
     schedules = ScheduleService(home, tasks, on_run=refresh_summary)
     demo = DemoService(home)
+    auto = AutoService(home, tasks, qa)
     chat = ChatService(
         home,
         llm=planner,
@@ -142,6 +145,7 @@ def build_services(
         schedules=schedules,
         demo=demo,
         logins=logins,
+        auto=auto,
     )
     return Services(
         home=home,
@@ -155,5 +159,6 @@ def build_services(
         devices=DeviceService(AdbClient()),
         schedules=schedules,
         qa=qa,
+        auto=auto,
         chat=chat,
     )

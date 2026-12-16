@@ -93,5 +93,13 @@ class ConsoleProgressSink:
                     str(event.data.get("status", "")), "yellow"
                 )
                 c.print(f"[bold {colour}]Result[/] {event.message}")
+            case "auto.stage":
+                c.print(f"\n[bold green]{event.at:%H:%M} Auto[/] {event.message}")
+            case "auto.blocked":
+                c.print(f"[bold red]Blocked[/] {event.message} (moving on)")
+            case "auto.round":
+                c.print(f"\n[bold cyan]{event.at:%H:%M} Repeat run[/] {event.message}")
+            case "auto.finished" | "auto.stopped":
+                c.print(f"[bold]Autonomous run {event.message}[/]")
             case _:
                 c.print(f"[dim]{event.kind}: {event.message}[/]")

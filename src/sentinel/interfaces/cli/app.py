@@ -22,6 +22,7 @@ from sentinel.policy import EnvClass, Permission
 from sentinel.reporting import Verification
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services import CheckStatus, DoctorService, Services, TaskResult, build_services
+from sentinel.services.auto import summary as auto_summary
 from sentinel.services.chat import ChatOption, ChatReply
 from sentinel.services.qa import QaRunResult
 
@@ -1116,6 +1117,38 @@ def start(
     """Sentinel: a local, terminal-first QA agent. Run with no command to start the chat."""
     if ctx.invoked_subcommand is None:
         _chat_loop(project, resume=False, allow=allow or [], headed=headed, start=True)
+
+
+@app.command("auto")
+def auto_run(
+    project: ProjectOpt,
+    features: Annotated[str, typer.Argument(help="What to test, e.g. 'login, PIM, leave'.")] = "",
+    resume: Annotated[bool, typer.Option(help="Continue the last stopped job.")] = False,
+    every: Annotated[
+        int, typer.Option(min=0, help="Then rerun the cases every N minutes until stopped.")
+    ] = 0,
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+) -> None:
+    """Hands-off QA: learn, design, run, re-check and save each feature. Ctrl+C stops it."""
+    services = _services(headless=not headed)
+    sink = ConsoleProgressSink(console)
+    if resume:
+        job = _background(
+            lambda cancel: services.auto.resume(
+                project, sink=sink, cancel=cancel, grants=allow or []
+            )
+        )
+    else:
+        job = _background(
+            lambda cancel: services.auto.start(
+                project, features, sink=sink, cancel=cancel, grants=allow or [],
+                every_minutes=every,
+            )
+        )  # fmt: skip
+    console.print(auto_summary(job))
+    if job.status.value != "done":
+        console.print(f"Continue with: sentinel auto --resume -p {project}")
 
 
 @app.command()

@@ -21,6 +21,7 @@ from pydantic import BaseModel, ValidationError
 
 from sentinel.core.errors import ConfigError, NotFoundError, ProviderError, SentinelError
 from sentinel.core.ids import new_id
+from sentinel.history.auto import JobStatus
 from sentinel.history.cases import CaseStatus, CaseStore, ChatMessage
 from sentinel.history.store import HistoryStore
 from sentinel.llm.client import LLMClient
@@ -35,6 +36,7 @@ from sentinel.ports.contracts import (
 from sentinel.reporting.findings import FindingStore, Verification
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.runtime.demo_server import DemoServer
+from sentinel.services.auto import AutoService, split_features, summary
 from sentinel.services.demo import DemoService
 from sentinel.services.providers import ProviderService
 from sentinel.services.qa import QaRunResult, QAService
@@ -148,6 +150,9 @@ Commands:
   /qa AREA            plan scenarios and write test cases for an area
   /explore [AREA]     map every module's workflow (saved as it goes; resumes)
   /workflows          the workflows written down so far
+  /auto A, B [--every MIN]  test features hands-off: learn, design, run, save
+                      (Ctrl+C stops; --every repeats the cases until stopped)
+  /auto resume        continue the last stopped autonomous run
   /recheck ID         replay a finding's run without the model
   /schedule MIN TEXT  run TEXT every MIN minutes (needs `sentinel watch`)
   /suggest            ask Sentinel what to test next
@@ -159,6 +164,7 @@ Kind = Literal["answer", "task", "qa", "explore", "recheck", "command", "site", 
 ALLOWED_OPTION_COMMANDS = (
     "/run ",
     "/explore ",
+    "/auto ",
     "/workflows ",
     "/qa ",
     "/recheck ",
@@ -191,6 +197,7 @@ def export_format(text: str) -> str:
 
 
 _URL = re.compile(r"^(?:url\s*[:=]?\s*)?(https?://\S+)$", re.IGNORECASE)
+_EVERY = re.compile(r"\s*--every[ =]?(\d+)\b", re.IGNORECASE)
 _JSON = re.compile(r"\{.*\}", re.DOTALL)
 _LOCAL_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "::1")  # noqa: S104 - a name, not a bind
 
@@ -277,6 +284,7 @@ class ChatService:
         schedules: ScheduleService | None = None,
         demo: DemoService | None = None,
         logins: LoginStore | None = None,
+        auto: AutoService | None = None,
     ) -> None:
         self._projects = ProjectStore(home)
         self._llm = llm
@@ -290,6 +298,7 @@ class ChatService:
         self._demo = demo
         self._demo_server: DemoServer | None = None
         self._logins = logins
+        self._auto = auto
 
     # -- start screen ----------------------------------------------------------------
     def home(self) -> HomeStatus:
@@ -874,6 +883,57 @@ class ChatService:
         options.append(ChatOption(label="Show every workflow in full", command="/workflows"))
         return ChatReply(kind="explore", ran=True, text="\n".join(lines), options=options)
 
+    def _run_auto(
+        self,
+        session: ChatSession,
+        arg: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """Hands-off QA (ADR-018): one yes here, then no questions until it ends."""
+        if self._auto is None:
+            raise ConfigError("Autonomous mode is not available here.")
+        project = session.project
+        every = 0
+        if m := _EVERY.search(arg):
+            every, arg = int(m.group(1)), _EVERY.sub("", arg).strip()
+        resume = arg.lower() in ("resume", "continue")
+        features = [] if resume else split_features(arg)
+        if not resume and not features:
+            raise NotFoundError("Usage: /auto login, PIM, leave [--every 60]  or  /auto resume")
+        what = (
+            "continue the last autonomous run"
+            if resume
+            else ("test these features hands-off (learn, design, run, re-check, save)")
+        )
+        repeat = f", then repeat every {every} min until stopped" if every else ""
+        answer = approvals.request(
+            ApprovalRequest(
+                action=what + repeat,
+                target=", ".join(features) or project,
+                permission="review",
+                reason="one yes for the whole job: clicking, typing and test data on test "
+                "and local sites; live sites stay look-only. Ctrl+C stops it.",
+            )
+        )
+        if answer is not ApprovalDecision.ALLOW:
+            return ChatReply(kind="command", text="OK, not starting it.")
+        if resume:
+            job = self._auto.resume(project, sink=sink, cancel=cancel, grants=grants)
+        else:
+            job = self._auto.start(
+                project, features, sink=sink, cancel=cancel, grants=grants, every_minutes=every
+            )
+        options = [ChatOption(label="Show the findings", command="/findings")]
+        if job.status is not JobStatus.DONE:
+            options.insert(
+                0, ChatOption(label="Continue where it stopped", command="/auto resume",
+                              recommended=True),
+            )  # fmt: skip
+        return ChatReply(kind="command", ran=True, text=summary(job), options=options)
+
     def _recheck(
         self,
         session: ChatSession,
@@ -1030,6 +1090,8 @@ class ChatService:
                 return done("\n\n".join(f.markdown() for f in flows))
             case "recheck":
                 return self._recheck(session, need("FINDING_ID"), approvals, sink, grants)
+            case "auto":
+                return self._run_auto(session, need("FEATURES"), approvals, sink, grants, cancel)
             case _:
                 return done(f"Unknown command /{name}. Type /help.")
 

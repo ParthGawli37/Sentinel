@@ -1,6 +1,6 @@
 # Plan: autonomous mode (hands-off QA)
 
-Status: proposed, waiting for Parth's go. Source: Parth, 16 Dec 2026: "give it a task
+Status: approved 16 Dec 2026 (stop when done; test data allowed on test and local sites only). Built: ADR-018. Source: Parth, 16 Dec 2026: "give it a task
 and it will not stop until we stop it or there is no option; restart if needed; test one
 or more features without much user interaction".
 

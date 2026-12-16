@@ -29,6 +29,7 @@ from sentinel.services import (
     ReportService,
     TaskService,
 )
+from sentinel.services.auto import AutoService
 from sentinel.services.chat import ChatReply, parse_intent
 from sentinel.tools import ScreenTracker, Toolkit, common_tools, finish_tool, http_get_tool
 from sentinel.workspace.knowledge import KnowledgeStore
@@ -82,11 +83,13 @@ def _chat(home: Path, llm: LLMClient) -> ChatService:
         tools=tools,
         reporter=lambda project, task: Path(reports.build(project, task).html),
     )
+    qa = QAService(home, tasks)
     return ChatService(
         home,
         llm=factory,
         tasks=tasks,
-        qa=QAService(home, tasks),
+        qa=qa,
+        auto=AutoService(home, tasks, qa, wait_seconds=0, minute=0),
         findings=FindingsService(home),
         reports=reports,
         routes=lambda: {"planner": [], "actor": ["nim:m"]},
@@ -663,3 +666,37 @@ def test_asking_for_an_excel_or_word_file_exports_the_cases(shop: Path) -> None:
     rows = [[c.text for c in row.cells] for t in doc.tables for row in t.rows]
     assert any(r[0] == "TS-02" and "Login" in r for r in rows)
     assert not any("{{" in text for r in rows for text in r)
+
+
+def test_auto_learns_designs_runs_and_saves_with_one_yes(shop: Path) -> None:
+    llm = FakeLLM(
+        [
+            # learn
+            "1. Open the cart",
+            call("save_workflow", module="Cart", url=f"{SITE}/cart", purpose="Buy things"),
+            call("finish", summary="Cart documented.", passed=True),
+            # design
+            "1. Cart scenarios",
+            call("save_test_case", title="Cart opens", priority="high", scenario="Cart",
+                 steps=[f"Open {SITE}/cart"], expected="Page loads with HTTP 200"),
+            call("finish", summary="Cart", passed=True),
+            # run
+            "1. Run the case",
+            call("http_get", url=f"{SITE}/cart"),
+            call("case_result", status="failed", actual="cart service down", evidence_ids=[]),
+            call("finish", summary="failed", passed=False),
+        ]
+    )  # fmt: skip
+    chat = _chat(shop, llm)
+    session = chat.start("shop")
+    yes = _Yes()
+    reply = chat.turn(session, "/auto Cart", approvals=yes, sink=RecordingProgressSink())
+    assert len(yes.asked) == 1 and "hands-off" in yes.asked[0].action  # one yes only
+    assert reply.ran and "Autonomous QA" in reply.text and "done" in reply.text
+    assert "- Cart: 0 passed, 1 failed" in reply.text
+    assert "shop-test-cases.docx" in reply.text
+    assert [o.command for o in reply.options] == ["/findings"]
+    again = chat.turn(session, "/auto resume", approvals=yes, sink=RecordingProgressSink())
+    assert again.kind == "error" and "No stopped autonomous job" in again.text
+    usage = chat.turn(session, "/auto --every 5", approvals=yes, sink=RecordingProgressSink())
+    assert usage.kind == "error" and "Usage: /auto" in usage.text
