@@ -24,7 +24,7 @@ from sentinel.core.errors import ConfigError, NotFoundError, ProviderError, Sent
 from sentinel.core.ids import new_id
 from sentinel.history.auto import JobStatus
 from sentinel.history.cases import CaseStatus, CaseStore, ChatMessage
-from sentinel.history.store import HistoryStore
+from sentinel.history.store import HistoryStore, TaskStatus
 from sentinel.llm.client import LLMClient
 from sentinel.llm.types import Message
 from sentinel.policy.engine import EnvClass, Permission
@@ -32,6 +32,7 @@ from sentinel.ports.contracts import (
     ApprovalDecision,
     ApprovalPort,
     ApprovalRequest,
+    ProgressEvent,
     ProgressSink,
 )
 from sentinel.reporting.findings import FindingStore, Verification
@@ -43,8 +44,8 @@ from sentinel.services.providers import ProviderService
 from sentinel.services.qa import ImportSummary, QaRunResult, QAService
 from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.schedules import ScheduleService
-from sentinel.services.tasks import TaskService
-from sentinel.workspace.knowledge import KnowledgeStore
+from sentinel.services.tasks import TaskResult, TaskService
+from sentinel.workspace.knowledge import KnowledgeStore, NavItem, NavStatus, matches
 from sentinel.workspace.logins import LoginStore
 from sentinel.workspace.profiles import Project, ProjectProfile, ProjectStore, Target
 from sentinel.workspace.settings import SettingsStore
@@ -110,6 +111,36 @@ Work module by module through the main navigation (menu, sidebar, top bar):
 3. When every module of the navigation has a saved workflow, call `finish` with the
    list of modules (passed = true).
 The browser keeps the login from earlier runs; log in only if a login form is shown."""
+
+MAP_PROMPT = """Read the whole navigation of this app before exploring it (read-only).
+1. Open the app's start page. The browser keeps the login from earlier runs; log in only
+   if a login form is shown.
+2. Read the main navigation in the order the app shows it: the top bar from left to
+   right, then the sidebar or menu from top to bottom. Open (click or hover) each menu
+   that has sub-menus so you can read them, but do not work in the pages behind them
+   yet. Do not save, submit or delete anything.
+3. Call `save_navigation` once with every item in that order, each sub-menu item with
+   its parent's label and the link's URL when you can see it. Leave out Help, the user's
+   profile menu and links to other sites.
+4. Call `finish` (passed = true)."""
+
+ITEM_PROMPT = """Explore one item of the navigation map: {path} (item {position}).
+{where}1. Open it by clicking it in the navigation{via}. Look at its main page, then open
+   each of its tabs once. Do not save, submit or delete anything.
+2. Call `save_workflow` with module = "{path}": its page, what users do there every
+   day, the workflow steps, tabs, fields and buttons.
+3. Call `finish` (passed = true). Stop there: the other items are explored next, in
+   order, one at a time.
+If it cannot be opened, or it only logs out or leaves the app, call `skip_menu_item`
+with the reason instead of `save_workflow`, then `finish`.
+The browser keeps the login from earlier runs; log in only if a login form is shown."""
+
+# Words that do not narrow /explore to part of the map ("/explore all modules").
+_EXPLORE_ALL = {
+    "all", "every", "each", "everything", "module", "modules", "menu", "menus", "page",
+    "pages", "the", "app", "site", "and", "main", "navigation", "whole", "full", "entire",
+    "sub", "submenu", "submenus", "items", "item", "explore", "from", "start", "next",
+}  # fmt: skip
 
 SCOUT_PROMPT = """First look at {url} (read-only).
 Open the page and read it. You may open links to other pages of the same site, but do
@@ -177,7 +208,7 @@ SKILLS: list[tuple[str, list[tuple[str, str]]]] = [
         ("/browser show|hide", "watch the browser live"),
     ]),
     ("Learn the app", [
-        ("/explore [AREA]", "map every module's workflow"),
+        ("/explore [AREA]", "read the menu, then explore it in order"),
         ("/workflows", "what is written down"),
         ("/suggest", "what to test next"),
     ]),
@@ -975,8 +1006,10 @@ class ChatService:
     TASK_STEPS = 40  # a chat task; the CLI `run` keeps its own default
     QA_STEPS = 80  # writing cases for a whole app takes many save_test_case calls
     QA_CASES = 45
-    EXPLORE_ROUNDS = 6
+    EXPLORE_ROUNDS = 6  # free exploration, only when the app shows no navigation
     EXPLORE_STEPS = 40
+    EXPLORE_ITEMS = 60  # menu items per /explore; it resumes at the next one
+    ITEM_TRIES = 2  # an item not written down after this many runs is skipped
 
     def _explore(
         self,
@@ -987,61 +1020,161 @@ class ChatService:
         grants: list[Permission],
         cancel: CancellationToken | None,
     ) -> ChatReply:
-        """Map the app module by module. Each module's workflow is saved the moment it
-        is explored, so a run that hits its step limit leaves the list so far, and the
-        next round starts from the first module without one. Rounds go on by themselves
-        while they still add workflows."""
+        """Explore in the app's own order (ADR-016): read the whole navigation into a
+        map first, then open one item per run, top to bottom with each module's
+        sub-menus right after it, ticking items off. The next /explore resumes at the
+        first item not ticked. ``/explore remap`` reads the menu again, ``/explore
+        restart`` explores everything again, any other words explore only the matching
+        items."""
+        word = area.strip().lower()
+        run_grants = self._qa.run_grants(session.project, grants)
+
+        def run(prompt: str, steps: int) -> TaskResult:
+            return self._tasks.run(
+                session.project,
+                prompt,
+                approvals=approvals,
+                sink=sink,
+                grants=run_grants,
+                cancel=cancel,
+                max_steps=steps,
+                report=False,
+            )
+
+        if word == "restart":
+            self._with(session.project, lambda p: KnowledgeStore(p.db).restart_navigation())
+        nav = self._with(session.project, lambda p: KnowledgeStore(p.db).navigation())
+        if not nav or word in ("remap", "map"):
+            sink.publish(ProgressEvent(kind="explore.map", message="Reading the navigation"))
+            run(MAP_PROMPT, self.EXPLORE_STEPS)
+            nav = self._with(session.project, lambda p: KnowledgeStore(p.db).navigation())
+            if not nav:  # no menu to read (or the model would not save it)
+                return self._explore_free(session, area, run)
+        words = [w for w in re.findall(r"\w{3,}", word) if w not in _EXPLORE_ALL]
+        words = words if any(m for m in nav if matches(m, words)) else []
+
+        tries: dict[int, int] = {}
+        explored, finished, last = 0, False, None
+        while explored < self.EXPLORE_ITEMS and not (cancel and cancel.cancelled):
+            item = self._with(session.project, lambda p: KnowledgeStore(p.db).next_item(words))
+            if item is None:
+                finished = True
+                break
+            total = self._with(session.project, lambda p: KnowledgeStore(p.db).progress()[1])
+            position = f"{item.seq} of {total}"
+            sink.publish(ProgressEvent(kind="explore.item", message=f"{position}: {item.path}"))
+            last = run(
+                ITEM_PROMPT.format(
+                    path=item.path,
+                    position=position,
+                    where=f"Its link goes to {item.url}.\n" if item.url else "",
+                    via=f" (open {item.parent} first)" if item.parent else "",
+                ),
+                self.EXPLORE_STEPS,
+            )
+            explored += 1
+            if last.status is TaskStatus.CANCELLED:
+                break
+            self._settle(session.project, item, last, tries)
+        return self._explore_reply(session.project, area, finished, explored, last)
+
+    def _settle(
+        self, project: str, item: NavItem, result: TaskResult, tries: dict[int, int]
+    ) -> None:
+        """An item still open after its run: ticked if the run saved a workflow under
+        another name, retried once, then skipped so the map keeps moving."""
+
+        def settle(p: Project) -> None:
+            store = KnowledgeStore(p.db)
+            now = next((i for i in store.navigation() if i.seq == item.seq), None)
+            if now is None or now.status != NavStatus.PENDING:
+                return
+            if any(f.task_id == result.task_id for f in store.workflows()):
+                store.tick(item.path, task_id=result.task_id)
+                return
+            tries[item.seq] = tries.get(item.seq, 0) + 1
+            if tries[item.seq] >= self.ITEM_TRIES:
+                reason = f"not written down after {tries[item.seq]} tries: {result.summary}"
+                store.tick(item.path, NavStatus.SKIPPED, reason[:200], result.task_id)
+
+        self._with(project, settle)
+
+    def _explore_reply(
+        self, project: str, area: str, finished: bool, explored: int, last: TaskResult | None
+    ) -> ChatReply:
+        done, total = self._with(project, lambda p: KnowledgeStore(p.db).progress())
+        nav = self._with(project, lambda p: KnowledgeStore(p.db).navigation_lines())
+        flows = self._with(project, lambda p: KnowledgeStore(p.db).workflows())
+        path = self._with(project, lambda p: p.root / "reports" / "workflows.md")
+        head = "Exploration finished." if finished else "Exploration stopped before the end."
+        lines = [
+            f"{head} {done} of {total} menu items explored ({explored} this time), "
+            f"{len(flows)} workflow(s) written down. In the app's order:",
+            *nav,
+        ]
+        if flows:
+            lines.append(f"Workflows file: {path}")
+        if last is not None and not finished:
+            lines.append(f"Last run: {last.summary}")
+        return ChatReply(
+            kind="explore",
+            ran=True,
+            text="\n".join(lines),
+            options=self._explore_options(area, finished and bool(flows)),
+        )
+
+    def _explore_options(self, area: str, finished: bool) -> list[ChatOption]:
+        scenarios = ChatOption(
+            label="Write positive and negative test cases for every documented page",
+            command="/qa positive and negative scenarios for each documented workflow, "
+            "one scenario group per module, in the navigation map's order",
+            recommended=finished,
+        )
+        go_on = ChatOption(
+            label="Continue exploring from the next menu item",
+            command=f"/explore {area}".rstrip(),
+            recommended=not finished,
+        )
+        options = [scenarios, go_on] if finished else [go_on, scenarios]
+        options.append(ChatOption(label="Show every workflow in full", command="/workflows"))
+        return options
+
+    def _explore_free(
+        self, session: ChatSession, area: str, run: Callable[[str, int], TaskResult]
+    ) -> ChatReply:
+        """No navigation to read: map the app in rounds, as long as they add workflows."""
         area = area or "every module in the main navigation"
 
         def count() -> int:
             return self._with(session.project, lambda p: len(KnowledgeStore(p.db).workflows()))
 
-        finished = False
-        rounds = 0
-        last = None
-        while rounds < self.EXPLORE_ROUNDS and not (cancel and cancel.cancelled):
+        finished, rounds, last = False, 0, None
+        while rounds < self.EXPLORE_ROUNDS:
             rounds += 1
             before = count()
-            last = self._tasks.run(
-                session.project,
-                EXPLORE_PROMPT.format(area=area),
-                approvals=approvals,
-                sink=sink,
-                grants=self._qa.run_grants(session.project, grants),
-                cancel=cancel,
-                max_steps=self.EXPLORE_STEPS,
-                report=False,
-            )
+            last = run(EXPLORE_PROMPT.format(area=area), self.EXPLORE_STEPS)
             if last.passed is not None:
                 finished = True
                 break
-            if count() == before:
-                break  # stopped without adding anything: no point going round again
+            if count() == before or last.status is TaskStatus.CANCELLED:
+                break
         flows = self._with(session.project, lambda p: KnowledgeStore(p.db).workflows())
         path = self._with(session.project, lambda p: p.root / "reports" / "workflows.md")
         lines = [
             ("Exploration finished." if finished else "Exploration stopped before the end.")
-            + f" {len(flows)} module(s) documented in {rounds} run(s):"
+            + f" No menu to follow, so {len(flows)} module(s) documented in {rounds} run(s):"
         ]
         lines += [f"  {i}. {f.module}: {f.purpose or f.url}" for i, f in enumerate(flows, 1)]
         if flows:
             lines.append(f"Workflows file: {path}")
         if last is not None and not finished:
             lines.append(f"Last run: {last.summary}")
-        scenarios = ChatOption(
-            label="Write positive and negative test cases for every documented page",
-            command="/qa positive and negative scenarios for each documented workflow, "
-            "one scenario group per module",
-            recommended=finished and bool(flows),
+        return ChatReply(
+            kind="explore",
+            ran=True,
+            text="\n".join(lines),
+            options=self._explore_options(area, finished and bool(flows)),
         )
-        go_on = ChatOption(
-            label="Continue exploring from the next module",
-            command=f"/explore {area}",
-            recommended=not (finished and flows),
-        )
-        options = [scenarios, go_on] if finished and flows else [go_on, scenarios]
-        options.append(ChatOption(label="Show every workflow in full", command="/workflows"))
-        return ChatReply(kind="explore", ran=True, text="\n".join(lines), options=options)
 
     def _import_choices(self, project: str) -> ChatReply:
         files = self._qa.case_files(project)
@@ -1327,7 +1460,9 @@ class ChatService:
                 flows = self._with(project, lambda p: KnowledgeStore(p.db).workflows())
                 if not flows:
                     return done("No workflows yet. Try /explore.")
-                return done("\n\n".join(f.markdown() for f in flows))
+                nav = self._with(project, lambda p: KnowledgeStore(p.db).navigation_lines())
+                head = ["Navigation map, in the app's order:", *nav, ""] if nav else []
+                return done("\n".join(head) + "\n\n".join(f.markdown() for f in flows))
             case "recheck":
                 return self._recheck(session, need("FINDING_ID"), approvals, sink, grants)
             case "auto":

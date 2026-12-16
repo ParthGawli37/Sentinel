@@ -33,7 +33,7 @@ from sentinel.services.auto import AutoService
 from sentinel.services.chat import ChatReply, parse_intent
 from sentinel.tools import ScreenTracker, Toolkit, common_tools, finish_tool, http_get_tool
 from sentinel.workspace.knowledge import KnowledgeStore
-from sentinel.workspace.profiles import Project
+from sentinel.workspace.profiles import Project, ProjectStore
 
 SITE = "https://shop.test"
 
@@ -537,62 +537,146 @@ def test_chat_sites_cover_the_whole_host(tmp_path: Path) -> None:
     assert store.get(name).env_for("https://new.example.org/home") is EnvClass.STAGING
 
 
-def test_explore_saves_each_module_and_resumes(shop: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def flow(module: str) -> ToolCall:
-        return call(
-            "save_workflow",
-            module=module,
-            url=f"{SITE}/{module.lower()}",
-            purpose=f"Manage {module.lower()}",
-            steps=[f"Open {module}", "Search", "Open a row"],
-            tabs=["List", "Add"],
-            fields=["Name"],
-            actions=["Search", "Add"],
-        )
+def _flow(module: str) -> ToolCall:
+    return call(
+        "save_workflow",
+        module=module,
+        url=f"{SITE}/{module.lower()}",
+        purpose=f"Manage {module.lower()}",
+        steps=[f"Open {module}", "Search", "Open a row"],
+        tabs=["List", "Add"],
+        fields=["Name"],
+        actions=["Search", "Add"],
+    )
 
+
+def test_explore_reads_the_menu_first_then_follows_it_in_order(
+    shop: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    menu = [
+        {"label": "Cart", "url": f"{SITE}/cart"},
+        {"label": "Orders"},
+        {"label": "Users"},
+        {"label": "History", "parent": "Orders"},  # listed late: still explored after Orders
+        {"label": "Logout"},
+    ]
     llm = FakeLLM(
         [
-            # round 1: two modules, then the step limit
-            "1. Open each module",
-            flow("Cart"),
-            flow("Orders"),
-            call("http_get", url=SITE + "/"),
-            # round 2 starts from the next module and finishes
-            "1. Next module",
-            flow("Users"),
-            call("finish", summary="Cart, Orders, Users documented.", passed=True),
-            # the chat model proposes another exploration, which stops without progress
-            _j(type="explore", area="admin pages", why="asked"),
-            "1. Look",
+            "1. Read the menu",
+            call("save_navigation", items=menu),
+            call("finish", summary="Menu read.", passed=True),
+            "1. Open Cart",
+            _flow("Cart"),
+            call("finish", summary="Cart done.", passed=True),
+            # Orders: the run hits its step limit without writing anything down...
+            "1. Open Orders",
             call("http_get", url=SITE + "/"),
             call("http_get", url=SITE + "/"),
             call("http_get", url=SITE + "/"),
+            # ... so the same item is tried again before anything else
+            "1. Open Orders again",
+            _flow("Orders"),
+            call("finish", summary="Orders done.", passed=True),
+            # saved under another name: still ticked, as this run wrote it
+            "1. Open History",
+            _flow("Order history"),
+            call("finish", summary="History done.", passed=True),
+            "1. Open Users",
+            call("skip_menu_item", label="Users", reason="Needs an admin account"),
+            call("finish", summary="Skipped.", passed=True),
         ]
     )
     chat = _chat(shop, llm)
     monkeypatch.setattr(ChatService, "EXPLORE_STEPS", 3)
     session = chat.start("shop")
-    say = lambda text: chat.turn(  # noqa: E731
-        session, text, approvals=_Yes(), sink=RecordingProgressSink()
-    )
+    sink = RecordingProgressSink()
+    say = lambda text: chat.turn(session, text, approvals=_Yes(), sink=sink)  # noqa: E731
 
     assert say("/workflows").text.startswith("No workflows yet")
     done = say("/explore")
-    assert done.kind == "explore" and "Exploration finished. 3 module(s)" in done.text
-    assert "in 2 run(s)" in done.text and "1. Cart: Manage cart" in done.text
+    assert done.kind == "explore" and "Exploration finished. 5 of 5 menu items" in done.text
+    assert "(5 this time), 3 workflow(s)" in done.text
+    order = [line.strip() for line in done.text.splitlines() if line.strip().startswith("[")]
+    assert order == [
+        "[x] 1. Cart",
+        "[x] 2. Orders",
+        "[x] 3. History",
+        "[-] 4. Users (Needs an admin account)",
+        "[-] 5. Logout (ends the session)",
+    ]
+    items = [e.message for e in sink.events if e.kind == "explore.item"]
+    assert items == ["1 of 5: Cart", "2 of 5: Orders", "2 of 5: Orders", "3 of 5: Orders > History",
+                     "4 of 5: Users"]  # fmt: skip
+    prompts = ["\n".join(str(m.content) for m in r) for r in llm.requests]
+    history = next(t for t in prompts if "item 3 of 5" in t)
+    assert "Orders > History" in history and "open Orders first" in history
+    assert "[x] 1. Cart" in history  # the map, with ticks, is in every prompt
     assert done.options[0].command.startswith("/qa positive and negative")
-    # The second round was told what was already documented.
-    resumed = [r for r in llm.requests if "Map how people use this app" in str(r)][-1]
-    assert "Workflows already documented" in (resumed[0].content or "")
-    assert "- Cart | https://shop.test/cart | 3 steps" in (resumed[0].content or "")
     saved = (shop / "projects" / "shop" / "reports" / "workflows.md").read_text(encoding="utf-8")
-    assert "# Workflows of shop" in saved and "## Users" in saved and "1. Open Users" in saved
+    assert "## Navigation map (" in saved and "## Order history" in saved
     full = say("/workflows").text
-    assert "Daily workflow:" in full and "Tabs and sub-pages: List, Add" in full
+    assert full.startswith("Navigation map, in the app's order:")
+    assert full.index("## Cart") < full.index("## Orders") < full.index("## Order history")
 
-    stopped = say("explore the admin pages")
-    assert "Exploration stopped before the end. 3 module(s)" in stopped.text
-    assert stopped.options[0].command == "/explore admin pages"
+    again = say("/explore")  # nothing left: no model call, the map is shown
+    assert "Exploration finished. 5 of 5" in again.text and "(0 this time)" in again.text
+
+
+def test_explore_resumes_at_the_first_item_not_ticked(shop: Path) -> None:
+    from sentinel.workspace.knowledge import NavItem
+
+    project = ProjectStore(shop).open("shop")
+    store = KnowledgeStore(project.db)
+    store.save_navigation([NavItem(label=x) for x in ("Cart", "Orders", "Users")])
+    store.tick("Cart")
+    llm = FakeLLM(
+        [
+            "1. Open Users",  # /explore users explores only the matching item
+            _flow("Users"),
+            call("finish", summary="Users done.", passed=True),
+            "1. Open Orders",
+            _flow("Orders"),
+            call("finish", summary="Orders done.", passed=True),
+        ]
+    )
+    chat = _chat(shop, llm)
+    session = chat.start("shop")
+    say = lambda text: chat.turn(  # noqa: E731
+        session, text, approvals=_Yes(), sink=RecordingProgressSink()
+    )
+    only = say("/explore users")
+    assert "Exploration finished. 2 of 3" in only.text and "[ ] 2. Orders" in only.text
+    rest = say("/explore all modules")
+    assert "Exploration finished. 3 of 3" in rest.text and "(1 this time)" in rest.text
+    assert "Orders (item 2 of 3)" in "\n".join(str(m.content) for m in llm.requests[-2])
+
+
+def test_explore_without_a_menu_maps_the_app_in_rounds(
+    shop: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm = FakeLLM(
+        [
+            "1. Read the menu",  # no menu found: nothing saved
+            call("finish", summary="No navigation here.", passed=False),
+            # round 1: two modules, then the step limit
+            "1. Open each module",
+            _flow("Cart"),
+            _flow("Orders"),
+            call("http_get", url=SITE + "/"),
+            # round 2 starts from the next module and finishes
+            "1. Next module",
+            _flow("Users"),
+            call("finish", summary="Cart, Orders, Users documented.", passed=True),
+        ]
+    )
+    chat = _chat(shop, llm)
+    monkeypatch.setattr(ChatService, "EXPLORE_STEPS", 3)
+    session = chat.start("shop")
+    done = chat.turn(session, "/explore", approvals=_Yes(), sink=RecordingProgressSink())
+    assert "Exploration finished. No menu to follow, so 3 module(s)" in done.text
+    assert "in 2 run(s)" in done.text and "1. Cart: Manage cart" in done.text
+    resumed = [r for r in llm.requests if "Map how people use this app" in str(r)][-1]
+    assert "- Cart | https://shop.test/cart | 3 steps" in (resumed[0].content or "")
 
 
 def test_session_cookies_stay_in_the_keyring_for_our_sites_only() -> None:

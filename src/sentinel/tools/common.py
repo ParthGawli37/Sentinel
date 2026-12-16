@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field, field_validator
 from sentinel.policy.engine import Permission
 from sentinel.reporting.findings import FindingStore, Severity
 from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
-from sentinel.workspace.knowledge import KnowledgeStore, Workflow
+from sentinel.workspace.knowledge import KnowledgeStore, NavItem, NavStatus, Workflow
 
 
 @dataclass
@@ -77,6 +77,48 @@ class WorkflowArgs(BaseModel):
         return value
 
 
+class NavEntry(BaseModel):
+    label: str = Field(description="The menu item's text as the app shows it.")
+    parent: str = Field(default="", description="Label of the menu it sits under, if any.")
+    url: str = Field(default="", description="Where its link goes, if you can see it.")
+
+
+class NavigationArgs(BaseModel):
+    items: list[NavEntry] = Field(
+        description="Every navigation item in the order the app shows it: top bar left to "
+        "right, then the sidebar or menu top to bottom. Sub-menu items carry their parent."
+    )
+
+    @field_validator("items", mode="before")
+    @classmethod
+    def _items(cls, value: object) -> object:
+        """Also accept lines like "Admin > Users | /admin/users" (one string or a list)."""
+        if isinstance(value, str):
+            text = value.strip()
+            if text.startswith("["):
+                try:
+                    value = json.loads(text)
+                except ValueError:
+                    value = text.splitlines()
+            else:
+                value = text.splitlines()
+        if isinstance(value, list):
+            return [_entry(v) if isinstance(v, str) else v for v in value]  # type: ignore[misc]
+        return value
+
+
+def _entry(line: str) -> dict[str, str]:
+    line = re.sub(r"^\s*(\d+[.)]|[-*•])\s*", "", line).strip()
+    where, _, url = line.partition("|")
+    parent, _, label = where.rpartition(">")
+    return {"label": label.strip(), "parent": parent.strip(), "url": url.strip()}
+
+
+class SkipArgs(BaseModel):
+    label: str = Field(description="The navigation item, as in the map.")
+    reason: str = Field(description="Why it cannot or should not be explored.")
+
+
 def common_tools(
     screen: ScreenTracker,
     knowledge: KnowledgeStore,
@@ -122,11 +164,33 @@ def common_tools(
         if workflows_file is not None:
             workflows_file.parent.mkdir(parents=True, exist_ok=True)
             workflows_file.write_text(knowledge.workflows_markdown(project), encoding="utf-8")
-        done = [f.module for f in knowledge.workflows()]
+        knowledge.tick(flow.module, task_id=ctx.task_id)
+        done, total = knowledge.progress()
+        if total:
+            return ToolOutput(
+                observation=f"Workflow of {flow.module} saved and ticked off the map "
+                f"({done} of {total} explored)."
+            )
+        flows = [f.module for f in knowledge.workflows()]
         return ToolOutput(
             observation=f"Workflow of {flow.module} saved. Documented so far: "
-            f"{', '.join(done)}. Go on with the next module."
+            f"{', '.join(flows)}. Go on with the next module."
         )
+
+    def save_navigation(a: NavigationArgs, _ctx: ToolContext) -> ToolOutput:
+        items = knowledge.save_navigation(
+            [NavItem(label=i.label, parent=i.parent, url=i.url) for i in a.items]
+        )
+        if not items:
+            return ToolOutput(observation="No items given; nothing saved.", ok=False)
+        listing = "; ".join(f"{i.seq}. {i.path}" for i in items[:60])
+        return ToolOutput(observation=f"Navigation map saved, {len(items)} items: {listing}")
+
+    def skip_item(a: SkipArgs, ctx: ToolContext) -> ToolOutput:
+        item = knowledge.tick(a.label, NavStatus.SKIPPED, a.reason, ctx.task_id)
+        if item is None:
+            return ToolOutput(observation=f"{a.label} is not in the navigation map.", ok=False)
+        return ToolOutput(observation=f"{item.path} skipped: {a.reason}")
 
     return [
         ToolSpec(
@@ -138,6 +202,24 @@ def common_tools(
             Permission.OBSERVE,
             lambda _a: "sentinel:knowledge",
             save_workflow,
+        ),
+        ToolSpec(
+            "save_navigation",
+            "Save the app's navigation map: every menu item in the order the app shows "
+            "it, sub-menu items with their parent. Exploring then follows this order.",
+            NavigationArgs,
+            Permission.OBSERVE,
+            lambda _a: "sentinel:knowledge",
+            save_navigation,
+        ),
+        ToolSpec(
+            "skip_menu_item",
+            "Mark a navigation item as not explorable (it will not open, it only logs out, "
+            "or it leaves the app), with the reason.",
+            SkipArgs,
+            Permission.OBSERVE,
+            lambda _a: "sentinel:knowledge",
+            skip_item,
         ),
         ToolSpec(
             "record_finding",

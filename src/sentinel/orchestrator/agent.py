@@ -85,6 +85,8 @@ _PLAIN = {
     "http_get": "Fetch {url}",
     "remember": "Note what was learned",
     "save_workflow": "Write down the workflow of {module}",
+    "save_navigation": "Save the navigation map in order",
+    "skip_menu_item": "Skip {label}",
     "record_finding": "Record the problem found",
     "finish": "Finish and report",
 }

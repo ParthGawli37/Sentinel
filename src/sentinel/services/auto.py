@@ -14,6 +14,7 @@ reporting only what changed. One agent loop at a time (CLAUDE.md rule 1).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,14 +35,14 @@ from sentinel.ports.headless import HeadlessApprovalPort
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services.qa import QAService
 from sentinel.services.tasks import TaskService
-from sentinel.workspace.knowledge import KnowledgeStore
+from sentinel.workspace.knowledge import KnowledgeStore, NavStatus, matches
 from sentinel.workspace.profiles import Project, ProjectStore
 
 LEARN_PROMPT = """Learn this part of the app before testing it: {feature}.
 Open it by clicking its link in the navigation (menu, sidebar, top bar). Look at its main
 page, then open each of its tabs or sub-pages once. Do not save or delete anything.
 Then call `save_workflow` for it: its page, what users do there every day, the workflow
-steps, tabs, fields and buttons. Call `finish` (passed = true) once it is saved.
+steps, tabs, fields and buttons. Call `finish` (passed = true) once it is saved.{order}
 The browser keeps the login from earlier runs; log in only if a login form is shown."""
 
 TRIES = 3
@@ -208,9 +209,25 @@ class AutoService:
         if before < 0:
             stage.status, stage.note = StageStatus.SKIPPED, "already documented"
             return True
+
+        def order(p: Project) -> str:
+            words = [w for w in re.findall(r"\w{3,}", stage.feature.lower())]
+            store = KnowledgeStore(p.db)
+            items = [
+                i for i in store.navigation() if i.status == NavStatus.PENDING and matches(i, words)
+            ]
+            if not words or not items:
+                return ""
+            names = "; ".join(i.path for i in items[:12])
+            return (
+                "\nIn the navigation map this is, in the app's order: "
+                f"{names}. Explore them in that order and save one workflow per item, "
+                "with module = the item's name as written here."
+            )
+
         result = self._tasks.run(
             ctx.project,
-            LEARN_PROMPT.format(feature=stage.feature),
+            LEARN_PROMPT.format(feature=stage.feature, order=self._with(ctx.project, order)),
             approvals=HeadlessApprovalPort(),
             sink=ctx.sink,
             grants=ctx.grants,

@@ -135,6 +135,16 @@ CREATE TABLE IF NOT EXISTS workflows (
     task_id TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS nav_items (
+    seq INTEGER PRIMARY KEY,
+    label TEXT NOT NULL,
+    parent TEXT NOT NULL,
+    url TEXT NOT NULL,
+    status TEXT NOT NULL,
+    note TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS auto_jobs (
     id TEXT PRIMARY KEY,
     status TEXT NOT NULL,

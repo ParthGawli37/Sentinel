@@ -46,3 +46,23 @@ keyring, never in files, prompts or reports.
 - A call repeated 3 times within 12 steps gets a loop note telling the agent to change
   approach or finish.
 - List arguments sent as one string (evidence IDs, workflow steps) are accepted.
+
+## Update (2026-12-16, explore in the app's own order)
+
+Parth saw `/explore` jump between modules and menus at random. Exploring now follows a
+navigation map:
+
+- The first `/explore` only reads the navigation (top bar left to right, then the sidebar
+  or menu top to bottom, opening each menu to read its sub-menus) and saves it with the
+  `save_navigation` tool (table `nav_items`). Each module's sub-menu items come right
+  after it, so one module is finished before the next. Log out / sign out items are
+  skipped.
+- Then one run per item, in map order ("item 4 of 23"). `save_workflow` ticks the item
+  off; `skip_menu_item` marks one that cannot be explored, with the reason. An item not
+  written down after 2 runs is skipped so the map keeps moving.
+- The next `/explore` resumes at the first item not ticked. `/explore remap` reads the
+  menu again (ticks kept), `/explore restart` explores everything again, and other words
+  (`/explore leave`) explore only the matching items.
+- The map with its ticks is in every prompt, in `/workflows` and in `workflows.md`;
+  workflows are listed in map order. `/auto` learning names the matching map items in
+  order. With no menu to read, the old round-based exploration is used.

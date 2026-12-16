@@ -104,3 +104,35 @@ def test_settings_round_trip(tmp_path: Path) -> None:
     assert store.load() == Settings()
     store.save(Settings(roles={"actor": ["nim:m"]}))
     assert store.load().roles == {"actor": ["nim:m"]}
+
+
+def test_navigation_map_keeps_the_app_order_and_its_ticks(tmp_path: Path) -> None:
+    from sentinel.tools.common import NavigationArgs
+    from sentinel.workspace.knowledge import KnowledgeStore, NavItem, NavStatus, Workflow
+
+    store = KnowledgeStore(Database(tmp_path / "p.db"))
+    lines = "1. Dashboard\n2. Admin > Users | /admin/users\n- Leave\n- Admin > Jobs\n- Sign out"
+    args = NavigationArgs.model_validate({"items": lines})
+    store.save_navigation([NavItem(**e.model_dump()) for e in args.items])
+    # Admin was never listed on its own: it is added, with its sub-menus right after it.
+    assert [i.path for i in store.navigation()] == [
+        "Dashboard", "Admin", "Admin > Users", "Admin > Jobs", "Leave", "Sign out",
+    ]  # fmt: skip
+    assert store.navigation()[2].url == "/admin/users"
+    assert store.navigation()[-1].status == NavStatus.SKIPPED
+    assert store.progress() == (1, 6)
+    item = store.next_item()
+    assert item is not None and item.label == "Dashboard"
+    store.save_workflow(Workflow(module="Leave"))
+    store.save_workflow(Workflow(module="Admin > Users"))
+    assert store.tick("users") is not None and store.tick("nowhere") is None
+    assert [f.module for f in store.workflows()] == ["Admin > Users", "Leave"]
+    found = store.next_item(["admin"])
+    assert found is not None and found.label == "Admin"
+    store.save_navigation([*store.navigation(), NavItem(label="Reports")])  # read again
+    assert store.navigation()[2].status == NavStatus.DONE and store.progress() == (2, 7)
+    assert "[x] 3. Users" in store.prompt_context()
+    store.restart_navigation()
+    assert store.progress() == (1, 7)
+    store.forget()
+    assert store.navigation() == []
