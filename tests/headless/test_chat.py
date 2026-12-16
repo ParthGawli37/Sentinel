@@ -509,3 +509,20 @@ def test_login_store_ignores_bad_values() -> None:
     assert store.get("shop") is None and store.get("other") is None
     store.set("shop", "a", "b")
     assert store.get("shop") is not None and store.delete("shop")
+
+
+def test_chat_sites_cover_the_whole_host(tmp_path: Path) -> None:
+    from sentinel.workspace import ProjectProfile, ProjectStore, Target
+
+    login = "https://hr.example.test/web/index.php/auth/login"
+    store = ProjectStore(tmp_path)
+    store.create(
+        ProjectProfile(name="hr", targets=[Target(name="default", url=login, env=EnvClass.STAGING)])
+    )
+    after = "https://hr.example.test/web/index.php/dashboard/index"
+    assert store.get("hr").env_for(after) is EnvClass.UNCLASSIFIED
+    chat = _chat(tmp_path, FakeLLM([]))
+    chat.start("hr")  # an old chat project is widened when the chat opens it
+    assert store.get("hr").env_for(after) is EnvClass.STAGING
+    name = chat.add_site("https://new.example.org/app/login", EnvClass.STAGING)
+    assert store.get(name).env_for("https://new.example.org/home") is EnvClass.STAGING

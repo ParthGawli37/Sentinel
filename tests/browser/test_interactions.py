@@ -118,3 +118,24 @@ def test_closed_menus_are_skipped_and_same_labels_get_hints(
     text = state.summary()
     assert "#add-to-cart-backpack" in text and "#add-to-cart-light" in text
     assert "'Cart' -> /cart #cart" not in text  # a hint equal to the label is left out
+
+
+def test_click_that_navigates_counts_as_done(session: BrowserSession, tmp_path: Path) -> None:
+    (tmp_path / "next.html").write_text(
+        "<!DOCTYPE html><title>Dashboard</title><h1>Welcome back</h1>", encoding="utf-8"
+    )
+    start = tmp_path / "start.html"
+    start.write_text(
+        "<!DOCTYPE html><title>Login</title>"
+        "<button aria-label='Log in now' onclick=\"location.href='next.html'\">Go</button>"
+        "<button aria-label='Log in later' "
+        "onclick=\"setTimeout(() => location.href='next.html', 150)\">Later</button>",
+        encoding="utf-8",
+    )
+    s = session.goto(start.as_uri())
+    s = session.click(_id(s.elements, "Log in now"))
+    assert s.title == "Dashboard" and "Welcome back" in s.text and s.action.startswith("clicked")
+    s = session.goto(start.as_uri())
+    s = session.click(_id(s.elements, "Log in later"))
+    s = session.read() if s.title != "Dashboard" else s
+    assert s.title == "Dashboard"

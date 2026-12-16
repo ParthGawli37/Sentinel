@@ -91,24 +91,13 @@ def test_saved_login_is_typed_without_the_model_seeing_it(
     services = build_services(tmp_path, {"SENTINEL_BROWSER": channel}, keys=MemoryKeyStore())
     services.demo.server(port=0)
     services.projects.add_target("demo-site", name="demo", url=site, env=_local())
-    llm = FakeLLM(
-        [
-            "1. Log in",
-            call("browser_open", url=site + "/login.html"),
-            call("browser_login", username_element=email, password_element=secret),
-            call("finish", summary="No login saved yet.", passed=False),
-        ]
-    )
+    llm = FakeLLM([])
 
     def factory(_s: ProgressSink) -> LLMClient:
         return llm
 
     services.tasks._llm = factory  # type: ignore[attr-defined]
     services.tasks._planner = factory  # type: ignore[attr-defined]
-    sink = RecordingProgressSink()
-    services.tasks.run("demo-site", "Log in", approvals=HeadlessApprovalPort(), sink=sink)
-    assert any("No saved login" in e.message for e in sink.events)
-
     services.chat.save_login("demo-site", "demo@example.com", password)
     assert services.chat.has_login("demo-site")
     llm._replies.extend(  # type: ignore[attr-defined]

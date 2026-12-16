@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -46,6 +47,23 @@ PLAN_PROMPT = (
     "Before acting, write a short numbered plan (at most 6 steps) for this task. "
     "Do not call any tools yet.\n\nTask: {instruction}"
 )
+
+
+_STEP = re.compile(r"^\s*(\d+[.)]|[-*•])\s+\S")
+NO_PLAN = "1. Carry out the task step by step with the tools."
+
+
+def clean_plan(text: str, tools: list[str]) -> str:
+    """Keep the numbered plan from the planner's reply. Some models answer with a tool
+    call written out as text ("remember" and its arguments): that is not a plan."""
+    lines = (text or "").strip().splitlines()
+    first = next((i for i, line in enumerate(lines) if _STEP.match(line)), None)
+    if first is not None and sum(1 for line in lines if _STEP.match(line)) >= 2:
+        return "\n".join(lines[first:]).strip()
+    head = lines[0].strip().strip("`*:").lower() if lines else ""
+    if not lines or head in tools:
+        return NO_PLAN
+    return "\n".join(lines).strip()
 
 
 @dataclass
@@ -116,7 +134,7 @@ class Agent:
             [system, Message(role="user", content=PLAN_PROMPT.format(instruction=instruction))],
             [],
         )
-        plan = plan_reply.message.content.strip()
+        plan = clean_plan(plan_reply.message.content, self._registry.names())
         self._history.update(task_id, plan=plan)
         self._emit("task.plan", task_id, plan)
 

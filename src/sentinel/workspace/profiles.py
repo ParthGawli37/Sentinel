@@ -22,12 +22,19 @@ class Target(BaseModel):
     url: str
     env: EnvClass
     apk: str | None = None  # Android targets (url android://<package>): APK to install
+    # The whole site (every page on this host), not only paths under ``url``. Sites
+    # added in the chat are site-wide: after a login the app moves to other paths.
+    site_wide: bool = False
 
     def matches(self, url: str) -> bool:
         mine, theirs = urlsplit(self.url), urlsplit(url)
         if (mine.scheme, mine.netloc.lower()) != (theirs.scheme, theirs.netloc.lower()):
             return False
-        return theirs.path.startswith(mine.path.rstrip("/")) or not mine.path.strip("/")
+        return (
+            self.site_wide
+            or theirs.path.startswith(mine.path.rstrip("/"))
+            or not mine.path.strip("/")
+        )
 
 
 class ProjectProfile(BaseModel):

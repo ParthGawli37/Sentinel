@@ -330,6 +330,7 @@ class ChatService:
         """A new session (on no project yet when none is named), or the last one."""
         if not project_name:
             return ChatSession(id=new_id("chat"), project="", history=[])
+        self._whole_site(project_name)
 
         def open_(p: Project) -> ChatSession:
             store = CaseStore(p.db)
@@ -525,7 +526,7 @@ class ChatService:
         existing = self.project_for_url(url)
         if existing:
             session.pending_site = ""
-            session.project = existing
+            session.project = self._whole_site(existing)
             return self._suggest(session, sink, f"This is project {existing}.")
         session.pending_site = url
         return self._site_question(url)
@@ -555,6 +556,17 @@ class ChatService:
                 return p.name
         return ""
 
+    def _whole_site(self, name: str) -> str:
+        """Projects made in the chat before targets could be site-wide covered only the
+        pasted path (a login page), so pages after the login were unclassified. Widen the
+        chat-made target to the whole site when the chat opens the project."""
+        profile = self._projects.get(name)
+        web = [t for t in profile.targets if t.url.startswith(("http://", "https://"))]
+        if len(web) == 1 and web[0].name == "default" and not web[0].site_wide:
+            web[0].site_wide = True
+            self._projects.update(profile)
+        return profile.name
+
     def add_site(self, url: str, env: EnvClass) -> str:
         """Create a project for a site, named after its host (www.shop.com -> shop).
         The URL is kept only in the local profile (rule 9)."""
@@ -569,7 +581,9 @@ class ChatService:
         while name in taken:
             name, n = f"{base}-{n}", n + 1
         self._projects.create(
-            ProjectProfile(name=name, targets=[Target(name="default", url=url, env=env)])
+            ProjectProfile(
+                name=name, targets=[Target(name="default", url=url, env=env, site_wide=True)]
+            )
         )
         return name
 
@@ -794,7 +808,7 @@ class ChatService:
                 rows = [f"- {p.name}: {p.url} ({p.env})" for p in self.projects()]
                 return done("\n".join(rows) or "No projects yet. Paste a site URL.")
             case "open":
-                session.project = self._projects.get(need("PROJECT")).name
+                session.project = self._whole_site(need("PROJECT"))
                 return self.welcome(session)
             case "site":
                 return self._site(session, need("staging|production|local URL"), sink, cancel)

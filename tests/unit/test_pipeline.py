@@ -137,3 +137,25 @@ def test_registry_rejects_duplicates(http: HttpAdapter) -> None:
         assert "already registered" in str(exc)
     assert reg.names() == ["finish"]
     assert reg.schemas()[0].parameters["properties"]["passed"]
+
+
+def test_browser_login_is_offered_only_with_a_saved_login(tmp_path: Path) -> None:
+    from sentinel.adapters.browser import BrowserSession
+    from sentinel.adapters.browser.playwright_adapter import _navigating
+    from sentinel.tools import ScreenTracker
+    from sentinel.tools.browser import browser_tools
+    from sentinel.workspace.knowledge import KnowledgeStore
+    from sentinel.workspace.logins import SiteLogin
+
+    session = BrowserSession()  # not started: building the tools opens no browser
+    knowledge = KnowledgeStore(Database(tmp_path / "k.db"))
+
+    def names(login: object) -> list[str]:
+        specs = browser_tools(session, knowledge, ScreenTracker(), login=login)  # type: ignore[arg-type]
+        return [s.name for s in specs]
+
+    assert "browser_login" not in names(None)
+    assert "browser_login" not in names(lambda: None)
+    assert "browser_login" in names(lambda: SiteLogin(username="u", password="p"))  # noqa: S106
+    assert _navigating(Exception("Execution context was destroyed, most likely navigation"))
+    assert not _navigating(Exception("Timeout 10000ms exceeded"))

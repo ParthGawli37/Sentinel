@@ -158,6 +158,11 @@ def default_channel() -> str:
     return "msedge" if sys.platform == "win32" else "chromium"
 
 
+def _navigating(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "context was destroyed" in msg or "navigat" in msg or "target closed" in msg
+
+
 class BrowserSession:
     """Lazily starts one browser and page; must be used from a single thread."""
 
@@ -215,9 +220,7 @@ class BrowserSession:
 
     def _state(self, status: int | None = None, action: str = "") -> PageState:
         page = self._ensure()
-        page.wait_for_load_state("domcontentloaded")
-        raw: list[dict[str, str]] = page.evaluate(_TAG_ELEMENTS_JS)
-        text = page.inner_text("body") if page.query_selector("body") else ""
+        raw, text = self._read_page(page)
         state = PageState(
             url=page.url,
             title=page.title(),
@@ -234,6 +237,21 @@ class BrowserSession:
         self._dialogs.clear()
         self._last = state
         return state
+
+    def _read_page(self, page: Page) -> tuple[list[dict[str, str]], str]:
+        """Tag elements and read the text. A click that starts a navigation can destroy
+        the page mid-read: wait for the new page and read again."""
+        for attempt in range(3):
+            try:
+                page.wait_for_load_state("domcontentloaded")
+                raw: list[dict[str, str]] = page.evaluate(_TAG_ELEMENTS_JS)
+                text = page.inner_text("body") if page.query_selector("body") else ""
+                return raw, text
+            except PlaywrightError as exc:
+                if attempt == 2 or not _navigating(exc):
+                    raise
+                page.wait_for_timeout(500)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def goto(self, url: str) -> PageState:
         page = self._ensure()
@@ -269,8 +287,18 @@ class BrowserSession:
 
     def click(self, element_id: str) -> PageState:
         page, sel, desc = self._target(element_id)
-        page.click(sel, timeout=10_000)
+        before = page.url
+        try:
+            page.click(sel, timeout=10_000)
+        except PlaywrightError as exc:
+            # The click went through and the page moved on (a login, a link): that is
+            # success, not an error. Anything else is a real failure.
+            if page.url == before and not _navigating(exc):
+                raise
         self._settle(page)
+        if page.url != before:
+            with contextlib.suppress(PlaywrightError):
+                page.wait_for_load_state("load", timeout=5_000)
         return self._state(action=f"clicked {desc}")
 
     def double_click(self, element_id: str) -> PageState:

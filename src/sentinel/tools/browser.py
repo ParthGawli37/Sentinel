@@ -166,8 +166,9 @@ def browser_tools(
         saved = login() if login else None
         if saved is None:
             return ToolOutput(
-                observation="No saved login for this project. Ask the person to type /login "
-                "in the chat (the password is entered hidden and kept in the OS keyring).",
+                observation="No saved login for this project. If the page shows a demo "
+                "account, type it with browser_type; otherwise finish and ask the person to "
+                "type /login in the chat.",
                 ok=False,
             )
         session.fill(a.username_element, saved.username, shown_as="the saved user name")
@@ -183,7 +184,7 @@ def browser_tools(
     def here(_a: object) -> str:
         return session.current_url or "sentinel:browser"
 
-    return [
+    specs = [
         ToolSpec(
             "browser_open",
             "Open a URL in the browser. Returns title, status, errors, elements (e1, e2...) "
@@ -293,3 +294,7 @@ def browser_tools(
             read,
         ),
     ]
+    if login is None or login() is None:
+        # Offered only when a login is saved, so the model never reaches for it in vain.
+        specs = [spec for spec in specs if spec.name != "browser_login"]
+    return specs

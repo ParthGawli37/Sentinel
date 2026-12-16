@@ -68,6 +68,26 @@ def test_root_target_matches_every_path() -> None:
     assert t.matches("https://A.test/deep/path")
 
 
+def test_site_wide_target_covers_pages_after_login() -> None:
+    login = "https://a.test/web/index.php/auth/login"
+    narrow = Target(name="x", url=login, env=EnvClass.STAGING)
+    wide = Target(name="x", url=login, env=EnvClass.STAGING, site_wide=True)
+    after = "https://a.test/web/index.php/dashboard/index"
+    assert not narrow.matches(after) and wide.matches(after)
+    assert not wide.matches("https://other.test/web/index.php/dashboard/index")
+
+
+def test_plan_cleanup() -> None:
+    from sentinel.orchestrator.agent import NO_PLAN, clean_plan
+
+    tools = ["remember", "browser_open"]
+    assert clean_plan("Plan:\n1. Open it\n2. Check it", tools) == "1. Open it\n2. Check it"
+    assert clean_plan("remember\nKey facts:\n- url: x\nEvidence: none", tools) == NO_PLAN
+    assert clean_plan("**remember**:\n- a\n", tools) == NO_PLAN
+    assert clean_plan("", tools) == NO_PLAN
+    assert clean_plan("Just open the page.", tools) == "Just open the page."
+
+
 def test_settings_round_trip(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / "home")
     assert store.load() == Settings()
