@@ -63,6 +63,7 @@ class TestCase(BaseModel):
     data: str = ""
     status: CaseStatus
     source_task: str = ""
+    ref: str = ""  # where an imported case came from (JSON: file, sheet, row, its own ID)
     created_at: str
     updated_at: str
 
@@ -115,6 +116,8 @@ class CaseStore:
         data: str = "",
         source_task: str = "",
         scenario: str = "",
+        ref: str = "",
+        status: CaseStatus = CaseStatus.DRAFT,
     ) -> TestCase:
         rows = self._db.query("SELECT COALESCE(MAX(seq), 0) AS n FROM test_cases")
         seq = int(rows[0]["n"]) + 1
@@ -130,18 +133,20 @@ class CaseStore:
             steps=steps,
             expected=expected,
             data=data,
-            status=CaseStatus.DRAFT,
+            status=status,
             source_task=source_task,
+            ref=ref,
             created_at=now,
             updated_at=now,
         )
         self._db.execute(
             "INSERT INTO test_cases (id, seq, title, area, scenario, priority, preconditions,"
-            " steps, expected, data, status, source_task, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " steps, expected, data, status, source_task, ref, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 case.id, seq, title, area, scenario, priority.value, preconditions,
-                json.dumps(steps), expected, data, case.status.value, source_task, now, now,
+                json.dumps(steps), expected, data, case.status.value, source_task, ref,
+                now, now,
             ),
         )  # fmt: skip
         return case

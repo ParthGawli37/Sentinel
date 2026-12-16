@@ -134,7 +134,7 @@ def build_services(
         reporter=lambda project, task: Path(reports.build(project, task).html),
     )
     findings = FindingsService(home)
-    qa = QAService(home, tasks)
+    qa = QAService(home, tasks, reviewer=planner)
     schedules = ScheduleService(home, tasks, on_run=refresh_summary)
     demo = DemoService(home)
     auto = AutoService(home, tasks, qa)

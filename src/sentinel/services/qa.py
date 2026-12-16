@@ -7,6 +7,8 @@ any stage can be run, reviewed and resumed on its own.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
@@ -14,9 +16,11 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from sentinel.analysis.case_review import CaseReview, lint_cases, parse_review, review_prompt
 from sentinel.analysis.recheck import RecheckResult, RecheckVerdict, compare
-from sentinel.core.errors import ConfigError, NotFoundError
+from sentinel.core.errors import ConfigError, NotFoundError, SentinelError
 from sentinel.core.ids import new_id
+from sentinel.history.case_import import FORMATS, read_cases, results_path, write_results
 from sentinel.history.cases import (
     CaseRun,
     CaseStatus,
@@ -27,6 +31,8 @@ from sentinel.history.cases import (
     TestCase,
 )
 from sentinel.history.store import HistoryStore, TaskStatus
+from sentinel.llm.client import LLMClient
+from sentinel.llm.types import Message
 from sentinel.policy.engine import EnvClass, Permission
 from sentinel.ports.contracts import (
     ApprovalDecision,
@@ -90,6 +96,18 @@ class QaRunResult(BaseModel):
     excel: str | None = None
 
 
+class ImportSummary(BaseModel):
+    file: str
+    cases: list[TestCase]
+    scenarios: list[str]
+    replaced: int = 0  # cases from an earlier import of the same file, now retired
+
+
+class FileRunResult(BaseModel):
+    run: QaRunResult
+    results: str  # the copy of the person's file with Status / Actual Result filled in
+
+
 class RecheckReport(BaseModel):
     finding: Finding
     replay_task: str
@@ -97,7 +115,15 @@ class RecheckReport(BaseModel):
 
 
 class QAService:
-    def __init__(self, home: Path, tasks: TaskService) -> None:
+    def __init__(
+        self,
+        home: Path,
+        tasks: TaskService,
+        reviewer: Callable[[ProgressSink], LLMClient] | None = None,
+    ) -> None:
+        """``reviewer`` is the model that reviews imported cases like a senior QA; without
+        one the review uses the fixed rules only."""
+        self._reviewer = reviewer
         self._home = home
         self._projects = ProjectStore(home)
         self._tasks = tasks
@@ -234,6 +260,167 @@ class QAService:
         if "priority" in fields:
             fields["priority"] = Priority(str(fields["priority"]))
         return self._with(project_name, lambda p: CaseStore(p.db).update(case_id, **fields))
+
+    # -- cases the person already wrote (ADR-019) -------------------------------------
+    def import_cases(self, project_name: str, path: str | Path) -> ImportSummary:
+        """Read the person's own scenarios and cases, keep their order, approve them (a
+        person wrote them). Importing the same file again replaces the earlier copy."""
+        found = read_cases(Path(path))
+
+        def store(p: Project) -> ImportSummary:
+            cases = CaseStore(p.db)
+            old = [c for c in cases.list() if _from_file(c, found.file)]
+            for c in old:
+                if c.status is not CaseStatus.RETIRED:
+                    cases.set_status(c.id, CaseStatus.RETIRED)
+            added = [
+                cases.add(
+                    title=c.title, area=c.area, priority=c.priority, steps=c.steps,
+                    expected=c.expected, preconditions=c.preconditions, data=c.data,
+                    scenario=c.scenario, ref=json.dumps(c.ref), status=CaseStatus.APPROVED,
+                    source_task="import",
+                )
+                for c in found.cases
+            ]  # fmt: skip
+            return ImportSummary(
+                file=found.file, cases=added, scenarios=found.scenarios, replaced=len(old)
+            )
+
+        return self._with(project_name, store)
+
+    def case_files(self, project_name: str, limit: int = 6) -> list[Path]:
+        """Test case files to offer when no path is given: the project's inbox folder
+        (made if missing), then Downloads, Desktop and Documents, newest first."""
+        inbox = self.inbox(project_name)
+        inbox.mkdir(parents=True, exist_ok=True)
+        home = Path.home()
+        found: list[Path] = []
+        for folder in (inbox, home / "Downloads", home / "Desktop", home / "Documents"):
+            with contextlib.suppress(OSError):
+                found += [
+                    f for f in folder.iterdir()
+                    if f.is_file() and f.suffix.lower() in FORMATS and not f.name.startswith("~$")
+                    and " - Sentinel results" not in f.stem
+                ]  # fmt: skip
+        found.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+        return found[:limit]
+
+    def inbox(self, project_name: str) -> Path:
+        return self._with(project_name, lambda p: p.root / "inbox")
+
+    def review_file(self, project_name: str, file: str = "", *, sink: ProgressSink) -> CaseReview:
+        """Review an imported file's cases as a senior QA before they run. Saved, so the
+        person's choice (run with the fixes or as written) can use it later."""
+        file = file or self.imported_file(project_name)
+        cases = self._file_cases(project_name, file)
+        issues = lint_cases(cases)
+        review = CaseReview(issues=issues)
+        if self._reviewer is not None:
+            try:
+                raw = self._reviewer(sink).complete(
+                    [Message(role="user", content=review_prompt(cases, issues))], []
+                )
+                model = parse_review(raw.message.content or "", cases)
+                review.issues += model.issues
+                review.fixes, review.additions = model.fixes, model.additions
+            except SentinelError as exc:  # no model: the rule review still stands
+                note = f"model review skipped: {exc}"
+                sink.publish(ProgressEvent(kind="qa.review", message=note))
+        path = self._review_path(project_name, file)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(review.model_dump_json(indent=1), encoding="utf-8")
+        return review
+
+    def saved_review(self, project_name: str, file: str = "") -> CaseReview | None:
+        path = self._review_path(project_name, file or self.imported_file(project_name))
+        if not path.exists():
+            return None
+        return CaseReview.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def apply_review(self, project_name: str, file: str = "") -> list[TestCase]:
+        """Apply the saved review's rewrites and add its new cases (after the file's own
+        cases, same scenarios). Returns the changed and added cases."""
+        file = file or self.imported_file(project_name)
+        review = self.saved_review(project_name, file)
+        if review is None:
+            raise NotFoundError("No review for that file yet. Use /import first.")
+
+        def apply(p: Project) -> list[TestCase]:
+            store = CaseStore(p.db)
+            out: list[TestCase] = []
+            for f in review.fixes:
+                fields: dict[str, object] = {
+                    k: v for k, v in (("title", f.title), ("steps", f.steps),
+                                      ("expected", f.expected), ("data", f.data)) if v
+                }  # fmt: skip
+                with contextlib.suppress(NotFoundError, ValueError):
+                    out.append(store.update(f.case_id, **fields))
+            for a in review.additions:
+                out.append(
+                    store.add(
+                        title=a.title, area=a.scenario, priority=a.priority, steps=a.steps,
+                        expected=a.expected, scenario=a.scenario, status=CaseStatus.APPROVED,
+                        source_task="review", ref=json.dumps({"file": file, "added": True}),
+                    )
+                )  # fmt: skip
+            return out
+
+        changed = self._with(project_name, apply)
+        self._review_path(project_name, file).unlink(missing_ok=True)  # applied once
+        return changed
+
+    def _review_path(self, project_name: str, file: str) -> Path:
+        digest = hashlib.sha256(str(Path(file)).encode()).hexdigest()[:12]
+        return self._with(project_name, lambda p: p.root / "reviews" / f"{digest}.json")
+
+    def _file_cases(self, project_name: str, file: str) -> list[TestCase]:
+        if not file:
+            raise NotFoundError("No imported cases yet. Use /import with your file first.")
+        return [c for c in self.cases(project_name, CaseStatus.APPROVED) if _from_file(c, file)]
+
+    def imported_file(self, project_name: str) -> str:
+        """The file of the most recent import, or ""."""
+        cases = [
+            c for c in self.cases(project_name, CaseStatus.APPROVED)
+            if c.ref and c.source_task == "import"
+        ]  # fmt: skip
+        return str(json.loads(cases[-1].ref).get("file", "")) if cases else ""
+
+    def run_file(
+        self,
+        project_name: str,
+        path: str | Path = "",
+        *,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: Iterable[Permission] = (),
+        cancel: CancellationToken | None = None,
+    ) -> FileRunResult:
+        """Run an imported file's cases in file order, then write Pass / Fail into a
+        copy of the file next to it (the original is not changed)."""
+        file = str(Path(str(path).strip().strip('"').strip("'"))) if str(path).strip() else ""
+        file = file or self.imported_file(project_name)
+        if not file:
+            raise NotFoundError("No imported cases yet. Use /import with your file first.")
+        cases = self._file_cases(project_name, file)
+        if not cases:
+            raise NotFoundError(f"No approved cases from {file}. Import it with /import.")
+        run = self.run(
+            project_name,
+            approvals=approvals,
+            sink=sink,
+            case_ids=[c.id for c in cases],
+            grants=grants,
+            cancel=cancel,
+        )
+        latest = {v.case.id: v.run for v in run.runs}
+        source = Path(file)
+        try:
+            out = write_results(source, cases, latest)
+        except OSError:  # the folder is read-only: put the copy in the project
+            folder = self._with(project_name, lambda p: p.root / "reports")
+            out = write_results(source, cases, latest, folder / results_path(source).name)
+        return FileRunResult(run=run, results=str(out))
 
     # -- Stage 3 + 4: execute and investigate -------------------------------------
     def run(
@@ -482,6 +669,15 @@ class QAService:
             return fn(project)
         finally:
             project.close()
+
+
+def _from_file(case: TestCase, file: str) -> bool:
+    if not case.ref:
+        return False
+    try:
+        return Path(str(json.loads(case.ref).get("file", ""))) == Path(file)
+    except (ValueError, AttributeError):
+        return False
 
 
 def _title(arguments: str) -> str:

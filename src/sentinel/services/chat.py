@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ValidationError
 
+from sentinel.analysis.case_review import CaseReview
 from sentinel.core.errors import ConfigError, NotFoundError, ProviderError, SentinelError
 from sentinel.core.ids import new_id
 from sentinel.history.auto import JobStatus
@@ -39,7 +40,7 @@ from sentinel.runtime.demo_server import DemoServer
 from sentinel.services.auto import AutoService, split_features, summary
 from sentinel.services.demo import DemoService
 from sentinel.services.providers import ProviderService
-from sentinel.services.qa import QaRunResult, QAService
+from sentinel.services.qa import ImportSummary, QaRunResult, QAService
 from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskService
@@ -148,7 +149,10 @@ Commands:
   /runall             approve the new draft cases and run them (one yes)
   /export excel|word  save the test cases as an Excel or Word file
   /approve IDS|all    approve test cases
-  /runcases           run approved test cases
+  /runcases [IDS]     run approved test cases (or only these)
+  /import [FILE]      your own test cases (Excel, CSV, Word): read, reviewed, kept in order
+                      (or drag the file into this window)
+  /runfile fixed|asis run imported cases in order; results go into a copy of the file
   /run TEXT           run a task now
   /qa AREA            plan scenarios and write test cases for an area
   /explore [AREA]     map every module's workflow (saved as it goes; resumes)
@@ -179,6 +183,7 @@ SKILLS: list[tuple[str, list[tuple[str, str]]]] = [
     ]),
     ("Test", [
         ("/qa AREA", "scenarios and test cases"),
+        ("/import [FILE]", "your own cases, reviewed first"),
         ("/runall", "run all cases (one yes)"),
         ("/auto A, B", "hands-off: learn, design, run, save"),
         ("/recheck ID", "replay a failure without the model"),
@@ -222,6 +227,7 @@ ALLOWED_OPTION_COMMANDS = (
     "/report ",
     "/summary ",
     "/runcases ",
+    "/runfile ",
     "/runall ",
     "/approve ",
     "/export ",
@@ -266,6 +272,11 @@ def export_format(text: str) -> str:
 
 
 _URL = re.compile(r"^(?:url\s*[:=]?\s*)?(https?://\S+)$", re.IGNORECASE)
+# A path to a test case file in a sentence: C:\QA\cases.xlsx, "D:\my cases.docx", ~/x.csv
+_CASE_FILE = re.compile(
+    r"""(?P<q>["'])?(?P<path>(?:[A-Za-z]:[\\/]|[~.]?/|\\\\)[^"'<>|\n]*?\.(?:xlsx|xlsm|csv|docx))(?P=q)?(?=\s|$|[.,;])""",
+    re.IGNORECASE,
+)
 _EVERY = re.compile(r"\s*--every[ =]?(\d+)\b", re.IGNORECASE)
 _JSON = re.compile(r"\{.*\}", re.DOTALL)
 _LOCAL_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "::1")  # noqa: S104 - a name, not a bind
@@ -558,6 +569,10 @@ class ChatService:
                     text="First paste the URL of the site to test, or pick one:",
                     options=self.welcome(session).options,
                 )
+            elif (file := _CASE_FILE.search(text)) and session.project:
+                path = file.group("path").strip()
+                # Read and review first; it runs only after the person picks how.
+                reply = self._command(session, f"/import {path}", approvals, sink, grants, cancel)
             elif fmt := export_format(text):
                 # Sentinel writes the file itself; never hand this to the agent.
                 reply = self._command(session, f"/export {fmt}", approvals, sink, grants, cancel)
@@ -1028,6 +1043,24 @@ class ChatService:
         options.append(ChatOption(label="Show every workflow in full", command="/workflows"))
         return ChatReply(kind="explore", ran=True, text="\n".join(lines), options=options)
 
+    def _import_choices(self, project: str) -> ChatReply:
+        files = self._qa.case_files(project)
+        inbox = self._qa.inbox(project)
+        lines = [
+            "Give me your test case file (Excel .xlsx, CSV or Word .docx) in one of these ways:",
+            "  - drag the file into this window and press Enter (that pastes its path)",
+            "  - type /import and the path, e.g. /import C:\\QA\\login cases.xlsx",
+            f"  - put it in {inbox} (or Downloads) and type /import again",
+        ]
+        options = [
+            ChatOption(label=f"{f.name} ({f.parent.name})", command=f"/import {f}")
+            for f in files[:4]
+        ]
+        if options:
+            lines.append("Newest files I can see:")
+            options[0].recommended = True
+        return ChatReply(kind="command", text="\n".join(lines), options=options)
+
     def _run_auto(
         self,
         session: ChatSession,
@@ -1224,9 +1257,50 @@ class ChatService:
                 )  # fmt: skip
             case "runcases":
                 run = self._qa.run(
-                    project, approvals=approvals, sink=sink, grants=grants, cancel=cancel
-                )
+                    project, approvals=approvals, sink=sink, grants=grants, cancel=cancel,
+                    case_ids=arg.replace(",", " ").split(),
+                )  # fmt: skip
                 return self._next(session, sink, _qa_reply(run))
+            case "import":
+                if not arg:
+                    return self._import_choices(project)
+                got = self._qa.import_cases(project, arg)
+                review = self._qa.review_file(project, got.file, sink=sink)
+                return _import_reply(got, review)
+            case "runfile":
+                choice, _, rest = arg.partition(" ")
+                if choice.lower() not in ("fixed", "asis", "as-is"):
+                    choice, rest = "", arg
+                rest = rest.strip()
+                review = self._qa.saved_review(project, rest)
+                if not choice and review is not None and (review.fixes or review.additions):
+                    return done(
+                        "The review suggested changes. Run with them, or as you wrote them?",
+                        _run_choices(rest),
+                    )
+                answer = approvals.request(
+                    ApprovalRequest(
+                        action="run your imported test cases in file order"
+                        + (" with the review's fixes" if choice == "fixed" else ""),
+                        target=rest or self._qa.imported_file(project),
+                        permission="review",
+                        reason="one yes for the whole run; clicking and typing on test sites",
+                    )
+                )
+                if answer is not ApprovalDecision.ALLOW:
+                    return done("OK, not running them.")
+                changed = self._qa.apply_review(project, rest) if choice == "fixed" else []
+                result = self._qa.run_file(
+                    project, rest, approvals=approvals, sink=sink, grants=grants, cancel=cancel
+                )
+                reply = _qa_reply(result.run)
+                if changed:
+                    reply.text = (
+                        f"Applied the review: {len(changed)} cases improved or added.\n"
+                        + reply.text
+                    )
+                reply.text += f"\nResults in a copy of your file: {result.results}"
+                return self._next(session, sink, reply)
             case "report":
                 task = arg or self._latest_task(project)
                 return done(f"Report: {self._reports.build(project, task).html}")
@@ -1328,6 +1402,7 @@ def parse_intent(raw: str) -> Intent:
         "/report",
         "/summary",
         "/runcases",
+        "/runfile",
         "/runall",
         "/explore",
         "/workflows",
@@ -1345,6 +1420,47 @@ def parse_intent(raw: str) -> Intent:
         o.recommended = False
     intent.options = best + rest
     return intent
+
+
+def _run_choices(file: str = "") -> list[ChatOption]:
+    tail = f" {file}" if file else ""
+    return [
+        ChatOption(label="Run with the review's fixes (one yes)", command=f"/runfile fixed{tail}",
+                   recommended=True),
+        ChatOption(label="Run exactly as written (one yes)", command=f"/runfile asis{tail}"),
+        ChatOption(label="Show every step first", command="/cases"),
+    ]  # fmt: skip
+
+
+def _import_reply(got: ImportSummary, review: CaseReview) -> ChatReply:
+    lines = [
+        f"Read {len(got.cases)} test cases in {len(got.scenarios)} scenarios from {got.file}, "
+        "kept in your order:"
+    ]
+    lines += [f"  {c.id} [{c.scenario}] {c.title}" for c in got.cases[:30]]
+    if len(got.cases) > 30:
+        lines.append(f"  ... and {len(got.cases) - 30} more")
+    if got.replaced:
+        lines.append(f"(Replaced {got.replaced} cases from an earlier import of this file.)")
+    if review.clean:
+        lines.append("Senior QA review: no weak spots found. Ready to run in this order.")
+        options = [
+            ChatOption(label="Run them in this order (one yes)", command="/runfile asis",
+                       recommended=True),
+            ChatOption(label="Show every step first", command="/cases"),
+        ]  # fmt: skip
+        return ChatReply(kind="command", text="\n".join(lines), options=options)
+    lines.append(f"Senior QA review before running: {len(review.issues)} weak spots.")
+    lines += review.lines()
+    if review.fixes or review.additions:
+        return ChatReply(kind="command", text="\n".join(lines), options=_run_choices())
+    lines.append("No rewrites suggested; fix the file and /import it again, or run it as is.")
+    options = [
+        ChatOption(label="Run exactly as written (one yes)", command="/runfile asis",
+                   recommended=True),
+        ChatOption(label="Show every step first", command="/cases"),
+    ]  # fmt: skip
+    return ChatReply(kind="command", text="\n".join(lines), options=options)
 
 
 def _qa_reply(run: QaRunResult) -> ChatReply:

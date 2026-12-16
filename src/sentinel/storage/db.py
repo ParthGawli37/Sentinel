@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS test_cases (
     title TEXT NOT NULL,
     area TEXT NOT NULL,
     scenario TEXT NOT NULL DEFAULT '',
+    ref TEXT NOT NULL DEFAULT '',
     priority TEXT NOT NULL,
     preconditions TEXT NOT NULL,
     steps TEXT NOT NULL,
@@ -157,6 +158,7 @@ CREATE TABLE IF NOT EXISTS audit (
 # databases get them on open; new ones already have them from SCHEMA.
 ADDED_COLUMNS = [
     ("test_cases", "scenario", "TEXT NOT NULL DEFAULT ''"),
+    ("test_cases", "ref", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 

@@ -677,6 +677,65 @@ def qa_design(
     )
 
 
+@qa_app.command("runfile")
+def qa_runfile(
+    project: ProjectOpt,
+    file: Annotated[str, typer.Argument(help="Imported file (default: the latest).")] = "",
+    fixed: Annotated[
+        bool, typer.Option(help="Apply the review's rewrites and new cases first.")
+    ] = False,
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+) -> None:
+    """Run your imported test cases in file order; results go into a copy of the file."""
+    services = _services(headless=False if headed else None)
+    if fixed:
+        try:
+            changed = services.qa.apply_review(project, file)
+        except SentinelError as exc:
+            raise _fail(exc) from exc
+        console.print(f"Applied the review: {len(changed)} cases improved or added.")
+    result = _background(
+        lambda cancel: services.qa.run_file(
+            project,
+            file,
+            approvals=ConsoleApprovalPort(console),
+            sink=ConsoleProgressSink(console),
+            grants=allow or [],
+            cancel=cancel,
+        )
+    )
+    _print_qa_run(result.run)
+    console.print(f"Results in a copy of your file: {result.results}")
+
+
+@cases_app.command("import")
+def cases_import(
+    file: Annotated[str, typer.Argument(help="Excel (.xlsx), CSV or Word (.docx) file.")],
+    project: ProjectOpt,
+) -> None:
+    """Import test cases you already wrote, keeping their order (approved, ready to run)."""
+    services = _services()
+    try:
+        got = services.qa.import_cases(project, file)
+        review = services.qa.review_file(project, got.file, sink=ConsoleProgressSink(console))
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    _print_cases(got.cases)
+    console.print(f"Imported {len(got.cases)} cases in {len(got.scenarios)} scenarios.")
+    if review.clean:
+        console.print("Senior QA review: no weak spots found.")
+    else:
+        console.print(f"Senior QA review: {len(review.issues)} weak spots.")
+        for line in review.lines():
+            console.print(line, highlight=False)
+    console.print(
+        f"Run them in order: sentinel qa runfile -p {project}"
+        + ("  (add --fixed to apply the suggested fixes first)" if review.fixes or
+           review.additions else "")
+    )  # fmt: skip
+
+
 @qa_app.command("run")
 def qa_run(
     project: ProjectOpt,
