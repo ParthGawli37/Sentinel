@@ -716,3 +716,59 @@ def test_every_skill_on_the_start_screen_is_a_real_command() -> None:
             assert f"  {name}" in HELP, name  # documented in /help too
             word = name[1:]
             assert f'case "{word}"' in handled or f'"{word}"' in handled, name
+
+
+def test_login_questions_demo_urls_and_requests_kept_across_the_site_question(
+    tmp_path: Path,
+) -> None:
+    from sentinel.services.chat import _name_for  # type: ignore[attr-defined]
+    from sentinel.workspace.keys import MemoryKeyStore
+    from sentinel.workspace.logins import LoginStore
+
+    assert _name_for("https://my-app-staging.web.app/login") == "my-app-staging"
+    assert _name_for("https://shop.example.com/") == "example"
+    look = [
+        "plan",
+        call("finish", summary="A login page.", passed=True),
+        _j(type="answer", text="Log in first.", options=[]),
+    ]
+    base = _chat(tmp_path, FakeLLM(look))
+    keys = MemoryKeyStore()
+    chat = ChatService(
+        tmp_path,
+        llm=base._llm,  # type: ignore[attr-defined]
+        tasks=base._tasks,  # type: ignore[attr-defined]
+        qa=base._qa,  # type: ignore[attr-defined]
+        findings=base._findings,  # type: ignore[attr-defined]
+        reports=base._reports,  # type: ignore[attr-defined]
+        logins=LoginStore(keys),
+    )
+    session = chat.start()
+    say = lambda text: chat.turn(  # noqa: E731
+        session, text, approvals=_Yes(), sink=RecordingProgressSink()
+    )
+
+    # "/demo URL" tests that site instead of starting the built-in demo.
+    asked = say("/demo https://my-app-staging.web.app/login")
+    assert asked.kind == "site" and session.pending_site.endswith("/login")
+    # A login with a password while the site question is open: warned, never kept,
+    # but the /explore part is kept and offered once the site is set up.
+    again = say("login with mobile 9000000000, pwd - fake-pass-7 and /explore ALL")
+    assert again.kind == "site" and "don't type passwords" in again.text
+    assert session.pending_request == "/explore ALL"
+    ready = say("/site staging https://my-app-staging.web.app/login")
+    assert session.project == "my-app-staging" and session.pending_request == ""
+    assert ready.options[0].command == "/explore ALL" and ready.options[0].recommended
+    assert "save a test account with /login" in ready.text
+
+    # Asking about the login answers it; it never shows the password.
+    status = say("is password saved")
+    assert status.kind == "answer" and "No saved login yet" in status.text
+    chat.save_login("my-app-staging", "9000000000", "fake-pass-8")
+    status = say("did you save the login?")
+    assert "Saved login: 9000000000 (password saved, hidden)" in status.text
+    assert "fake-pass-8" not in status.text
+    assert status.options[0].command.startswith("/explore")
+    assert "Saved login: 9000000000" in chat.welcome(session).text
+    # The saved password typed in a sentence is caught even without the word.
+    assert "don't type passwords" in say("try fake-pass-8 on the form").text

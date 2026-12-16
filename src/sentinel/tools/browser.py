@@ -175,8 +175,19 @@ def browser_tools(
         state = session.fill(a.password_element, saved.password, shown_as="the saved password")
         note = "typed the saved user name and the saved password"
         if a.submit_element:
-            state = session.click(a.submit_element)
+            before = session.current_url
+            session.click(a.submit_element)
+            state = session.wait_for_change(before)
             note += f", then clicked {a.submit_element}"
+            if state.url == before:
+                note += (
+                    ". Still on the same page after waiting: read the page text above for a "
+                    "message. 'Wrong password' or 'unknown account' means the saved login is "
+                    "wrong (finish and tell the person to check it with /login): that is not "
+                    "a bug in the site, so do not record a finding for it"
+                )
+            else:
+                note += f". Signed in: now on {state.url}"
         out = page_output(state, ctx, note)
         out.observation = f"Login: {note}.\n{out.observation}"
         return out

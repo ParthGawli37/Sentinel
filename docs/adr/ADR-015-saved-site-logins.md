@@ -26,3 +26,18 @@ if there is no better way, which sends the password to the model and into chat h
 ## Consequences
 
 Logins never go into profiles, prompts, evidence or reports. One login per project.
+
+## Update 2026-12-16: seeing the saved login, and login runs that report what happened
+
+- The project screen and any question like "is the password saved?" show the saved user
+  name and say that a password is saved; the password itself is never shown.
+- `/login` shows a `*` for each character of the password while it is typed, and after
+  saving shows only its length.
+- A password is detected in chat text by a value next to the word (`pwd - x`,
+  `password: x`, `password is x`, a nearby value with digits or symbols) or by the saved
+  password itself; a question about the password is answered, not refused.
+- `browser_login` waits up to 15 seconds after submitting for the page to move on or show
+  a message, then says which one happened. Staying on the login page means a wrong or
+  expired test login, not a site bug, so no finding is recorded for it.
+- The next-step suggestions are told whether a login is saved, so they no longer claim
+  there is none.

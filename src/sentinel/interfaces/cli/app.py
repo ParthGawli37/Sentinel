@@ -12,6 +12,7 @@ from typing import Annotated
 
 import typer
 from prompt_toolkit import PromptSession
+from prompt_toolkit import prompt as pt_prompt
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.formatted_text import HTML
@@ -1092,6 +1093,14 @@ def _picks(text: str, count: int) -> list[int]:
     return numbers if all(1 <= n <= count for n in numbers) else []
 
 
+def _ask_line(label: str, *, secret: bool = False) -> str:
+    """One answer typed here. A password shows a * for each character typed, so you can
+    see it is being taken, but never the characters themselves."""
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        return pt_prompt(f"{label}: ", is_password=secret)
+    return typer.prompt(label, hide_input=secret)
+
+
 def _login(services: Services, project: str, *, forget: bool) -> None:
     """Ask for a test login here, so the password never goes through the chat."""
     if not project:
@@ -1106,8 +1115,8 @@ def _login(services: Services, project: str, *, forget: bool) -> None:
         "into the site's login form.[/]"
     )
     try:
-        username = typer.prompt("User name").strip()
-        password = typer.prompt("Password (hidden)", hide_input=True)
+        username = _ask_line("User name (email or mobile number)").strip()
+        password = _ask_line("Password (shown as *)", secret=True)
         services.chat.save_login(project, username, password)
     except (typer.Abort, EOFError, KeyboardInterrupt):
         console.print("\nNot saved.")
@@ -1115,9 +1124,9 @@ def _login(services: Services, project: str, *, forget: bool) -> None:
     except SentinelError as exc:
         console.print(f"[red]{exc}[/]")
         return
-    console.print(
-        "[green]Login saved.[/] Ask me to log in and test, e.g. 'log in and check the dashboard'."
-    )
+    console.print(f"[green]Login saved.[/] {services.chat.login_line(project)}")
+    console.print(f"[dim]Password: {'*' * len(password)} ({len(password)} characters)[/]")
+    console.print("Ask me to log in and test, e.g. 'log in and explore'.")
 
 
 def _chat_loop(

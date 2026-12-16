@@ -298,7 +298,8 @@ def test_bare_sentinel_start_screen_setup_and_numbers(
     assert "███" in out.output and "No model key is saved" in out.output
     assert "Skipped" in out.output and "Add a key first" in out.output
     assert "-> Open demo (https://demo.test)" in out.output
-    assert "Project demo. What should I do?" in out.output and "No runs yet." in out.output
+    assert "Project demo. No saved login yet" in out.output and "What should I do?" in out.output
+    assert "No runs yet." in out.output
     assert "★ recommended" in out.output and "Bye." in out.output
 
 

@@ -126,6 +126,8 @@ NEXT_PROMPT = """This just finished:
 From that result and the records, suggest what to do next as options, your best
 option first (for example: re-check a finding, test what failed more deeply, cover an
 area not tested yet). Do not repeat what was just done unless a retry is the best move.
+Saved test login for this project: {login}. Trust this over anything the run said
+about the login.
 Reply with an "answer" JSON object: "text" is one short sentence on why, and "options"
 are the next steps."""
 
@@ -221,7 +223,28 @@ ALLOWED_OPTION_COMMANDS = (
     "/approve ",
     "/export ",
 )
-_PASSWORD = re.compile(r"\b(pass(word|wd|code)?|pwd|pin)\b", re.IGNORECASE)
+_PASSWORD_WORD = r"\b(?:pass(?:word|wd|code)?|pwd|pin)\b"  # noqa: S105 (a pattern)
+# A password written out: the word, then (within a few words) a value with a digit or
+# symbol, or a value right after ':', '=' or '-'. "is the password saved?" is a question.
+_PASSWORD = re.compile(
+    _PASSWORD_WORD + r"(?:\s*[:=\-]\s*\S+"
+    r"|\s+is\s+(?!(?:saved|stored|set|there|correct|wrong|right|ok|okay|not|it|the|a|my)\b)\S{4,}"
+    r"|(?:\s+\S+){0,3}?\s+\S*[\d@#$%^&*_!\-]\S*)",
+    re.IGNORECASE,
+)
+_INLINE_COMMAND = re.compile(r"/(explore|qa|auto|run)\b[^\n]*", re.IGNORECASE)
+NO_SECRETS_IN_CHAT = (
+    "Please don't type passwords in the chat: chat text goes to the model and into "
+    "the chat history. I did not save that message."
+)
+_LOGIN_THING = _PASSWORD_WORD + r"|\blog ?in\b|\bcredentials?\b"
+_LOGIN_QUESTION = re.compile(
+    r"(" + _LOGIN_THING + r"|\baccount\b|\buser ?name\b)"
+    r".*\b(saved|stored|kept|set|there|remember(ed)?)\b"
+    r"|\b(saved|stored)\b.*(" + _LOGIN_THING + r")"
+    r"|^(did|have|has|is|are|does)\b.*(" + _LOGIN_THING + r")",
+    re.IGNORECASE,
+)
 _SITE_WORDS = (
     (EnvClass.LOCAL, re.compile(r"\b(my pc|my computer|this pc|local(host)?|on my)\b", re.I)),
     (EnvClass.PRODUCTION, re.compile(r"\b(live|prod(uction)?|real users)\b", re.I)),
@@ -281,6 +304,7 @@ class ChatSession(BaseModel):
     project: str
     history: list[ChatMessage]
     pending_site: str = ""  # a pasted URL waiting for its site type
+    pending_request: str = ""  # what the person asked for while that question was open
 
 
 class ProjectInfo(BaseModel):
@@ -401,6 +425,32 @@ class ChatService:
     def forget_login(self, project_name: str) -> bool:
         return bool(self._logins and project_name and self._logins.delete(project_name))
 
+    def login_line(self, project_name: str) -> str:
+        """What the screen says about the saved test login; never the password."""
+        saved = self._logins.get(project_name) if self._logins and project_name else None
+        if saved is None:
+            return "No saved login yet: type /login to save a test account."
+        return f"Saved login: {saved.username} (password saved, hidden). /login to change it."
+
+    def _has_secret(self, session: ChatSession, text: str) -> bool:
+        if _PASSWORD.search(text):
+            return True
+        saved = self._logins.get(session.project) if self._logins and session.project else None
+        return bool(saved and saved.password and len(saved.password) >= 4
+                    and saved.password in text)  # fmt: skip
+
+    def _login_status(self, session: ChatSession) -> ChatReply:
+        line = self.login_line(session.project)
+        options = [ChatOption(label="Save or change the login", command="/login",
+                              recommended=not self.has_login(session.project))]  # fmt: skip
+        if self.has_login(session.project):
+            options.insert(0, ChatOption(
+                label="Log in and map every module",
+                command="/explore every module in the main navigation",
+                recommended=True,
+            ))  # fmt: skip
+        return ChatReply(kind="answer", text=line, options=options)
+
     def has_login(self, project_name: str) -> bool:
         return bool(self._logins and project_name and self._logins.get(project_name))
 
@@ -434,7 +484,8 @@ class ChatService:
             return ChatReply(
                 kind="command",
                 project=session.project,
-                text=f"Project {session.project}. What should I do?",
+                text=f"Project {session.project}. {self.login_line(session.project)}\n"
+                "What should I do?",
                 options=[
                     ChatOption(label="Suggest what to test", command="/suggest", recommended=True),
                     ChatOption(label="Show recent runs", command="/status"),
@@ -466,7 +517,7 @@ class ChatService:
         text = text.strip()
         if not text:
             return ChatReply(kind="command", text="Type a question, a request or /help.")
-        secret = bool(_PASSWORD.search(text)) and not text.startswith("/")
+        secret = self._has_secret(session, text) and not text.startswith("/")
         self._save(session, "user", "(message with a password, not saved)" if secret else text)
         grants = list(grants)
         try:
@@ -475,6 +526,8 @@ class ChatService:
                 reply = self._site_answer(session, text, sink, cancel)
             elif secret:
                 reply = self._password_warning(session)
+            elif session.project and not text.startswith("/") and _LOGIN_QUESTION.search(text):
+                reply = self._login_status(session)
             elif url:
                 reply = self._url(session, url.group(1), sink)
             elif text.startswith("/"):
@@ -573,10 +626,7 @@ class ChatService:
 
     # -- sites ---------------------------------------------------------------------
     def _password_warning(self, session: ChatSession) -> ChatReply:
-        lead = (
-            "Please don't type passwords in the chat: chat text goes to the model and into "
-            "the chat history. I did not save that message."
-        )
+        lead = NO_SECRETS_IN_CHAT
         if not session.project:
             return ChatReply(kind="error", text=lead + " Paste the site URL first.")
         return ChatReply(
@@ -602,15 +652,27 @@ class ChatService:
             # PC either way, so treat the site itself as a test site.
             env = EnvClass.STAGING
             note = "That site is on the internet, so I set it up as a test or staging site."
+        secret = self._has_secret(session, text)
+        command = _INLINE_COMMAND.search(text)
+        if command:  # "log me in and /explore ALL": keep the command, never the password
+            session.pending_request = command.group(0).strip()
+        elif not secret and env is None:
+            session.pending_request = text
         if env is None:
             reply = self._site_question(url)
-            reply.text = "Which kind of site is it? Pick 1, 2 or 3.\n" + reply.text
+            lead = "Which kind of site is it? Pick 1, 2 or 3."
+            if session.pending_request:
+                lead += f" Then I'll offer to do what you asked: {session.pending_request}"
+            reply.text = lead + "\n" + reply.text
+            if secret:
+                later = " Save it with /login once the site is set up.\n\n"
+                reply.text = NO_SECRETS_IN_CHAT + later + reply.text
             return reply
         session.pending_site = ""
         reply = self._site(session, f"{env.value} {url}", sink, cancel)
         if note:
             reply.text = note + "\n" + reply.text
-        if _PASSWORD.search(text):
+        if secret:
             warning = self._password_warning(session)
             reply.text = warning.text + "\n\n" + reply.text
             reply.options = [*warning.options, *reply.options][:4]
@@ -702,7 +764,19 @@ class ChatService:
             max_steps=8,
             report=False,
         )
-        return self._suggest(session, sink, f"Project {name} is ready. {look.summary}".strip())
+        reply = self._suggest(session, sink, f"Project {name} is ready. {look.summary}".strip())
+        if session.pending_request:
+            asked = session.pending_request
+            session.pending_request = ""
+            for o in reply.options:
+                o.recommended = False
+            reply.options = [
+                ChatOption(label=f"What you asked: {asked}", command=asked, recommended=True),
+                *reply.options,
+            ][:4]
+        if not self.has_login(name):
+            reply.text += "\nIf the site needs a login, save a test account with /login first."
+        return reply
 
     def _suggest(self, session: ChatSession, sink: ProgressSink, lead: str = "") -> ChatReply:
         intent = self._model(session, SUGGEST_PROMPT, sink, saved=False)
@@ -728,7 +802,15 @@ class ChatService:
         if not session.project:
             return reply
         intent = self._model(
-            session, NEXT_PROMPT.format(result=reply.text[:2000]), sink, saved=False
+            session,
+            NEXT_PROMPT.format(
+                result=reply.text[:2000],
+                login="yes, browser_login uses it"
+                if self.has_login(session.project)
+                else "none yet (suggest /login if the site needs one)",
+            ),
+            sink,
+            saved=False,
         )
         if isinstance(intent, ChatReply) or not intent.options:
             return reply
@@ -1036,6 +1118,9 @@ class ChatService:
                 return self.welcome(session)
             case "site":
                 return self._site(session, need("staging|production|local URL"), sink, cancel)
+            case "demo" if _URL.match(arg):
+                # "/demo URL": test that site, not the built-in demo
+                return self._url(session, arg, sink)
             case "demo":
                 url = self.start_demo()
                 session.project = "demo-site"
@@ -1259,11 +1344,20 @@ def _host(url: str) -> str:
     return host.removeprefix("www.")
 
 
+_SHARED_HOSTS = {
+    "web.app", "firebaseapp.com", "vercel.app", "netlify.app", "github.io", "herokuapp.com",
+    "pages.dev", "azurewebsites.net", "onrender.com", "appspot.com", "cloudfront.net",
+    "amplifyapp.com", "fly.dev", "railway.app",
+}  # fmt: skip
+
+
 def _name_for(url: str) -> str:
     """A project name from a URL's host: shop.example.com -> example, saucedemo.com ->
     saucedemo, localhost -> localhost."""
     parts = [p for p in _host(url).split(".") if p]
-    if len(parts) >= 3 and parts[-2] in ("co", "com", "org", "net", "gov", "ac"):
+    if len(parts) >= 3 and ".".join(parts[-2:]) in _SHARED_HOSTS:
+        word = parts[-3]  # my-app.web.app -> my-app, not "web"
+    elif len(parts) >= 3 and parts[-2] in ("co", "com", "org", "net", "gov", "ac"):
         word = parts[-3]  # example.co.uk
     elif len(parts) >= 2:
         word = parts[-2]

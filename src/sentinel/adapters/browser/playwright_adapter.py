@@ -169,6 +169,14 @@ def _navigating(exc: Exception) -> bool:
     return "context was destroyed" in msg or "navigat" in msg or "target closed" in msg
 
 
+# Visible error or status messages a form shows after a submit.
+_MESSAGE_JS = """() => [...document.querySelectorAll(
+  '[role=alert], [aria-live], .error, .alert, .toast, [class*=error], [class*=Error],'
+  + ' [class*=invalid], [class*=snackbar], mat-error')]
+  .filter(e => e.offsetParent !== null && e.innerText.trim()).map(e => e.innerText.trim())
+  .join(' | ').slice(0, 300)"""
+
+
 class CookieJar(Protocol):
     """Keeps the site's session cookies between runs (the OS keyring in the app)."""
 
@@ -358,6 +366,24 @@ class BrowserSession:
             with contextlib.suppress(PlaywrightError):
                 page.wait_for_load_state("load", timeout=5_000)
         return self._state(action=f"clicked {desc}")
+
+    def wait_for_change(self, before_url: str, seconds: float = 15.0) -> PageState:
+        """After a submit (a login): wait until the page moves on or shows a message.
+        Single-page apps sign in in the background, so the address changes late."""
+        page = self._ensure()
+        waited = 0.0
+        while waited < seconds:
+            if page.url != before_url:
+                with contextlib.suppress(PlaywrightError):
+                    page.wait_for_load_state("load", timeout=5_000)
+                break
+            with contextlib.suppress(PlaywrightError):
+                shown = page.evaluate(_MESSAGE_JS)
+                if shown:
+                    break
+            page.wait_for_timeout(500)
+            waited += 0.5
+        return self._state(action=f"waited for the page after submitting ({page.url})")
 
     def double_click(self, element_id: str) -> PageState:
         page, sel, desc = self._target(element_id)

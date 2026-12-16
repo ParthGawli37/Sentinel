@@ -30,7 +30,10 @@ How you think:
 - Every bug needs clear steps, expected vs actual, and evidence. Do not guess.
 - Work efficiently: an action's observation already shows the new page, so do not call
   `browser_read` right after it. The browser keeps the login from earlier runs; log in
-  only when a login form is on screen.
+  only when a login form is on screen. If `browser_login` is offered, a test login IS
+  saved. If logging in does not get past the login page, that is a wrong or expired test
+  login, not a site bug: do not record a finding for it unless the page shows a server
+  error. Say what the page showed and finish.
 
 Project: {project}
 Known targets (only act on these):
@@ -73,10 +76,49 @@ _STEP = re.compile(r"^\s*(\d+[.)]|[-*•])\s+\S")
 NO_PLAN = "1. Carry out the task step by step with the tools."
 
 
+_PLAIN = {
+    "browser_open": "Open {url}",
+    "browser_read": "Read the page",
+    "browser_click": "Click {element}",
+    "browser_type": "Type into {element}",
+    "browser_login": "Log in with the saved test account",
+    "http_get": "Fetch {url}",
+    "remember": "Note what was learned",
+    "save_workflow": "Write down the workflow of {module}",
+    "record_finding": "Record the problem found",
+    "finish": "Finish and report",
+}
+
+
+def _tool_line(line: str) -> str | None:
+    """A planner line written as a JSON tool call, as a plain step; None if it is not one."""
+    try:
+        data = json.loads(line.strip().rstrip(","))
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    call: dict[str, object] = data  # pyright: ignore[reportUnknownVariableType]
+    tool = str(call.get("tool") or call.get("name") or "")
+    if not tool:
+        return None
+    raw: object = call.get("args") or call.get("arguments") or None
+    args: dict[str, object] = raw if isinstance(raw, dict) else {}  # pyright: ignore[reportUnknownVariableType]
+    template = _PLAIN.get(tool, tool.replace("_", " ").capitalize())
+    try:
+        return template.format(**{k: str(v) for k, v in args.items()})
+    except (KeyError, IndexError):
+        return tool.replace("_", " ").capitalize()
+
+
 def clean_plan(text: str, tools: list[str]) -> str:
     """Keep the numbered plan from the planner's reply. Some models answer with a tool
-    call written out as text ("remember" and its arguments): that is not a plan."""
+    call written out as text ("remember" and its arguments), or one JSON tool call per
+    line: those become plain steps, never raw JSON."""
     lines = (text or "").strip().splitlines()
+    calls = [_tool_line(line) for line in lines if line.strip()]
+    if calls and all(c is not None for c in calls):
+        return "\n".join(f"{i}. {c}" for i, c in enumerate(calls, 1))
     first = next((i for i, line in enumerate(lines) if _STEP.match(line)), None)
     if first is not None and sum(1 for line in lines if _STEP.match(line)) >= 2:
         return "\n".join(lines[first:]).strip()

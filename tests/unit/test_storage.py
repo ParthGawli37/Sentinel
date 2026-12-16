@@ -83,6 +83,17 @@ def test_plan_cleanup() -> None:
     tools = ["remember", "browser_open"]
     assert clean_plan("Plan:\n1. Open it\n2. Check it", tools) == "1. Open it\n2. Check it"
     assert clean_plan("remember\nKey facts:\n- url: x\nEvidence: none", tools) == NO_PLAN
+    as_json = (
+        '{"tool": "browser_open", "args": {"url": "https://a.test/login"}}\n'
+        '{"tool": "browser_read", "args": {}}\n'
+        '{"name": "browser_login", "arguments": {"username_element": "e1"}}\n'
+        '{"tool": "save_workflow", "args": {}}\n'
+        '{"tool": "custom_tool"}'
+    )
+    assert clean_plan(as_json, tools) == (
+        "1. Open https://a.test/login\n2. Read the page\n3. Log in with the saved test account"
+        "\n4. Save workflow\n5. Custom tool"
+    )
     assert clean_plan("**remember**:\n- a\n", tools) == NO_PLAN
     assert clean_plan("", tools) == NO_PLAN
     assert clean_plan("Just open the page.", tools) == "Just open the page."

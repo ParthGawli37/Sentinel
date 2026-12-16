@@ -79,3 +79,21 @@ def test_an_address_that_does_not_load_leaves_the_browser_on_the_last_page(
         session.goto(f"http://127.0.0.1:{closed}/nothing-here")
     assert session.current_url.startswith(site)
     assert session.read().title == "Bluebird Shop - Home"
+
+
+def test_waiting_after_a_login_submit(session: BrowserSession, site: str) -> None:
+    import time
+
+    s = session.goto(site + "/login.html")
+    s = session.fill(_id(s.elements, "Email"), "demo@example.com")
+    s = session.fill(_id(s.elements, "Password"), "demo123")
+    before = session.current_url
+    session.click(next(e.id for e in s.elements if e.type == "submit"))
+    s = session.wait_for_change(before, seconds=5)
+    assert s.url != before and "logged in as demo@example.com" in s.text
+
+    # Nothing changes: it gives up after the wait instead of hanging.
+    s = session.goto(site + "/index.html")
+    started = time.monotonic()
+    s = session.wait_for_change(session.current_url, seconds=1)
+    assert time.monotonic() - started < 4 and "index.html" in s.url
