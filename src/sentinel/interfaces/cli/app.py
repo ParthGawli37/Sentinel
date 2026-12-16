@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import re
+import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime
+from html import escape
 from typing import Annotated
 
 import typer
+from prompt_toolkit import PromptSession
+from prompt_toolkit.completion import CompleteEvent, Completer, Completion
+from prompt_toolkit.document import Document
+from prompt_toolkit.formatted_text import HTML
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
@@ -23,7 +29,7 @@ from sentinel.reporting import Verification
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services import CheckStatus, DoctorService, Services, TaskResult, build_services
 from sentinel.services.auto import summary as auto_summary
-from sentinel.services.chat import SKILLS, ChatOption, ChatReply
+from sentinel.services.chat import SKILLS, ChatOption, ChatReply, command_hints
 from sentinel.services.qa import QaRunResult
 
 app = typer.Typer(
@@ -884,6 +890,50 @@ GUIDE = (
 )
 
 
+class SkillCompleter(Completer):
+    """Type ``/`` to see every skill, ``/a`` to see the ones starting with a."""
+
+    def __init__(self) -> None:
+        self._hints = command_hints()
+
+    def get_completions(
+        self, document: Document, complete_event: CompleteEvent
+    ) -> Iterator[Completion]:
+        text = document.text_before_cursor.lstrip()
+        if not text.startswith("/") or " " in text:
+            return
+        for usage, what in self._hints:
+            word, _, args = usage.partition(" ")
+            if not word.startswith(text.lower()):
+                continue
+            literal = bool(args) and args.isalpha() and args.islower()  # "/auto resume"
+            yield Completion(
+                usage if literal else word + (" " if args else ""),
+                start_position=-len(text),
+                display=usage,
+                display_meta=what,
+            )
+
+
+def _read_line(prompt: str, session: PromptSession[str] | None) -> str:
+    """One line from the person: with skill suggestions in a real terminal, plain
+    input otherwise (pipes, tests)."""
+    if session is None:
+        return console.input(f"[bold cyan]{prompt}>[/] ")
+    return session.prompt(HTML(f"<ansicyan><b>{escape(prompt)}&gt;</b></ansicyan> "))
+
+
+def _prompt_session() -> PromptSession[str] | None:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    try:
+        return PromptSession(
+            completer=SkillCompleter(), complete_while_typing=True, reserve_space_for_menu=8
+        )
+    except Exception:  # an odd terminal: fall back to plain input
+        return None
+
+
 def _skills_panel() -> Panel:
     """The /commands ("skills") grouped by job, two groups side by side."""
     grid = Table.grid(padding=(0, 3))
@@ -1092,11 +1142,15 @@ def _chat_loop(
     approvals = ConsoleApprovalPort(console)
     sink = ConsoleProgressSink(console)
     options = _show_reply(services.chat.welcome(session))
+    typing = _prompt_session()
+    if typing is not None:
+        console.print("[dim]Tip: type / to see the skills, /a for those starting with a.[/]")
     try:
         while True:
-            where = f" [dim]({session.project})[/]" if session.project else ""
+            where = f" ({session.project})" if session.project else ""
             try:
-                text = console.input(f"\n[bold cyan]you{where}>[/] ").strip()
+                console.print()
+                text = _read_line(f"you{where}", typing).strip()
             except (EOFError, KeyboardInterrupt):
                 console.print("\nBye.")
                 return

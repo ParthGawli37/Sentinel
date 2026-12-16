@@ -11,6 +11,7 @@ dependencies = [
     "openai>=1.60",
     "openpyxl>=3.1.5",
     "playwright>=1.49",
+    "prompt-toolkit>=3.0.48",
     "pydantic>=2.9",
     "python-docx>=1.2.0",
     "rich>=13.9",

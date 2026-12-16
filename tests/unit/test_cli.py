@@ -347,3 +347,25 @@ def test_start_screen_lists_the_skills() -> None:
     assert "Skills: type one instead of a long message" in text
     for command in ("/auto A, B", "/qa AREA", "/export excel|word", "/login", "/explore"):
         assert command in text
+
+
+def test_typing_a_slash_suggests_the_skills() -> None:
+    from prompt_toolkit.completion import CompleteEvent
+    from prompt_toolkit.document import Document
+
+    completer = cli.SkillCompleter()  # type: ignore[attr-defined]
+
+    def shown(text: str) -> list[tuple[str, str]]:
+        found = completer.get_completions(Document(text), CompleteEvent())
+        return [(c.text, c.display_text) for c in found]
+
+    everything = shown("/")
+    assert len(everything) > 20 and ("/qa ", "/qa AREA") in everything
+    assert shown("/a") == [
+        ("/approve ", "/approve IDS|all"),
+        ("/auto ", "/auto A, B [--every MIN]"),
+        ("/auto resume", "/auto resume"),
+    ]
+    assert [t for t, _ in shown("/ex")] == ["/export ", "/explore ", "/exit"]
+    assert shown("/qa login") == [] and shown("hello") == []
+    assert cli._prompt_session() is None  # type: ignore[attr-defined]  # not a terminal in tests

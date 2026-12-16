@@ -33,3 +33,11 @@ The start screen shows the main /commands grouped by job (Start, Learn the app, 
 Results) so people can type a short command (a "skill") instead of a long message.
 The list lives in the chat service (`SKILLS`) and every entry must also be in `/help`.
 Plain sentences keep working.
+
+## Update 2026-12-16: suggestions while typing
+
+Typing `/` in the chat shows every skill with a one-line description; `/a` narrows it to
+the ones starting with a. Tab or the arrow keys pick one. This adds `prompt-toolkit`
+(CLI layer only; it works in Windows cmd and PowerShell). The suggestions come from the
+same command list as `/help`. Outside a real terminal (pipes, tests) the chat falls back
+to plain input.

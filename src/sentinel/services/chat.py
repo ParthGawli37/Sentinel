@@ -186,6 +186,22 @@ SKILLS: list[tuple[str, list[tuple[str, str]]]] = [
     ]),
 ]  # fmt: skip
 
+_HELP_LINE = re.compile(r"^  (/\S.*?)\s{2,}(\S.*)$")
+
+
+def command_hints() -> list[tuple[str, str]]:
+    """Every /command with its usage and a short description, from /help, for
+    suggestions while typing: ``[("/auto A, B [--every MIN]", "test features ..."), ...]``."""
+    hints = [(m.group(1), m.group(2)) for m in map(_HELP_LINE.match, HELP.splitlines()) if m]
+    extra = [
+        ("/reject ID", "reject a finding"),
+        ("/logout", "forget this site's saved login"),
+        ("/help", "every command"),
+        ("/exit", "leave"),
+    ]
+    return [*hints, *extra]
+
+
 Kind = Literal["answer", "task", "qa", "explore", "recheck", "command", "site", "exit", "error"]
 
 ALLOWED_OPTION_COMMANDS = (
