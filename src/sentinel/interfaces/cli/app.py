@@ -58,7 +58,7 @@ app.add_typer(schedule_app, name="schedule")
 app.add_typer(qa_app, name="qa")
 app.add_typer(cases_app, name="cases")
 app.add_typer(suite_app, name="suite")
-console = Console()
+console = Console(emoji=False)  # model names like "nim:a:b" are not emoji codes
 
 _STYLE = {CheckStatus.OK: "green", CheckStatus.WARN: "yellow", CheckStatus.MISSING: "red"}
 ProjectOpt = Annotated[str, typer.Option("--project", "-p", help="Project name.")]
@@ -266,29 +266,63 @@ def models_tier(
     route: Annotated[str, typer.Argument(help="provider:model")],
     tier: Annotated[int, typer.Argument(help="1 = best ... 9; 0 removes the rating.")],
 ) -> None:
-    """Rate a model's skill, so backups as good as the main model are tried first."""
+    """Override a model's measured tier (1 = best); 0 goes back to the measured one."""
     try:
         saved = _services().providers.set_tier(route, tier)
     except SentinelError as exc:
         raise _fail(exc) from exc
-    console.print(f"{saved}: " + (f"tier {tier}" if tier else "rating removed"))
+    console.print(f"{saved}: " + (f"tier {tier} (set by you)" if tier else "measured tier"))
 
 
 @models_app.command("rank")
 def models_rank() -> None:
-    """Your models by skill tier, with their measured speed and failure rate."""
-    table = Table("Model", "Tier", "Roles", "Usual start", "Slow start", "Calls", "Failed")
+    """Your models by skill tier (measured), with their score, speed and failure rate."""
+    table = Table("Tier", "Score", "Model", "Roles", "Start", "Slow", "Calls", "Fails")
+    table.columns[2].overflow = "fold"  # show the whole model name, over two lines if needed
     secs = lambda v: f"{v:.1f} s" if v is not None else "-"  # noqa: E731
     for m in _services().providers.rank():
+        tier = (
+            (f"{m.tier} (yours)" if m.tier_source == "set by you" else str(m.tier))
+            if m.tier
+            else "-"
+        )
+        score = f"{m.score:.0f}" if m.score is not None else "-"
         table.add_row(
-            m.route, str(m.tier or "-"), ", ".join(m.roles) or "-", secs(m.p50), secs(m.p90),
+            tier, score, m.route, ", ".join(m.roles) or "-", secs(m.p50), secs(m.p90),
             str(m.samples), f"{m.fail_rate:.0%}",
         )  # fmt: skip
     console.print(table)
     console.print(
-        "[dim]Start = seconds until the model begins to answer. Rate models with "
-        "`sentinel models tier provider:model N` (1 = best).[/]"
+        "[dim]Tier 1 = best. Sentinel ranks models itself: a short skills test "
+        "(`sentinel models test`), then how usable their answers are in real runs. "
+        "Start / Slow = usual and slow seconds until a model begins to answer. "
+        "- = not tested yet.[/]"
     )
+
+
+@models_app.command("test")
+def models_test(
+    routes: Annotated[
+        list[str] | None, typer.Argument(help="provider:model (default: all yours).")
+    ] = None,
+) -> None:
+    """Give models Sentinel's skills test (tool use, dropdowns, no made-up URLs, plans,
+    chat format) and rank them by the score."""
+    console.print("Testing... (7 short questions per model)")
+    try:
+        results = _services().providers.test_models(routes or None)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    for r in sorted(results, key=lambda r: -r.score):
+        if not r.answered:
+            console.print(f"  {r.route}: [red]could not be reached[/] ({r.error[:120]})")
+            continue
+        missed = [q for q, pts in r.answers.items() if pts < 1]
+        note = f"  missed: {', '.join(missed)}" if missed else ""
+        console.print(
+            f"  {r.route}: [bold]{r.score:.0f}[/]/100, {r.seconds:.1f} s per answer{note}"
+        )
+    console.print("See the ranking with `sentinel models rank`.")
 
 
 @models_app.command("show")
@@ -1189,6 +1223,10 @@ def _home_screen(services: Services) -> None:
     )
     console.print(Panel(GUIDE, expand=False, border_style="green"))
     console.print(_skills_panel())
+    if sys.stdin.isatty():  # a person at the keyboard: rank new models while they type
+        todo = services.providers.test_in_background()
+        if todo:
+            console.print(f"[dim]Ranking {len(todo)} new model(s) in the background.[/]")
 
 
 def _setup(services: Services) -> Services:

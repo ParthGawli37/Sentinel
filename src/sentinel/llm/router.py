@@ -23,6 +23,7 @@ from typing import Any, cast
 
 from sentinel.core.errors import ProviderError
 from sentinel.llm.client import LLMClient
+from sentinel.llm.exam import usable
 from sentinel.llm.stats import ModelStats
 from sentinel.llm.types import Completion, Message, ToolSchema
 
@@ -193,14 +194,17 @@ class Router:
                             if other not in alive_better:
                                 running.pop(other)
                         break
-                    return self._won(label, result)
+                    return self._won(label, result, tools)
             if held is not None:
-                return self._won(*held)
+                return self._won(*held, tools)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
         raise ProviderError("every model route failed: " + " | ".join(errors))
 
-    def _won(self, label: str, result: Completion) -> Completion:
+    def _won(self, label: str, result: Completion, tools: list[ToolSchema]) -> Completion:
+        good = usable(result, tools)
+        if good is not None:  # how usable its answers are counts in its skill score
+            self._health.stats.record_quality(label, good)
         if label != self._chain[0][0] and self._on_backup and self.answered != label:
             self._on_backup(self._chain[0][0], label)
         self.answered = label

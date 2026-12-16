@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import threading
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import BaseModel
 
 from sentinel.core.errors import ConfigError, SentinelError
 from sentinel.llm.client import LLMClient, OpenAICompatClient
+from sentinel.llm.exam import ExamResult, run_exam
 from sentinel.llm.providers import PROVIDERS, ModelRoute, get_provider, resolve_key
 from sentinel.llm.router import PROBE_EVERY, FallbackHook, RouteHealth, Router
 from sentinel.llm.stats import ModelStats
@@ -21,6 +25,8 @@ class ModelRank(BaseModel):
 
     route: str
     tier: int | None = None
+    tier_source: str = ""  # "measured", "set by you" or "" (not ranked yet)
+    score: float | None = None  # skills test and real runs, 0-100
     roles: list[str]
     p50: float | None = None  # seconds to the first token, usual
     p90: float | None = None  # seconds to the first token, slow end
@@ -180,13 +186,12 @@ class ProviderService:
                 if p.key_env
             )
             raise ConfigError(f"No API key found for the configured models. Set: {keys}.")
-        tiers = self._settings.load().tiers
         return Router(
             chain,
             on_fallback=on_fallback,
             on_backup=on_backup,
             health=self.health,
-            tier=tiers.get,
+            tier=self.tier,
         )
 
     def chain(self, role: str, specs: list[str] | None = None) -> list[str]:
@@ -198,11 +203,10 @@ class ProviderService:
         own = specs if specs is not None else (routes.get(role) or routes.get("actor") or [])
         extra = [*routes.get("backup", []), *(s for r in ROLES if r != role for s in routes[r])]
         first = own[0].split(":", 1)[0] if own else ""
-        tiers = self._settings.load().tiers
-        top = tiers.get(own[0]) if own else None
+        top = self.tier(own[0]) if own else None
 
         def key(spec: str) -> tuple[int, int, int, float]:
-            tier = tiers.get(spec)
+            tier = self.tier(spec)
             # equal or better first; not rated next; weaker last
             group = 1 if tier is None or top is None else 0 if tier <= top else 2
             same = 0 if spec.split(":", 1)[0] == first else 1
@@ -216,8 +220,57 @@ class ProviderService:
                 out.append(spec)
         return out
 
+    def tier(self, spec: str) -> int | None:
+        """A model's skill tier (1 = best): yours if you set one, else measured from its
+        skills test and real runs, else None."""
+        manual = self._settings.load().tiers.get(spec)
+        return manual if manual is not None else self.health.stats.speed(spec).tier()
+
+    def untested(self) -> list[str]:
+        """Configured models with a key that have not taken the skills test yet."""
+        routes = self.routes()
+        out: list[str] = []
+        for spec in dict.fromkeys(s for r in ROLES for s in routes[r]):
+            provider = get_provider(ModelRoute.parse(spec).provider)
+            if self.health.stats.speed(spec).exam is None and resolve_key(provider, self._env):
+                out.append(spec)
+        return out
+
+    def test_models(
+        self, specs: list[str] | None = None, *, factory: ClientFactory | None = None
+    ) -> list[ExamResult]:
+        """Give each model the skills test (default: every configured one) and keep the
+        scores; tiers follow from them (ADR-021)."""
+        routes = self.routes()
+        wanted = specs or list(dict.fromkeys(s for r in ROLES for s in routes[r]))
+        if not wanted:
+            raise ConfigError("No models set up yet. Add some with `sentinel models use`.")
+        make = factory or self._client
+        results: list[ExamResult] = []
+        for spec in wanted:
+            route = ModelRoute.parse(spec)
+            result = run_exam(str(route), make(route, True))
+            if result.answered:  # a model that could not be reached at all keeps no score
+                when = datetime.now(UTC).isoformat()
+                self.health.stats.record_exam(str(route), result.score, when)
+            results.append(result)
+        return results
+
+    def test_in_background(self) -> list[str]:
+        """Start the skills test of untested models in the background; their names."""
+        todo = self.untested()
+        if todo:
+
+            def work() -> None:
+                with contextlib.suppress(SentinelError):
+                    self.test_models(todo)
+
+            threading.Thread(target=work, daemon=True).start()
+        return todo
+
     def set_tier(self, spec: str, tier: int) -> str:
-        """Rate a model's skill: 1 = best. 0 removes the rating."""
+        """Set a model's tier by hand (1 = best), overriding the measured one. 0 goes back
+        to the measured tier."""
         route = str(ModelRoute.parse(spec))
         if tier < 0 or tier > 9:
             raise ConfigError("Use a tier from 1 (best) to 9, or 0 to remove it.")
@@ -237,10 +290,16 @@ class ProviderService:
         out: list[ModelRank] = []
         for spec in names:
             speed = self.health.stats.speed(spec)
+            manual = tiers.get(spec)
+            measured = speed.tier()
             out.append(
                 ModelRank(
                     route=spec,
-                    tier=tiers.get(spec),
+                    tier=manual if manual is not None else measured,
+                    tier_source="set by you"
+                    if manual is not None
+                    else ("measured" if measured is not None else ""),
+                    score=speed.score(),
                     roles=[r for r in ROLES if spec in routes[r]],
                     p50=speed.percentile(0.5),
                     p90=speed.percentile(0.9),
@@ -248,7 +307,10 @@ class ProviderService:
                     fail_rate=speed.fail_rate,
                 )
             )
-        return sorted(out, key=lambda m: (m.tier or 99, m.p50 if m.p50 is not None else 99))
+        return sorted(
+            out,
+            key=lambda m: (m.tier or 99, -(m.score or 0), m.p50 if m.p50 is not None else 99),
+        )
 
     def secrets(self) -> list[str]:
         """Configured key values, so they can be redacted everywhere."""

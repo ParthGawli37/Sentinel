@@ -17,12 +17,36 @@ KEEP = 40  # latest timings kept per model
 MIN_SAMPLES = 5  # fewer than this: use the default wait
 MIN_WAIT = 2.0  # never hedge sooner than this
 MAX_WAIT = 20.0  # nor later than this
+LIVE_MIN = 10  # real-run answers needed before they count in the score
+TIER_FLOORS = ((1, 85.0), (2, 70.0), (3, 50.0))  # score needed for each tier
 
 
 class ModelSpeed(BaseModel):
     seconds: list[float] = Field(default_factory=list[float])  # latest first-token times
     ok: int = 0
     failed: int = 0
+    exam: float | None = None  # skills test score, 0-100 (llm/exam.py)
+    exam_at: str = ""
+    good: int = 0  # answers in real runs that were usable (valid tool calls)
+    bad: int = 0  # answers that were not (unknown tool, broken JSON, no tool call)
+
+    def score(self) -> float | None:
+        """Skill score 0-100: the skills test, adjusted by how usable its answers in
+        real runs were (once there are enough of them)."""
+        live = self.good + self.bad
+        live_score = 100.0 * self.good / live if live >= LIVE_MIN else None
+        if self.exam is None:
+            return live_score
+        if live_score is None:
+            return self.exam
+        return round(0.7 * self.exam + 0.3 * live_score, 1)
+
+    def tier(self) -> int | None:
+        """1 (best) to 4, from the score; None while there is no score."""
+        score = self.score()
+        if score is None:
+            return None
+        return next((t for t, floor in TIER_FLOORS if score >= floor), 4)
 
     def percentile(self, q: float) -> float | None:
         if not self.seconds:
@@ -64,6 +88,21 @@ class ModelStats:
     def fail(self, route: str) -> None:
         with self._lock:
             self._data.setdefault(route, ModelSpeed()).failed += 1
+            self._save()
+
+    def record_exam(self, route: str, score: float, when: str) -> None:
+        with self._lock:
+            s = self._data.setdefault(route, ModelSpeed())
+            s.exam, s.exam_at = round(score, 1), when
+            self._save()
+
+    def record_quality(self, route: str, good: bool) -> None:
+        with self._lock:
+            s = self._data.setdefault(route, ModelSpeed())
+            if good:
+                s.good += 1
+            else:
+                s.bad += 1
             self._save()
 
     def wait_for(self, route: str, default: float) -> float:

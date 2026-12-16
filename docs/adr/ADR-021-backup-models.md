@@ -49,3 +49,23 @@ for speed.
 - `sentinel models use ROLE A B C` sets several models at once; `--add` appends.
 - A dead model cannot be detected in milliseconds; the wait is now its usual start
   time (a few seconds) the first time, and zero while it is skipped.
+
+## Update: Sentinel ranks models itself (16 Dec 2026)
+
+Parth: tiers set by hand are hardcoded; the harness must determine the ranking.
+
+- **Skills test.** `sentinel models test [ROUTES]` asks each model 7 short questions
+  taken from real QA work: open a module from the menu, pick an item in an open
+  dropdown, type into the right box, do not make up an address, judge a result, write
+  a plan, answer in the chat format. Answers are checked by rules (no model grades
+  another). Score 0-100, saved in `model-stats.json`. A model that could not be
+  reached keeps no score.
+- **Real runs count too.** Each answer that offered tools is marked usable (a valid
+  call of a known tool) or not. After 10 such answers, the score becomes
+  0.7 x test + 0.3 x real-run usable rate.
+- **Tier from score.** 85+ = tier 1, 70+ = tier 2, 50+ = tier 3, lower = tier 4.
+  Untested models stay unranked and sit between better and weaker backups.
+- **Automatic.** At start (interactive only), untested models with a key take the
+  test in a background thread; nothing waits for it.
+- **Override only.** `sentinel models tier ROUTE N` still exists as an override;
+  `N = 0` returns to the measured tier. `models rank` shows which tiers are yours.

@@ -406,6 +406,26 @@ def test_models_tier_and_rank(home: Path) -> None:
     assert "tier 1" in runner.invoke(cli.app, ["models", "tier", "nim:big", "1"]).output
     assert runner.invoke(cli.app, ["models", "tier", "nim:big", "12"]).exit_code == 2
     ranked = runner.invoke(cli.app, ["models", "rank"])
-    assert ranked.exit_code == 0 and "nim:big" in ranked.output and "Usual start" in ranked.output
+    assert ranked.exit_code == 0 and "nim:big" in ranked.output and "Start" in ranked.output
     shown = runner.invoke(cli.app, ["models", "show"]).output
     assert "planner tries, in order: nim:big -> nim:a -> nim:b -> nim:c" in shown
+
+
+def test_models_test_command(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sentinel.llm.exam import ExamResult
+    from sentinel.services.providers import ProviderService
+
+    none = runner.invoke(cli.app, ["models", "test"])
+    assert none.exit_code == 2 and "No models" in none.output
+
+    def fake(self: ProviderService, specs: list[str] | None = None) -> list[ExamResult]:
+        return [
+            ExamResult(route="nim:a", score=86, seconds=1.5, answers={"write a plan": 0.5},
+                       answered=7),
+            ExamResult(route="nim:b", score=0, seconds=0, answers={}, error="timed out"),
+        ]  # fmt: skip
+
+    monkeypatch.setattr(ProviderService, "test_models", fake)
+    out = runner.invoke(cli.app, ["models", "test"]).output
+    assert "nim:a: 86/100" in out and "missed: write a plan" in out
+    assert "nim:b: could not be reached" in out

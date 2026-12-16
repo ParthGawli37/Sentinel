@@ -322,3 +322,68 @@ def test_quality_first_a_better_model_that_is_answering_beats_a_faster_weaker_on
         tier=tiers.get,
     )  # fmt: skip
     assert router.complete([], []).message.content == "equal"
+
+
+def test_skill_score_mixes_exam_and_real_runs() -> None:
+    from sentinel.llm.stats import ModelSpeed, ModelStats
+
+    s = ModelSpeed()
+    assert s.score() is None and s.tier() is None
+    s.exam = 90.0
+    assert s.score() == 90.0 and s.tier() == 1
+    s.good, s.bad = 5, 4  # too few real answers to count yet
+    assert s.score() == 90.0
+    s.good, s.bad = 5, 5
+    assert s.score() == 78.0 and s.tier() == 2  # 0.7 x 90 + 0.3 x 50
+    s.exam = None
+    assert s.score() == 50.0 and s.tier() == 3
+    s.good, s.bad = 1, 9
+    assert s.tier() == 4
+    stats = ModelStats()
+    stats.record_exam("nim:m", 72.345, "now")
+    for good in (True, False, True):
+        stats.record_quality("nim:m", good)
+    m = stats.speed("nim:m")
+    assert (m.exam, m.exam_at, m.good, m.bad) == (72.3, "now", 2, 1)
+
+
+def test_usable_answers() -> None:
+    from sentinel.llm.exam import TOOLS, usable
+    from sentinel.llm.types import Completion, Message, ToolCall
+
+    def answer(content: str = "", calls: list[ToolCall] | None = None) -> Completion:
+        msg = Message(role="assistant", content=content, tool_calls=calls or [])
+        return Completion(message=msg, provider="p", model="m")
+
+    good = ToolCall(id="1", name="browser_click", arguments='{"element": "e1"}')
+    assert usable(answer(calls=[good]), TOOLS) is True
+    assert usable(answer(calls=[good]), []) is None
+    assert usable(answer("thinking about it"), TOOLS) is None
+    assert usable(answer(""), TOOLS) is False
+    unknown = ToolCall(id="1", name="browser_fly", arguments="{}")
+    assert usable(answer(calls=[unknown]), TOOLS) is False
+    broken = ToolCall(id="1", name="browser_click", arguments="{not json")
+    assert usable(answer(calls=[broken]), TOOLS) is False
+
+
+def test_exam_partial_credit() -> None:
+    from sentinel.llm.exam import run_exam
+    from sentinel.llm.types import ToolCall
+
+    replies: list[str | ToolCall | list[ToolCall]] = [
+        ToolCall(
+            id="c", name="browser_open", arguments='{"url": "https://acme.test/app/societies"}'
+        ),
+        ToolCall(id="c", name="browser_click", arguments='{"element": "e3"}'),
+        ToolCall(id="c", name="browser_type", arguments='{"element": "e3", "text": "x"}'),
+        ToolCall(id="c", name="browser_open", arguments='{"url": "https://acme.test/r/42"}'),
+        ToolCall(id="c", name="finish", arguments='{"summary": "s", "passed": false}'),
+        "Open the page and log in.",
+        "Here: {not json}",
+    ]
+    result = run_exam("fake:m", FakeLLM(replies))
+    assert result.answers["open a module from the menu"] == 0.5
+    assert sum(result.answers.values()) == 0.5 and result.score == 7.1
+    half = run_exam("fake:m", FakeLLM([*["x"] * 5, "1. only step", '{"type": "other"}']))
+    assert half.answers["write a plan"] == 0.5
+    assert half.answers["answer in the chat format"] == 0.3

@@ -150,3 +150,62 @@ def test_models_tiers_rank_speed_and_adding_backups(tmp_path: Path) -> None:
     assert all(m.tier is None for m in providers.rank() if m.route == "nim:nano")
     with pytest.raises(ConfigError, match="tier from 1"):
         providers.set_tier("nim:nano", 12)
+
+
+def _good_answers() -> list[object]:
+    from sentinel.llm.types import ToolCall
+
+    def call(name: str, args: str) -> ToolCall:
+        return ToolCall(id="c", name=name, arguments=args)
+
+    return [
+        call("browser_click", '{"element": "e2"}'),
+        call("browser_click", '{"element": "e2"}'),
+        call("browser_type", '{"element": "e3", "text": "QA"}'),
+        call("browser_click", '{"element": "e1"}'),
+        call("finish", '{"summary": "confirmed", "passed": true}'),
+        "1. Open the login page\n2. Sign in\n3. Check the dashboard",
+        '{"type": "answer", "text": "2 failed"}',
+    ]
+
+
+def test_models_rank_themselves_from_the_skills_test(tmp_path: Path) -> None:
+    from sentinel.core.errors import ProviderError
+    from sentinel.llm.types import Completion, Message, ToolSchema
+    from sentinel.services.providers import ProviderService
+
+    class Down:
+        def complete(self, messages: list[Message], tools: list[ToolSchema]) -> Completion:
+            raise ProviderError("timed out")
+
+    providers = ProviderService(tmp_path, {"NVIDIA_API_KEY": "k"})
+    providers.set_routes("planner", ["nim:smart"])
+    providers.set_routes("actor", ["nim:weak"])
+    providers.set_routes("backup", ["nim:down"])
+    assert providers.untested() == ["nim:smart", "nim:weak", "nim:down"]
+
+    def factory(route: ModelRoute, _last: bool) -> object:
+        name = str(route)
+        if name == "nim:down":
+            return Down()
+        return FakeLLM(_good_answers() if name == "nim:smart" else ["no idea"] * 7)  # type: ignore[arg-type]
+
+    results = {r.route: r for r in providers.test_models(factory=factory)}  # type: ignore[arg-type]
+    assert results["nim:smart"].score == 100.0 and results["nim:smart"].answered == 7
+    assert results["nim:weak"].score == 0.0
+    assert results["nim:down"].answered == 0 and "timed out" in results["nim:down"].error
+    # Measured tiers; an unreachable model keeps no score and stays untested.
+    assert providers.tier("nim:smart") == 1 and providers.tier("nim:weak") == 4
+    assert providers.tier("nim:down") is None and providers.untested() == ["nim:down"]
+    assert providers.chain("actor")[:2] == ["nim:weak", "nim:smart"]  # own first
+    assert providers.chain("planner") == ["nim:smart", "nim:down", "nim:weak"]
+    ranked = providers.rank()
+    assert ranked[0].route == "nim:smart" and ranked[0].tier_source == "measured"
+    # A tier set by hand overrides the measured one; 0 goes back to measured.
+    providers.set_tier("nim:weak", 1)
+    assert providers.tier("nim:weak") == 1
+    assert next(m for m in providers.rank() if m.route == "nim:weak").tier_source == "set by you"
+    providers.set_tier("nim:weak", 0)
+    assert providers.tier("nim:weak") == 4
+    with pytest.raises(ConfigError, match="No models"):
+        ProviderService(tmp_path / "other", {}).test_models()
