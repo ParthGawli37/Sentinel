@@ -336,3 +336,14 @@ def test_several_picks_in_one_line() -> None:
     assert picks("2", 3) == [2]
     assert picks("4", 3) == [] and picks("2 then 9", 3) == []
     assert picks("run 2", 3) == []
+
+
+def test_start_screen_lists_the_skills() -> None:
+    from rich.console import Console
+
+    out = Console(width=120, record=True, file=io.StringIO())
+    out.print(cli._skills_panel())  # type: ignore[attr-defined]
+    text = out.export_text()
+    assert "Skills: type one instead of a long message" in text
+    for command in ("/auto A, B", "/qa AREA", "/export excel|word", "/login", "/explore"):
+        assert command in text

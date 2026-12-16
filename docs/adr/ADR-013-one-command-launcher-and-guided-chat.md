@@ -26,3 +26,10 @@ or a re-check) now come from the model looking at that result and the records
 (`NEXT_PROMPT`), so they change with what was found. The fixed options are only a
 fallback when the model offers none. After `/qa` writes cases, the options stay the
 agreed choice from ADR-014: run all, save as Excel or Word, show steps.
+
+## Update 2026-12-16: skills on the start screen
+
+The start screen shows the main /commands grouped by job (Start, Learn the app, Test,
+Results) so people can type a short command (a "skill") instead of a long message.
+The list lives in the chat service (`SKILLS`) and every entry must also be in `/help`.
+Plain sentences keep working.

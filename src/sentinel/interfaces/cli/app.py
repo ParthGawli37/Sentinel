@@ -23,7 +23,7 @@ from sentinel.reporting import Verification
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services import CheckStatus, DoctorService, Services, TaskResult, build_services
 from sentinel.services.auto import summary as auto_summary
-from sentinel.services.chat import ChatOption, ChatReply
+from sentinel.services.chat import SKILLS, ChatOption, ChatReply
 from sentinel.services.qa import QaRunResult
 
 app = typer.Typer(
@@ -878,10 +878,27 @@ EYE = "▄▄▄▄"
 
 GUIDE = (
     "[bold]Paste a site URL[/], type a [cyan]number[/] to pick "
-    "([yellow]★[/] = recommended), or just type.\n"
-    "[cyan]/help[/] commands · [cyan]/demo[/] practice site · [cyan]/exit[/] leave\n"
+    "([yellow]★[/] = recommended), use a [cyan]/skill[/] below, or just type in plain words.\n"
+    "[cyan]/help[/] every command · [cyan]/exit[/] leave · "
     "Nothing runs until you pick it or say yes. Ctrl+C stops a run."
 )
+
+
+def _skills_panel() -> Panel:
+    """The /commands ("skills") grouped by job, two groups side by side."""
+    grid = Table.grid(padding=(0, 3))
+    grid.add_column()
+    grid.add_column()
+    blocks: list[str] = []
+    for n, (title, rows) in enumerate(SKILLS):
+        same_column = SKILLS[n % 2 :: 2]  # line up the descriptions in each column
+        width = max(len(c) for _, group in same_column for c, _ in group)
+        body = "\n".join(f"[cyan]{c.ljust(width)}[/]  {what}" for c, what in rows)
+        blocks.append(f"[bold green]{title}[/]\n{body}")
+    for i in range(0, len(blocks), 2):
+        grid.add_row(*blocks[i : i + 2], *([""] if i + 1 >= len(blocks) else []))
+    return Panel(grid, title="Skills: type one instead of a long message", expand=False,
+                 border_style="green")  # fmt: skip
 
 
 def _logo() -> None:
@@ -921,6 +938,7 @@ def _home_screen(services: Services) -> None:
         f"  models  actor {actor}  ·  planner {planner}\n  keys    {keys}"
     )
     console.print(Panel(GUIDE, expand=False, border_style="green"))
+    console.print(_skills_panel())
 
 
 def _setup(services: Services) -> Services:
@@ -1067,6 +1085,7 @@ def _chat_loop(
         raise _fail(exc) from exc
     if not start:
         console.print(Panel(GUIDE, title=f"Sentinel chat · {session.project}", expand=False))
+        console.print(_skills_panel())
     for m in session.history[-6:]:
         who = "[bold cyan]you[/]" if m.role == "user" else "[bold green]sentinel[/]"
         console.print(f"[dim]{who}: {m.text[:200]}[/]")

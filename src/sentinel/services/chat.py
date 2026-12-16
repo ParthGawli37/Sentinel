@@ -159,6 +159,33 @@ Commands:
   /models             model routes
   /help, /exit"""
 
+# Shown on the start screen: short /commands ("skills") for common jobs, so nobody has
+# to write a long message. Plain sentences keep working; these are shortcuts.
+SKILLS: list[tuple[str, list[tuple[str, str]]]] = [
+    ("Start", [
+        ("/login", "save a test login (password hidden)"),
+        ("/open NAME", "switch project"),
+        ("/demo", "practice site"),
+    ]),
+    ("Learn the app", [
+        ("/explore [AREA]", "map every module's workflow"),
+        ("/workflows", "what is written down"),
+        ("/suggest", "what to test next"),
+    ]),
+    ("Test", [
+        ("/qa AREA", "scenarios and test cases"),
+        ("/runall", "run all cases (one yes)"),
+        ("/auto A, B", "hands-off: learn, design, run, save"),
+        ("/recheck ID", "replay a failure without the model"),
+    ]),
+    ("Results", [
+        ("/findings", "bugs found"),
+        ("/export excel|word", "QA documents"),
+        ("/status", "recent runs"),
+        ("/summary", "project summary page"),
+    ]),
+]  # fmt: skip
+
 Kind = Literal["answer", "task", "qa", "explore", "recheck", "command", "site", "exit", "error"]
 
 ALLOWED_OPTION_COMMANDS = (
