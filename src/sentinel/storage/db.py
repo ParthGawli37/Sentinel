@@ -123,6 +123,17 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     text TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workflows (
+    module TEXT PRIMARY KEY,
+    url TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    steps TEXT NOT NULL,
+    tabs TEXT NOT NULL,
+    fields TEXT NOT NULL,
+    actions TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id TEXT NOT NULL,

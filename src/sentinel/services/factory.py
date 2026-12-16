@@ -6,6 +6,7 @@ import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from sentinel.adapters.android.adb import AdbClient
 from sentinel.adapters.api.http import HttpAdapter
@@ -31,7 +32,7 @@ from sentinel.tools.common import ScreenTracker, common_tools
 from sentinel.tools.contract import Toolkit
 from sentinel.workspace.keys import KeyringStore, KeyStore, MemoryKeyStore
 from sentinel.workspace.knowledge import KnowledgeStore
-from sentinel.workspace.logins import LoginStore
+from sentinel.workspace.logins import LoginStore, SessionCookies
 from sentinel.workspace.profiles import Project
 
 
@@ -85,7 +86,9 @@ def build_services(
     def tools(project: Project) -> Toolkit:
         knowledge = KnowledgeStore(project.db)
         screen = ScreenTracker()
-        session = BrowserSession(channel=channel, headless=headless)
+        hosts = [urlsplit(t.url).hostname or "" for t in project.profile.targets]
+        cookies = SessionCookies(keys, project.profile.name, hosts)
+        session = BrowserSession(channel=channel, headless=headless, cookies=cookies)
         specs = [
             *browser_tools(
                 session,
@@ -94,7 +97,13 @@ def build_services(
                 project.root / "uploads",
                 login=lambda: logins.get(project.profile.name),
             ),
-            *common_tools(screen, knowledge, FindingStore(project.db)),
+            *common_tools(
+                screen,
+                knowledge,
+                FindingStore(project.db),
+                workflows_file=project.root / "reports" / "workflows.md",
+                project=project.profile.name,
+            ),
             http_get_tool(HttpAdapter()),
             finish_tool(),
         ]

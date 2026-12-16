@@ -11,7 +11,7 @@ import pytest
 from sentinel.adapters.api.http import HttpAdapter
 from sentinel.core.errors import ConfigError, ProviderError
 from sentinel.history.cases import CaseStore
-from sentinel.llm import FakeLLM, LLMClient, Message, ToolSchema
+from sentinel.llm import FakeLLM, LLMClient, Message, ToolCall, ToolSchema
 from sentinel.llm.fake import call
 from sentinel.policy import EnvClass
 from sentinel.ports import (
@@ -63,7 +63,13 @@ def _chat(home: Path, llm: LLMClient) -> ChatService:
 
         return Toolkit(
             [
-                *common_tools(ScreenTracker(), KnowledgeStore(p.db), FindingStore(p.db)),
+                *common_tools(
+                    ScreenTracker(),
+                    KnowledgeStore(p.db),
+                    FindingStore(p.db),
+                    workflows_file=p.root / "reports" / "workflows.md",
+                    project=p.profile.name,
+                ),
                 http_get_tool(http),
                 finish_tool(),
             ]
@@ -526,3 +532,91 @@ def test_chat_sites_cover_the_whole_host(tmp_path: Path) -> None:
     assert store.get("hr").env_for(after) is EnvClass.STAGING
     name = chat.add_site("https://new.example.org/app/login", EnvClass.STAGING)
     assert store.get(name).env_for("https://new.example.org/home") is EnvClass.STAGING
+
+
+def test_explore_saves_each_module_and_resumes(shop: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def flow(module: str) -> ToolCall:
+        return call(
+            "save_workflow",
+            module=module,
+            url=f"{SITE}/{module.lower()}",
+            purpose=f"Manage {module.lower()}",
+            steps=[f"Open {module}", "Search", "Open a row"],
+            tabs=["List", "Add"],
+            fields=["Name"],
+            actions=["Search", "Add"],
+        )
+
+    llm = FakeLLM(
+        [
+            # round 1: two modules, then the step limit
+            "1. Open each module",
+            flow("Cart"),
+            flow("Orders"),
+            call("http_get", url=SITE + "/"),
+            # round 2 starts from the next module and finishes
+            "1. Next module",
+            flow("Users"),
+            call("finish", summary="Cart, Orders, Users documented.", passed=True),
+            # the chat model proposes another exploration, which stops without progress
+            _j(type="explore", area="admin pages", why="asked"),
+            "1. Look",
+            call("http_get", url=SITE + "/"),
+            call("http_get", url=SITE + "/"),
+            call("http_get", url=SITE + "/"),
+        ]
+    )
+    chat = _chat(shop, llm)
+    monkeypatch.setattr(ChatService, "EXPLORE_STEPS", 3)
+    session = chat.start("shop")
+    say = lambda text: chat.turn(  # noqa: E731
+        session, text, approvals=_Yes(), sink=RecordingProgressSink()
+    )
+
+    assert say("/workflows").text.startswith("No workflows yet")
+    done = say("/explore")
+    assert done.kind == "explore" and "Exploration finished. 3 module(s)" in done.text
+    assert "in 2 run(s)" in done.text and "1. Cart: Manage cart" in done.text
+    assert done.options[0].command.startswith("/qa positive and negative")
+    # The second round was told what was already documented.
+    resumed = [r for r in llm.requests if "Map how people use this app" in str(r)][-1]
+    assert "Workflows already documented" in (resumed[0].content or "")
+    assert "- Cart | https://shop.test/cart | 3 steps" in (resumed[0].content or "")
+    saved = (shop / "projects" / "shop" / "reports" / "workflows.md").read_text(encoding="utf-8")
+    assert "# Workflows of shop" in saved and "## Users" in saved and "1. Open Users" in saved
+    full = say("/workflows").text
+    assert "Daily workflow:" in full and "Tabs and sub-pages: List, Add" in full
+
+    stopped = say("explore the admin pages")
+    assert "Exploration stopped before the end. 3 module(s)" in stopped.text
+    assert stopped.options[0].command == "/explore admin pages"
+
+
+def test_session_cookies_stay_in_the_keyring_for_our_sites_only() -> None:
+    from sentinel.workspace.keys import MemoryKeyStore
+    from sentinel.workspace.logins import LoginStore, SessionCookies
+
+    keys = MemoryKeyStore()
+    jar = SessionCookies(keys, "hr", ["www.hr.example.test"])
+    assert jar.load() == []
+    jar.save(
+        [
+            {"name": "sid", "value": "a1", "domain": "hr.example.test", "path": "/", "x": 1},
+            {"name": "ad", "value": "b2", "domain": ".tracker.test", "path": "/"},
+        ]
+    )
+    assert jar.load() == [{"name": "sid", "value": "a1", "domain": "hr.example.test", "path": "/"}]
+    jar.save([{"name": "big", "value": "x" * 3000, "domain": "hr.example.test"}])
+    assert jar.load()[0]["name"] == "sid"  # too big for the keyring: the old one stays
+    jar.save([])
+    assert jar.load() == []
+    keys.set("cookies:hr", "not json")
+    assert jar.load() == []
+    keys.set("cookies:hr", '{"a": 1}')
+    assert jar.load() == []
+    keys.set("cookies:hr", '[{"name": "sid"}, 3]')
+    assert jar.load() == [{"name": "sid"}]
+    LoginStore(keys).set("hr", "someone", "fake-pass")
+    LoginStore(keys).delete("hr")  # /logout also ends the saved browser session
+    assert keys.get("cookies:hr") is None
+    jar.clear()

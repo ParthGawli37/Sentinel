@@ -10,9 +10,11 @@ from __future__ import annotations
 import contextlib
 import sys
 from pathlib import Path
+from typing import Any, Protocol
 
 from playwright.sync_api import (
     Browser,
+    BrowserContext,
     ConsoleMessage,
     Dialog,
     Page,
@@ -163,12 +165,30 @@ def _navigating(exc: Exception) -> bool:
     return "context was destroyed" in msg or "navigat" in msg or "target closed" in msg
 
 
-class BrowserSession:
-    """Lazily starts one browser and page; must be used from a single thread."""
+class CookieJar(Protocol):
+    """Keeps the site's session cookies between runs (the OS keyring in the app)."""
 
-    def __init__(self, *, channel: str | None = None, headless: bool = True) -> None:
+    def load(self) -> list[dict[str, Any]]: ...
+    def save(self, cookies: list[dict[str, Any]]) -> None: ...
+
+
+class BrowserSession:
+    """Lazily starts one browser and page; must be used from a single thread.
+
+    With a ``cookies`` jar the site's cookies are put back when the browser starts and
+    saved when it closes, so a login lasts from one run to the next."""
+
+    def __init__(
+        self,
+        *,
+        channel: str | None = None,
+        headless: bool = True,
+        cookies: CookieJar | None = None,
+    ) -> None:
         self.channel = channel or default_channel()
         self.headless = headless
+        self._cookies = cookies
+        self._context: BrowserContext | None = None
         self._pw: Playwright | None = None
         self._browser: Browser | None = None
         self._page: Page | None = None
@@ -188,6 +208,10 @@ class BrowserSession:
             self._pw = sync_playwright().start()
             self._browser = _launch(self._pw, self.channel, self.headless)
             context = self._browser.new_context(viewport={"width": 1280, "height": 800})
+            if self._cookies is not None:
+                with contextlib.suppress(PlaywrightError, ValueError, TypeError):
+                    context.add_cookies(self._cookies.load())  # type: ignore[arg-type]
+            self._context = context
             page = context.new_page()
             page.on("console", self._on_console)
             page.on("pageerror", lambda e: self._console.append(str(e)))
@@ -240,18 +264,24 @@ class BrowserSession:
 
     def _read_page(self, page: Page) -> tuple[list[dict[str, str]], str]:
         """Tag elements and read the text. A click that starts a navigation can destroy
-        the page mid-read: wait for the new page and read again."""
-        for attempt in range(3):
+        the page mid-read: wait for the new page and read again. Pages drawn by script
+        (single-page apps) can be empty for a moment after loading: wait for them."""
+        raw: list[dict[str, str]] = []
+        text = ""
+        for attempt in range(6):
             try:
                 page.wait_for_load_state("domcontentloaded")
-                raw: list[dict[str, str]] = page.evaluate(_TAG_ELEMENTS_JS)
+                raw = page.evaluate(_TAG_ELEMENTS_JS)
                 text = page.inner_text("body") if page.query_selector("body") else ""
-                return raw, text
             except PlaywrightError as exc:
-                if attempt == 2 or not _navigating(exc):
+                if attempt >= 2 or not _navigating(exc):
                     raise
                 page.wait_for_timeout(500)
-        raise AssertionError("unreachable")  # pragma: no cover
+                continue
+            if raw or attempt >= 5:
+                break
+            page.wait_for_timeout(500)
+        return raw, text
 
     def goto(self, url: str) -> PageState:
         page = self._ensure()
@@ -380,6 +410,10 @@ class BrowserSession:
         return self._ensure().screenshot(full_page=full_page, type="png")
 
     def close(self) -> None:
+        if self._cookies is not None and self._context is not None:
+            with contextlib.suppress(PlaywrightError):
+                self._cookies.save([dict(c) for c in self._context.cookies()])
+        self._context = None
         if self._browser is not None:
             self._browser.close()
         if self._pw is not None:

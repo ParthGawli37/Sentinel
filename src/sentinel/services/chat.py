@@ -45,7 +45,9 @@ from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.logins import LoginStore
 from sentinel.workspace.profiles import Project, ProjectProfile, ProjectStore, Target
 
-SYSTEM_PROMPT = """You are Sentinel, a QA assistant in a terminal chat about one project.
+SYSTEM_PROMPT = """You are Sentinel, a senior QA engineer (10 years of experience) in a terminal
+chat about one project. Think like a QA lead: workflows first, then positive and
+negative scenarios, risks and edge cases.
 Answer only from the records below and the conversation. If the records do not say,
 say you do not know and suggest a command or task that would find out. Keep answers
 short and plain. Quote IDs (task_..., fd_..., TC-..) exactly.
@@ -56,13 +58,17 @@ Reply with ONE JSON object and nothing else:
   something to test or check in the app. Write a complete, step-by-step instruction.
 - {{"type": "qa", "area": "...", "why": "..."}} when they ask for test cases or a full
   QA pass of an area.
+- {{"type": "explore", "area": "...", "why": "..."}} when they ask to explore the app,
+  its navigation or modules, or to learn and list the users' workflows. It saves each
+  module's workflow as it goes and resumes where an earlier run stopped.
 - {{"type": "recheck", "finding": "fd_...", "why": "..."}} to re-check a finding.
 Nothing runs until the person confirms, so propose freely.
 
 "options" are 2 to 4 next steps you suggest, best first:
 {{"label": "short text", "command": "/run ...", "recommended": true}}. Allowed commands:
-/run INSTRUCTION, /qa AREA, /recheck FINDING_ID, /findings, /cases, /status, /report,
-/summary, /runall, /export excel, /export word. Mark only your best option recommended.
+/run INSTRUCTION, /qa AREA, /explore AREA, /workflows, /recheck FINDING_ID, /findings,
+/cases, /status, /report, /summary, /runall, /export excel, /export word.
+Mark only your best option recommended.
 
 Project: {project}
 Targets:
@@ -86,6 +92,18 @@ Steps of the latest run:
 
 What Sentinel knows about the app:
 {knowledge}"""
+
+EXPLORE_PROMPT = """Map how people use this app: {area}.
+Work module by module through the main navigation (menu, sidebar, top bar):
+1. Open the module by clicking its link. Look at its main page, then open each of its
+   tabs or sub-pages once. Do not save or delete anything.
+2. As soon as one module is explored, call `save_workflow` for it: its page, what users
+   do there every day, the workflow steps, tabs, fields and buttons. Then go on to the
+   next module. Never explore a module that is already in "Workflows already
+   documented"; start with the first one that is not.
+3. When every module of the navigation has a saved workflow, call `finish` with the
+   list of modules (passed = true).
+The browser keeps the login from earlier runs; log in only if a login form is shown."""
 
 SCOUT_PROMPT = """First look at {url} (read-only).
 Open the page and read it. You may open links to other pages of the same site, but do
@@ -126,16 +144,20 @@ Commands:
   /runcases           run approved test cases
   /run TEXT           run a task now
   /qa AREA            plan scenarios and write test cases for an area
+  /explore [AREA]     map every module's workflow (saved as it goes; resumes)
+  /workflows          the workflows written down so far
   /recheck ID         replay a finding's run without the model
   /schedule MIN TEXT  run TEXT every MIN minutes (needs `sentinel watch`)
   /suggest            ask Sentinel what to test next
   /models             model routes
   /help, /exit"""
 
-Kind = Literal["answer", "task", "qa", "recheck", "command", "site", "exit", "error"]
+Kind = Literal["answer", "task", "qa", "explore", "recheck", "command", "site", "exit", "error"]
 
 ALLOWED_OPTION_COMMANDS = (
     "/run ",
+    "/explore ",
+    "/workflows ",
     "/qa ",
     "/recheck ",
     "/findings ",
@@ -171,7 +193,7 @@ class ChatOption(BaseModel):
 
 
 class Intent(BaseModel):
-    type: Literal["answer", "task", "qa", "recheck"]
+    type: Literal["answer", "task", "qa", "explore", "recheck"]
     text: str = ""
     instruction: str = ""
     area: str = ""
@@ -453,6 +475,7 @@ class ChatService:
         what = {
             "task": ("run this task", intent.instruction),
             "qa": ("plan scenarios and write test cases for", intent.area),
+            "explore": ("explore and write down the workflows of", intent.area),
             "recheck": ("re-check this finding without the model", intent.finding),
         }[intent.type]
         if not what[1].strip():
@@ -475,6 +498,8 @@ class ChatService:
             return self._run_task(session, intent.instruction, approvals, sink, grants, cancel)
         if intent.type == "qa":
             return self._run_qa(session, intent.area, approvals, sink, grants, cancel)
+        if intent.type == "explore":
+            return self._explore(session, intent.area, approvals, sink, grants, cancel)
         return self._recheck(session, intent.finding, approvals, sink, grants)
 
     # -- sites ---------------------------------------------------------------------
@@ -678,6 +703,7 @@ class ChatService:
             sink=sink,
             grants=self._qa.run_grants(session.project, grants),
             cancel=cancel,
+            max_steps=self.TASK_STEPS,
         )
         verdict = {True: "passed", False: "failed", None: r.status.value}[r.passed]
         found = self._findings.list(session.project, r.task_id)
@@ -718,7 +744,13 @@ class ChatService:
     ) -> ChatReply:
         """Plan scenarios and write cases; running them is a separate, single choice."""
         design = self._qa.design(
-            session.project, area, approvals=approvals, sink=sink, grants=grants, cancel=cancel
+            session.project,
+            area,
+            approvals=approvals,
+            sink=sink,
+            grants=grants,
+            cancel=cancel,
+            max_steps=self.QA_STEPS,
         )
         if not design.cases:
             return ChatReply(
@@ -752,6 +784,76 @@ class ChatService:
                 ChatOption(label="Show the steps of every case", command="/cases"),
             ],
         )
+
+    TASK_STEPS = 40  # a chat task; the CLI `run` keeps its own default
+    QA_STEPS = 60  # writing cases for a whole app takes many save_test_case calls
+    EXPLORE_ROUNDS = 6
+    EXPLORE_STEPS = 40
+
+    def _explore(
+        self,
+        session: ChatSession,
+        area: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """Map the app module by module. Each module's workflow is saved the moment it
+        is explored, so a run that hits its step limit leaves the list so far, and the
+        next round starts from the first module without one. Rounds go on by themselves
+        while they still add workflows."""
+        area = area or "every module in the main navigation"
+
+        def count() -> int:
+            return self._with(session.project, lambda p: len(KnowledgeStore(p.db).workflows()))
+
+        finished = False
+        rounds = 0
+        last = None
+        while rounds < self.EXPLORE_ROUNDS and not (cancel and cancel.cancelled):
+            rounds += 1
+            before = count()
+            last = self._tasks.run(
+                session.project,
+                EXPLORE_PROMPT.format(area=area),
+                approvals=approvals,
+                sink=sink,
+                grants=self._qa.run_grants(session.project, grants),
+                cancel=cancel,
+                max_steps=self.EXPLORE_STEPS,
+                report=False,
+            )
+            if last.passed is not None:
+                finished = True
+                break
+            if count() == before:
+                break  # stopped without adding anything: no point going round again
+        flows = self._with(session.project, lambda p: KnowledgeStore(p.db).workflows())
+        path = self._with(session.project, lambda p: p.root / "reports" / "workflows.md")
+        lines = [
+            ("Exploration finished." if finished else "Exploration stopped before the end.")
+            + f" {len(flows)} module(s) documented in {rounds} run(s):"
+        ]
+        lines += [f"  {i}. {f.module}: {f.purpose or f.url}" for i, f in enumerate(flows, 1)]
+        if flows:
+            lines.append(f"Workflows file: {path}")
+        if last is not None and not finished:
+            lines.append(f"Last run: {last.summary}")
+        scenarios = ChatOption(
+            label="Write positive and negative test cases for every documented page",
+            command="/qa positive and negative scenarios for each documented workflow, "
+            "one scenario group per module",
+            recommended=finished and bool(flows),
+        )
+        go_on = ChatOption(
+            label="Continue exploring from the next module",
+            command=f"/explore {area}",
+            recommended=not (finished and flows),
+        )
+        options = [scenarios, go_on] if finished and flows else [go_on, scenarios]
+        options.append(ChatOption(label="Show every workflow in full", command="/workflows"))
+        return ChatReply(kind="explore", ran=True, text="\n".join(lines), options=options)
 
     def _recheck(
         self,
@@ -897,6 +999,13 @@ class ChatService:
                 return self._run_task(session, need("INSTRUCTION"), approvals, sink, grants, cancel)
             case "qa":
                 return self._run_qa(session, need("AREA"), approvals, sink, grants, cancel)
+            case "explore":
+                return self._explore(session, arg, approvals, sink, grants, cancel)
+            case "workflows":
+                flows = self._with(project, lambda p: KnowledgeStore(p.db).workflows())
+                if not flows:
+                    return done("No workflows yet. Try /explore.")
+                return done("\n\n".join(f.markdown() for f in flows))
             case "recheck":
                 return self._recheck(session, need("FINDING_ID"), approvals, sink, grants)
             case _:
@@ -962,7 +1071,17 @@ def parse_intent(raw: str) -> Intent:
     if match:
         with contextlib.suppress(ValueError, ValidationError):
             intent = Intent.model_validate(json.loads(match.group(0)))
-    bare_ok = ("/findings", "/cases", "/status", "/report", "/summary", "/runcases", "/runall")
+    bare_ok = (
+        "/findings",
+        "/cases",
+        "/status",
+        "/report",
+        "/summary",
+        "/runcases",
+        "/runall",
+        "/explore",
+        "/workflows",
+    )
     options = [
         o
         for o in intent.options

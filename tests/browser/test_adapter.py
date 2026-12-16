@@ -40,3 +40,23 @@ def test_wrong_password_shows_undefined_and_login_works(session: BrowserSession,
     s = session.click(next(e.id for e in s.elements if e.type == "submit"))
     s = session.read()
     assert "logged in as demo@example.com" in s.text
+
+
+def test_cookies_last_from_one_browser_to_the_next(channel: str, site: str) -> None:
+    from urllib.parse import urlsplit
+
+    from sentinel.workspace.keys import MemoryKeyStore
+    from sentinel.workspace.logins import SessionCookies
+
+    jar = SessionCookies(MemoryKeyStore(), "demo", [urlsplit(site).hostname or ""])
+    first = BrowserSession(channel=channel, cookies=jar)
+    first.goto(site + "/index.html")
+    first._ensure().evaluate("document.cookie = 'sid=abc123; path=/'")  # type: ignore[attr-defined]
+    first.close()
+    assert jar.load()[0]["name"] == "sid"
+    second = BrowserSession(channel=channel, cookies=jar)
+    try:
+        second.goto(site + "/index.html")
+        assert "sid=abc123" in second._ensure().evaluate("document.cookie")  # type: ignore[attr-defined]
+    finally:
+        second.close()

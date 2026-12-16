@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 from pydantic import BaseModel, Field
 
 from sentinel.policy.engine import Permission
 from sentinel.reporting.findings import FindingStore, Severity
 from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
-from sentinel.workspace.knowledge import KnowledgeStore
+from sentinel.workspace.knowledge import KnowledgeStore, Workflow
 
 
 @dataclass
@@ -36,9 +37,32 @@ class NoteArgs(BaseModel):
     text: str = Field(description="A fact about this app worth remembering for next time.")
 
 
+class WorkflowArgs(BaseModel):
+    module: str = Field(description="Module or page name as the navigation shows it.")
+    url: str = Field(default="", description="URL of the module's main page.")
+    purpose: str = Field(default="", description="What users do here in their daily work.")
+    steps: list[str] = Field(
+        default_factory=list[str],
+        description="The everyday workflow, step by step (open X, fill Y, click Z, see W).",
+    )
+    tabs: list[str] = Field(default_factory=list[str], description="Tabs and sub-pages.")
+    fields: list[str] = Field(
+        default_factory=list[str], description="Form fields, filters and table columns."
+    )
+    actions: list[str] = Field(default_factory=list[str], description="Buttons and actions.")
+
+
 def common_tools(
-    screen: ScreenTracker, knowledge: KnowledgeStore, findings: FindingStore
+    screen: ScreenTracker,
+    knowledge: KnowledgeStore,
+    findings: FindingStore,
+    *,
+    workflows_file: Path | None = None,
+    project: str = "",
 ) -> list[ToolSpec]:
+    """``workflows_file`` is rewritten after every ``save_workflow`` so a stopped run
+    still leaves the list so far on disk."""
+
     def record(a: FindingArgs, ctx: ToolContext) -> ToolOutput:
         where, artifacts = "", []
         if screen.capture is not None:
@@ -68,7 +92,28 @@ def common_tools(
         knowledge.add_note(a.text, source="agent")
         return ToolOutput(observation="Noted for future runs.")
 
+    def save_workflow(a: WorkflowArgs, ctx: ToolContext) -> ToolOutput:
+        flow = knowledge.save_workflow(Workflow(**a.model_dump(), task_id=ctx.task_id))
+        if workflows_file is not None:
+            workflows_file.parent.mkdir(parents=True, exist_ok=True)
+            workflows_file.write_text(knowledge.workflows_markdown(project), encoding="utf-8")
+        done = [f.module for f in knowledge.workflows()]
+        return ToolOutput(
+            observation=f"Workflow of {flow.module} saved. Documented so far: "
+            f"{', '.join(done)}. Go on with the next module."
+        )
+
     return [
+        ToolSpec(
+            "save_workflow",
+            "Write down one module's workflow as soon as you have explored it: its page, "
+            "what users do there, the steps, tabs, fields and buttons. Saved at once, so "
+            "nothing is lost if the run stops.",
+            WorkflowArgs,
+            Permission.OBSERVE,
+            lambda _a: "sentinel:knowledge",
+            save_workflow,
+        ),
         ToolSpec(
             "record_finding",
             "Record a bug or problem you observed, citing evidence IDs. A screenshot of the "
