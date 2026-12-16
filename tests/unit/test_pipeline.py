@@ -159,3 +159,24 @@ def test_browser_login_is_offered_only_with_a_saved_login(tmp_path: Path) -> Non
     assert "browser_login" in names(lambda: SiteLogin(username="u", password="p"))  # noqa: S106
     assert _navigating(Exception("Execution context was destroyed, most likely navigation"))
     assert not _navigating(Exception("Timeout 10000ms exceeded"))
+
+
+def test_tool_arguments_sent_as_one_string_are_accepted() -> None:
+    from sentinel.tools.common import FindingArgs, WorkflowArgs
+
+    f = FindingArgs.model_validate(
+        {
+            "title": "t",
+            "severity": "high",
+            "description": "d",
+            "expected": "e",
+            "actual": "a",
+            "evidence_ids": '["ev_0bf392b41a04", ev_3fa2981182a5]',
+        }
+    )
+    assert f.evidence_ids == ["ev_0bf392b41a04", "ev_3fa2981182a5"]
+    w = WorkflowArgs.model_validate(
+        {"module": "PIM", "steps": "1. Open PIM\n2. Search", "tabs": "List, Add", "fields": '["A"]'}
+    )
+    assert w.steps == ["Open PIM", "Search"] and w.tabs == ["List", "Add"] and w.fields == ["A"]
+    assert WorkflowArgs.model_validate({"module": "X", "actions": "[broken"}).actions == ["[broken"]

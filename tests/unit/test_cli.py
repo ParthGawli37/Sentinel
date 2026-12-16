@@ -326,3 +326,13 @@ def test_logo_face_beside_the_word_or_above_it(monkeypatch: pytest.MonkeyPatch) 
         lines = out.export_text().splitlines()
         assert len(lines) == (10 if beside else 15)
         assert "▄▄▄▄▀▀▀▄▄▄▄" in lines[4] and (("██████" in lines[2]) is beside)
+
+
+def test_several_picks_in_one_line() -> None:
+    picks = cli._picks  # type: ignore[attr-defined]
+    assert picks("2 then 1", 3) == [2, 1]
+    assert picks("1, 3", 3) == [1, 3]
+    assert picks("2 and 1", 2) == [2, 1]
+    assert picks("2", 3) == [2]
+    assert picks("4", 3) == [] and picks("2 then 9", 3) == []
+    assert picks("run 2", 3) == []

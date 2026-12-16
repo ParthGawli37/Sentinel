@@ -107,6 +107,10 @@ class UnknownElementError(Exception):
     """The agent named an element ID that is not on the current page."""
 
 
+class PageLoadError(Exception):
+    """An address did not load (an HTTP error with no page, or a network error)."""
+
+
 def is_noise(url: str) -> bool:
     """Requests whose failure says nothing about the app (browsers ask for these)."""
     path = url.split("?", 1)[0].lower()
@@ -212,13 +216,16 @@ class BrowserSession:
                 with contextlib.suppress(PlaywrightError, ValueError, TypeError):
                     context.add_cookies(self._cookies.load())  # type: ignore[arg-type]
             self._context = context
-            page = context.new_page()
-            page.on("console", self._on_console)
-            page.on("pageerror", lambda e: self._console.append(str(e)))
-            page.on("response", self._on_response)
-            page.on("dialog", self._on_dialog)
-            self._page = page
+            self._page = self._new_page(context)
         return self._page
+
+    def _new_page(self, context: BrowserContext) -> Page:
+        page = context.new_page()
+        page.on("console", self._on_console)
+        page.on("pageerror", lambda e: self._console.append(str(e)))
+        page.on("response", self._on_response)
+        page.on("dialog", self._on_dialog)
+        return page
 
     def _on_console(self, msg: ConsoleMessage) -> None:
         if (
@@ -285,7 +292,28 @@ class BrowserSession:
 
     def goto(self, url: str) -> PageState:
         page = self._ensure()
-        resp = page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+        try:
+            resp = page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+        except PlaywrightError as exc:
+            reason = next((w for w in str(exc).split() if w.startswith("net::")), "")
+            if not reason:
+                raise
+            # Leave the browser's own error page, so the next step starts on a real one.
+            # The browser now shows its own error page (and page.url may not even say
+            # so). Open the page the agent last saw in a fresh tab and close this one.
+            back = self._last.url if self._last is not None else ""
+            if back.startswith(("http://", "https://")) and self._context is not None:
+                fresh = self._new_page(self._context)
+                with contextlib.suppress(PlaywrightError):
+                    fresh.goto(back, wait_until="domcontentloaded", timeout=30_000)
+                with contextlib.suppress(PlaywrightError):
+                    page.close()
+                self._page = page = fresh
+            raise PageLoadError(
+                f"{url} did not load ({reason.removeprefix('net::')}): the address is wrong "
+                "or the page does not exist. Use the links on the page instead of guessing "
+                f"addresses. Now on: {page.url or 'a blank page'}."
+            ) from exc
         # Let images and scripts finish so their errors are caught; don't hang on slow ads.
         with contextlib.suppress(PlaywrightError):
             page.wait_for_load_state("load", timeout=5_000)

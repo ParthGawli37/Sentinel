@@ -620,3 +620,42 @@ def test_session_cookies_stay_in_the_keyring_for_our_sites_only() -> None:
     LoginStore(keys).delete("hr")  # /logout also ends the saved browser session
     assert keys.get("cookies:hr") is None
     jar.clear()
+
+
+def test_asking_for_an_excel_or_word_file_exports_the_cases(shop: Path) -> None:
+    from docx import Document
+    from openpyxl import load_workbook
+
+    from sentinel.history.cases import Priority
+    from sentinel.services.chat import export_format
+    from sentinel.workspace import ProjectStore
+
+    assert export_format("i need execl file where you saved TS and TC") == ""  # typo: no file word
+    assert export_format("i need excel file where you saved TS and TC") == "excel"
+    assert export_format("export as Excel sheet") == "excel"
+    assert export_format("save them in a word document") == "word"
+    assert export_format("what is in the sheet?") == ""
+    assert export_format("/export word") == ""
+
+    project = ProjectStore(shop).open("shop")
+    store = CaseStore(project.db)
+    for scenario, title in (("Cart", "Add item"), ("Cart", "Empty cart"), ("Login", "Bad pass")):
+        store.add(title=title, area="shop", priority=Priority.HIGH, steps=["a", "b"],
+                  expected="ok", scenario=scenario)  # fmt: skip
+    project.close()
+
+    chat = _chat(shop, FakeLLM([]))  # no model call: the file is made directly
+    session = chat.start("shop")
+    say = lambda text: chat.turn(  # noqa: E731
+        session, text, approvals=_Yes(), sink=RecordingProgressSink()
+    )
+    excel = say("i need an excel file where you saved test scenario TS and test cases TC")
+    assert excel.kind == "command" and "2 test scenarios (TS) and 3 test cases (TC)" in excel.text
+    wb = load_workbook(excel.text.split(": ", 1)[1])
+    assert wb.sheetnames == ["Test scenarios", "Test cases"]
+    assert [c.value for c in wb["Test scenarios"]["A"]][1:] == ["TS-01", "TS-02"]
+    assert wb["Test scenarios"]["D2"].value == "TC-01, TC-02"
+    assert [c.value for c in wb["Test cases"]["B"]][1:] == ["TS-01", "TS-01", "TS-02"]
+    word = say("save them as a word document please")
+    doc = Document(word.text.split(": ", 1)[1])
+    assert any(p.text == "TS-02  Login" for p in doc.paragraphs)

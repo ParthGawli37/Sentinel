@@ -46,16 +46,18 @@ from sentinel.workspace.profiles import Project, ProjectStore
 
 DESIGN_PROMPT = """QA design for this area: {area}
 
-1. Explore just enough to understand the area: open its pages, read forms and
-   messages. You may log in with test accounts the site shows. Do not submit real data,
-   and do not run full test flows now. Use `remember` for facts that help later.
-2. Plan the test scenarios first: the user goals and risks in this area, for example
-   "Login", "Checkout form validation", "Cart totals".
+1. Understand the area. If "Workflows already documented" covers it, work from those
+   notes and open a page only to check a detail; do not explore it again. Otherwise
+   open its pages and read forms and messages. You may log in with test accounts the
+   site shows. Do not submit real data, and do not run full test flows now.
+2. Plan the test scenarios first: the user goals and risks, one scenario per module or
+   page and goal, for example "Login", "PIM - Add employee", "Leave - Apply".
 3. Save between 3 and {max_cases} test cases with `save_test_case`, each with its
-   `scenario`: the main happy path, validation and negative cases, edge cases, and
-   anything that already looks broken. Write each step so a person could follow it:
-   page, field label, exact value. Give `steps` as a list.
-4. Do not execute the cases now. If you see an obvious bug while exploring, record it.
+   `scenario`. Cover every module or page in the area: for each one at least one
+   positive case (the happy path) and one negative case (validation, wrong or missing
+   input, no permission), then edge cases. Write each step so a person could follow
+   it: page, field label, exact value. Give `steps` as a list.
+4. Do not execute the cases now. If you see an obvious bug, record it.
 5. Call `finish` with the scenarios you planned, one per line."""
 
 EXECUTE_SUFFIX = """

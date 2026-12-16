@@ -60,3 +60,22 @@ def test_cookies_last_from_one_browser_to_the_next(channel: str, site: str) -> N
         assert "sid=abc123" in second._ensure().evaluate("document.cookie")  # type: ignore[attr-defined]
     finally:
         second.close()
+
+
+def test_an_address_that_does_not_load_leaves_the_browser_on_the_last_page(
+    session: BrowserSession, site: str
+) -> None:
+    import socket
+
+    import pytest
+
+    from sentinel.adapters.browser.playwright_adapter import PageLoadError
+
+    with socket.socket() as sock:  # a port nothing listens on
+        sock.bind(("127.0.0.1", 0))
+        closed = sock.getsockname()[1]
+    session.goto(site + "/index.html")
+    with pytest.raises(PageLoadError, match=r"did not load .*Use the links on the page"):
+        session.goto(f"http://127.0.0.1:{closed}/nothing-here")
+    assert session.current_url.startswith(site)
+    assert session.read().title == "Bluebird Shop - Home"

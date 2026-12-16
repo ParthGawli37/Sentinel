@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from sentinel.policy.engine import Permission
 from sentinel.reporting.findings import FindingStore, Severity
@@ -32,6 +34,14 @@ class FindingArgs(BaseModel):
         description="Evidence IDs (from earlier observations) that show the problem.",
     )
 
+    @field_validator("evidence_ids", mode="before")
+    @classmethod
+    def _ids(cls, value: object) -> object:
+        """Models sometimes send the list as one string ('["ev_1", ev_2]'): take the IDs."""
+        if isinstance(value, str):
+            return re.findall(r"ev_[0-9a-f]+", value)
+        return value
+
 
 class NoteArgs(BaseModel):
     text: str = Field(description="A fact about this app worth remembering for next time.")
@@ -50,6 +60,21 @@ class WorkflowArgs(BaseModel):
         default_factory=list[str], description="Form fields, filters and table columns."
     )
     actions: list[str] = Field(default_factory=list[str], description="Buttons and actions.")
+
+    @field_validator("steps", "tabs", "fields", "actions", mode="before")
+    @classmethod
+    def _lists(cls, value: object) -> object:
+        """A list sent as one string: split it into lines (or commas when one line)."""
+        if isinstance(value, str):
+            text = value.strip()
+            if text.startswith("["):
+                try:
+                    return json.loads(text)
+                except ValueError:
+                    pass
+            parts = text.splitlines() if "\n" in text else text.split(",")
+            return [re.sub(r"^\s*(\d+[.)]|[-*•])\s*", "", p).strip() for p in parts if p.strip()]
+        return value
 
 
 def common_tools(

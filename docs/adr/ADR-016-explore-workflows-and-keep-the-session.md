@@ -31,3 +31,18 @@ with a fresh login, wasted steps re-reading pages, and kept nothing from a stopp
 
 A stopped exploration loses nothing. Session cookies are secrets and stay in the
 keyring, never in files, prompts or reports.
+
+## Update (2026-12-16, after the first full /explore run)
+
+- Asking in words for an Excel or Word file of the test cases runs `/export` directly
+  (no agent task). Exports carry scenario IDs: Excel has a "Test scenarios" sheet
+  (TS ID, scenario, case IDs) before "Test cases" (TC ID, TS ID, ...); Word headings
+  start with the TS ID.
+- QA design works from documented workflows instead of exploring again, and covers every
+  module with at least one positive and one negative case (chat: up to 45 cases, 80 steps).
+- Several numbered picks in one line ("2 then 1", "1, 3") run in that order.
+- An address that does not load raises a clear error and the last page is reopened in a
+  fresh tab, so the agent is not left on the browser's error page.
+- A call repeated 3 times within 12 steps gets a loop note telling the agent to change
+  approach or finish.
+- List arguments sent as one string (evidence IDs, workflow steps) are accepted.

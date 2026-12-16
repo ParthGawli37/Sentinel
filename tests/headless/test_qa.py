@@ -171,8 +171,11 @@ def test_design_approve_run_recheck_report(shop: Path) -> None:
     html = Path(result.report).read_text(encoding="utf-8")
     assert "TC-02" in html and "reproduced" in html and "50%" in html  # 1 of 2 decided
     wb = load_workbook(result.excel)
-    assert wb.sheetnames[0] == "Test cases" and wb.sheetnames[1].startswith("Results")
-    assert wb["Test cases"]["B2"].value == "Home page loads"
+    assert wb.sheetnames[:2] == ["Test scenarios", "Test cases"]
+    assert wb.sheetnames[2].startswith("Results")
+    assert wb["Test scenarios"]["A2"].value == "TS-01"
+    assert wb["Test cases"]["B2"].value == "TS-01"
+    assert wb["Test cases"]["D2"].value == "Home page loads"
 
     assert qa.batches("shop") == [result.batch]
     again = qa.report("shop")

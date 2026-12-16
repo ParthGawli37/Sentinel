@@ -63,6 +63,8 @@ Reply with ONE JSON object and nothing else:
   module's workflow as it goes and resumes where an earlier run stopped.
 - {{"type": "recheck", "finding": "fd_...", "why": "..."}} to re-check a finding.
 Nothing runs until the person confirms, so propose freely.
+Sentinel itself saves test scenarios (TS) and test cases (TC) as Excel or Word files:
+for that, offer /export excel or /export word; never make a task to export.
 
 "options" are 2 to 4 next steps you suggest, best first:
 {{"label": "short text", "command": "/run ...", "recommended": true}}. Allowed commands:
@@ -176,6 +178,18 @@ _SITE_WORDS = (
     (EnvClass.PRODUCTION, re.compile(r"\b(live|prod(uction)?|real users)\b", re.I)),
     (EnvClass.STAGING, re.compile(r"\b(test|testing|staging|stage|qa|dev|uat)\b", re.I)),
 )
+_EXPORT_FILE = re.compile(r"\b(excel|xlsx|xls|spreadsheet|sheet|csv|word|docx|doc)\b", re.I)
+_EXPORT_VERB = re.compile(r"\b(export|save|download|file|give|need|want|send|make|create)\b", re.I)
+
+
+def export_format(text: str) -> str:
+    """ "excel" or "word" when the person asks for the test cases as a file, else ""."""
+    kind = _EXPORT_FILE.search(text)
+    if not kind or not _EXPORT_VERB.search(text) or text.startswith("/"):
+        return ""
+    return "word" if kind.group(1).lower() in ("word", "docx", "doc") else "excel"
+
+
 _URL = re.compile(r"^(?:url\s*[:=]?\s*)?(https?://\S+)$", re.IGNORECASE)
 _JSON = re.compile(r"\{.*\}", re.DOTALL)
 _LOCAL_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "::1")  # noqa: S104 - a name, not a bind
@@ -419,6 +433,9 @@ class ChatService:
                     text="First paste the URL of the site to test, or pick one:",
                     options=self.welcome(session).options,
                 )
+            elif fmt := export_format(text):
+                # Sentinel writes the file itself; never hand this to the agent.
+                reply = self._command(session, f"/export {fmt}", approvals, sink, grants, cancel)
             else:
                 reply = self._ask(session, text, approvals, sink, grants, cancel)
         except SentinelError as exc:
@@ -751,6 +768,7 @@ class ChatService:
             grants=grants,
             cancel=cancel,
             max_steps=self.QA_STEPS,
+            max_cases=self.QA_CASES,
         )
         if not design.cases:
             return ChatReply(
@@ -786,7 +804,8 @@ class ChatService:
         )
 
     TASK_STEPS = 40  # a chat task; the CLI `run` keeps its own default
-    QA_STEPS = 60  # writing cases for a whole app takes many save_test_case calls
+    QA_STEPS = 80  # writing cases for a whole app takes many save_test_case calls
+    QA_CASES = 45
     EXPLORE_ROUNDS = 6
     EXPLORE_STEPS = 40
 
@@ -966,8 +985,11 @@ class ChatService:
                 return self._next(session, sink, _qa_reply(run))
             case "export":
                 path = self._qa.export_cases(project, arg or "excel")
+                cases = self._qa.cases(project)
+                scenarios = {c.scenario or c.area or "General" for c in cases}
                 return done(
-                    f"Saved: {path}",
+                    f"Saved {len(scenarios)} test scenarios (TS) and {len(cases)} test cases "
+                    f"(TC): {path}",
                     [
                         ChatOption(label="Run all cases now", command="/runall", recommended=True),
                         ChatOption(label="Save the other format", command="/export "

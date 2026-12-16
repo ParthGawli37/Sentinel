@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Callable
 from datetime import datetime
@@ -1010,6 +1011,18 @@ def _show_reply(reply: ChatReply) -> list[ChatOption]:
     return reply.options
 
 
+_PICKS = re.compile(r"^\d+(?:\s*(?:,|;|&|\+|then|and|\s)\s*\d+)*$", re.IGNORECASE)
+
+
+def _picks(text: str, count: int) -> list[int]:
+    """Option numbers typed as "2", "2 then 1", "1, 3" or "2 and 1", in order. Empty
+    when the text is something else or a number is not on the list."""
+    if not _PICKS.match(text.strip()):
+        return []
+    numbers = [int(n) for n in re.findall(r"\d+", text)]
+    return numbers if all(1 <= n <= count for n in numbers) else []
+
+
 def _login(services: Services, project: str, *, forget: bool) -> None:
     """Ask for a test login here, so the password never goes through the chat."""
     if not project:
@@ -1069,22 +1082,23 @@ def _chat_loop(
                 return
             if not text:
                 continue
-            if text.isdigit() and 1 <= int(text) <= len(options):
-                picked = options[int(text) - 1]
-                console.print(f"[dim]-> {picked.label}[/]")
-                text = picked.command
-            if text.lower() in ("/login", "/logout"):
-                _login(services, session.project, forget=text.lower() == "/logout")
-                continue
-            reply = _background(
-                lambda cancel, text=text: services.chat.turn(
-                    session, text, approvals=approvals, sink=sink, grants=allow, cancel=cancel
+            picks = _picks(text, len(options))
+            commands = [options[n - 1].command for n in picks] if picks else [text]
+            for n in picks:
+                console.print(f"[dim]-> {options[n - 1].label}[/]")
+            for command in commands:
+                if command.lower() in ("/login", "/logout"):
+                    _login(services, session.project, forget=command.lower() == "/logout")
+                    continue
+                reply = _background(
+                    lambda cancel, text=command: services.chat.turn(
+                        session, text, approvals=approvals, sink=sink, grants=allow, cancel=cancel
+                    )
                 )
-            )
-            if reply.kind == "exit":
-                console.print(reply.text)
-                return
-            options = _show_reply(reply)
+                if reply.kind == "exit":
+                    console.print(reply.text)
+                    return
+                options = _show_reply(reply)
     finally:
         services.chat.stop_demo()
 

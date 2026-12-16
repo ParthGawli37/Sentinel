@@ -61,6 +61,14 @@ PLAN_PROMPT = (
 )
 
 
+LOOP_WINDOW = 12
+LOOP_REPEATS = 3
+LOOP_NOTE = (
+    "\n\nNote from Sentinel: you made exactly this call {times} times in your last steps. "
+    "You are going round in a loop. Change your approach (another element, another page) "
+    "or, if you cannot get further, record what blocks you and call finish."
+)
+
 _STEP = re.compile(r"^\s*(\d+[.)]|[-*•])\s+\S")
 NO_PLAN = "1. Carry out the task step by step with the tools."
 
@@ -160,6 +168,7 @@ class Agent:
         ]
         tools = self._registry.schemas()
         ctx = ToolContext(task_id=task_id, cancel=cancel)
+        recent: list[str] = []  # the latest calls, to notice a loop
         seq = 0
         while seq < self._max_steps:
             if cancel.cancelled:
@@ -208,7 +217,11 @@ class Agent:
                     obs.text.splitlines()[0] if obs.text else "",
                     {"tool": call.name, "ok": obs.ok, "evidence": obs.evidence_ids},
                 )
-                messages.append(Message(role="tool", tool_call_id=call.id, content=obs.text))
+                recent = [*recent, json.dumps([call.name, args], sort_keys=True)][-LOOP_WINDOW:]
+                content = obs.text
+                if call.name != FINISH and recent.count(recent[-1]) >= LOOP_REPEATS:
+                    content += LOOP_NOTE.format(times=recent.count(recent[-1]))
+                messages.append(Message(role="tool", tool_call_id=call.id, content=content))
                 if call.name == FINISH and obs.ok:
                     passed = bool(args.get("passed", False))
                     return self._end(

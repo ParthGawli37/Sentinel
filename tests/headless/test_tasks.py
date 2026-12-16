@@ -160,3 +160,12 @@ def test_planner_role_falls_back_to_actor(tmp_path: Path) -> None:
     providers.set_routes("planner", ["nim:planner-model"])
     providers.router("planner", factory=factory)
     assert used == ["nim:actor-model", "nim:planner-model"]
+
+
+def test_a_repeated_call_gets_a_loop_note(make_tasks: MakeTasks) -> None:
+    same = call("http_get", url="https://demo.test/")
+    llm = FakeLLM(["plan", same, same, same, call("finish", summary="stuck", passed=False)])
+    _run(make_tasks, llm)
+    tool_messages = [m for m in llm.requests[-1] if m.role == "tool"]
+    assert "going round in a loop" not in (tool_messages[1].content or "")
+    assert "exactly this call 3 times" in (tool_messages[2].content or "")
