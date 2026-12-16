@@ -37,11 +37,13 @@ from sentinel.ports.contracts import (
 )
 from sentinel.reporting.findings import Finding, FindingStore, Verification
 from sentinel.reporting.html import render_qa
-from sentinel.reporting.qa import QaReport, build_qa_report, write_excel, write_word
+from sentinel.reporting.qa import QaReport, build_qa_report
+from sentinel.reporting.qa_docs import QaDocData, build_doc_data, fill_excel, fill_word, templates
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services.tasks import TaskService
 from sentinel.tools.contract import ToolSpec
 from sentinel.tools.qa import CaseOutcome, design_tools, result_tools
+from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.profiles import Project, ProjectStore
 
 DESIGN_PROMPT = """QA design for this area: {area}
@@ -96,6 +98,7 @@ class RecheckReport(BaseModel):
 
 class QAService:
     def __init__(self, home: Path, tasks: TaskService) -> None:
+        self._home = home
         self._projects = ProjectStore(home)
         self._tasks = tasks
 
@@ -434,26 +437,44 @@ class QAService:
             )
             return report, cases, p.root / "reports" / chosen
 
-        report, cases, out = self._with(project_name, build)
+        report, _cases, out = self._with(project_name, build)
         index = render_qa(report, out)
-        excel = write_excel(out / "cases.xlsx", cases, report)
+        data = self._doc_data(project_name, batch=report.batch)
+        excel_tpl, _ = templates(self._home / "templates")
+        excel = fill_excel(excel_tpl, out / f"{project_name}-test-run.xlsx", data)
         return str(index), str(excel)
 
     def export_cases(self, project_name: str, fmt: str = "excel") -> str:
-        """All test cases as an Excel workbook or a Word test case specification."""
+        """The test scenarios and cases (with latest results and defects) as a QA workbook
+        or a QA document, filled into the saved templates in ``<home>/templates``."""
         kind = fmt.lower().strip()
         if kind not in ("excel", "xlsx", "word", "docx"):
             raise ConfigError("Export as excel or word.")
-
-        def build(p: Project) -> tuple[list[TestCase], Path, str]:
-            return CaseStore(p.db).list(), p.root / "reports", p.profile.name
-
-        cases, folder, name = self._with(project_name, build)
-        if not cases:
+        data = self._doc_data(project_name)
+        if not data.tables["tc"]:
             raise NotFoundError("No test cases yet. Design some first.")
+        excel_tpl, word_tpl = templates(self._home / "templates")
+        folder = self._with(project_name, lambda p: p.root / "reports")
         if kind in ("word", "docx"):
-            return str(write_word(folder / "test-cases.docx", cases, name))
-        return str(write_excel(folder / "cases.xlsx", cases))
+            return str(fill_word(word_tpl, folder / f"{project_name}-test-cases.docx", data))
+        return str(fill_excel(excel_tpl, folder / f"{project_name}-test-cases.xlsx", data))
+
+    def _doc_data(self, project_name: str, batch: str = "") -> QaDocData:
+        def build(p: Project) -> QaDocData:
+            store = CaseStore(p.db)
+            runs = store.runs(batch=batch) if batch else store.runs()
+            target = p.profile.targets[0].url if p.profile.targets else ""
+            return build_doc_data(
+                project=p.profile.name,
+                url=target,
+                generated_at=datetime.now(UTC).isoformat(),
+                cases=store.list(),
+                runs=runs,
+                findings=FindingStore(p.db).list(),
+                workflows=KnowledgeStore(p.db).workflows(),
+            )
+
+        return self._with(project_name, build)
 
     def _with[T](self, project_name: str, fn: Callable[[Project], T]) -> T:
         project = self._projects.open(project_name)

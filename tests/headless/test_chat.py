@@ -652,10 +652,14 @@ def test_asking_for_an_excel_or_word_file_exports_the_cases(shop: Path) -> None:
     excel = say("i need an excel file where you saved test scenario TS and test cases TC")
     assert excel.kind == "command" and "2 test scenarios (TS) and 3 test cases (TC)" in excel.text
     wb = load_workbook(excel.text.split(": ", 1)[1])
-    assert wb.sheetnames == ["Test scenarios", "Test cases"]
-    assert [c.value for c in wb["Test scenarios"]["A"]][1:] == ["TS-01", "TS-02"]
-    assert wb["Test scenarios"]["D2"].value == "TC-01, TC-02"
-    assert [c.value for c in wb["Test cases"]["B"]][1:] == ["TS-01", "TS-01", "TS-02"]
+    names = ["Cover", "Summary", "Modules", "Test Scenarios", "Test Cases", "Defects"]
+    assert wb.sheetnames == names
+    scenarios, cases = wb["Test Scenarios"], wb["Test Cases"]
+    assert [scenarios.cell(row=r, column=1).value for r in (5, 6, 7)] == ["TS-01", "TS-02", None]
+    assert scenarios["F5"].value == "TC-01, TC-02"
+    assert [cases.cell(row=r, column=2).value for r in (5, 6, 7)] == ["TS-01", "TS-01", "TS-02"]
     word = say("save them as a word document please")
     doc = Document(word.text.split(": ", 1)[1])
-    assert any(p.text == "TS-02  Login" for p in doc.paragraphs)
+    rows = [[c.text for c in row.cells] for t in doc.tables for row in t.rows]
+    assert any(r[0] == "TS-02" and "Login" in r for r in rows)
+    assert not any("{{" in text for r in rows for text in r)
