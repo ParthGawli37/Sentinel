@@ -151,15 +151,15 @@ def test_planner_role_falls_back_to_actor(tmp_path: Path) -> None:
     providers = ProviderService(tmp_path, {})
     used: list[str] = []
 
-    def factory(route: ModelRoute) -> LLMClient:
+    def factory(route: ModelRoute, _last: bool) -> LLMClient:
         used.append(str(route))
         return FakeLLM([])
 
     providers.set_routes("actor", ["nim:actor-model"])
     providers.router("planner", factory=factory)
     providers.set_routes("planner", ["nim:planner-model"])
-    providers.router("planner", factory=factory)
-    assert used == ["nim:actor-model", "nim:planner-model"]
+    providers.router("planner", factory=factory)  # the actor's model is its backup
+    assert used == ["nim:actor-model", "nim:planner-model", "nim:actor-model"]
 
 
 def test_a_repeated_call_gets_a_loop_note(make_tasks: MakeTasks) -> None:

@@ -70,6 +70,8 @@ class ConsoleProgressSink:
                 c.print(f"  {mark} {event.message}  [dim]{ev}[/]")
             case "provider.fallback":
                 c.print(f"[yellow]Model fallback:[/] {event.message}")
+            case "provider.backup":
+                c.print(f"[yellow]Model:[/] {event.message}")
             case "task.finished":
                 pass
             case "watch.run":

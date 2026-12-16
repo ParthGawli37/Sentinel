@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import httpx2
 import pytest
@@ -157,3 +158,69 @@ def test_fake_llm_reply_kinds() -> None:
     assert f.complete([], []).message.tool_calls[0].name == "x"
     assert len(f.complete([], []).message.tool_calls) == 2
     assert f.complete([], []).message.content == "done"
+
+
+class _Flaky:
+    """Times out while ``down`` is set."""
+
+    def __init__(self) -> None:
+        self.down = True
+        self.calls = 0
+
+    def complete(self, messages: list[Message], tools: list[ToolSchema]) -> object:
+        self.calls += 1
+        if self.down:
+            raise ProviderError("nim:primary failed: Request timed out.")
+        return FakeLLM(["primary is back"]).complete(messages, tools)
+
+
+def test_router_skips_a_dead_primary_for_a_while_then_tries_it_again() -> None:
+    now = [0.0]
+    primary = _Flaky()
+    backup = FakeLLM(["backup 1", "backup 2", "backup 3"])
+    router = Router(
+        [("nim:primary", primary), ("nim:backup", backup)],  # type: ignore[list-item]
+        clock=lambda: now[0],
+    )
+    assert router.complete([], []).message.content == "backup 1"
+    assert router.answered == "nim:backup" and primary.calls == 1
+    now[0] = 60.0  # still marked down: the backup answers without waiting for it
+    assert router.complete([], []).message.content == "backup 2" and primary.calls == 1
+    now[0] = 200.0  # time is up: the primary is tried first again
+    assert router.complete([], []).message.content == "backup 3" and primary.calls == 2
+    primary.down = False
+    now[0] = 400.0
+    assert router.complete([], []).message.content == "primary is back"
+    assert router.answered == "nim:primary" and router.labels == ["nim:primary", "nim:backup"]
+
+
+def test_backups_come_from_the_backup_role_and_the_other_roles(tmp_path: Path) -> None:
+    from sentinel.services.providers import ProviderService
+
+    providers = ProviderService(tmp_path, {"NVIDIA_API_KEY": "k"})
+    providers.set_routes("planner", ["nim:big"])
+    providers.set_routes("actor", ["groq:fast", "nim:vision"])
+    providers.set_routes("backup", ["openrouter:spare", "nim:small"])
+    # The primary's provider (NIM) first, so the same key keeps working.
+    assert providers.chain("planner") == [
+        "nim:big", "nim:small", "nim:vision", "openrouter:spare", "groq:fast",
+    ]  # fmt: skip
+    timeouts: list[tuple[str, bool]] = []
+    providers.router(
+        "planner", factory=lambda r, last: timeouts.append((str(r), last)) or FakeLLM([])
+    )
+    assert timeouts[0] == ("nim:big", False) and timeouts[-1] == ("groq:fast", True)
+    router = providers.router("planner")  # only NIM has a key here
+    assert router.labels == ["nim:big", "nim:small", "nim:vision"]
+
+
+def test_router_says_once_which_backup_answered() -> None:
+    said: list[tuple[str, str]] = []
+    primary = _Flaky()
+    router = Router(
+        [("nim:primary", primary), ("nim:backup", FakeLLM(["1", "2", "3"]))],  # type: ignore[list-item]
+        on_backup=lambda p, used: said.append((p, used)),
+    )
+    router.complete([], [])
+    router.complete([], [])  # same backup again: said once only
+    assert said == [("nim:primary", "nim:backup")]

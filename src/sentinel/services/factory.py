@@ -79,9 +79,22 @@ def build_services(
     def routed(role: str) -> Callable[[ProgressSink], LLMClient]:
         def build(sink: ProgressSink) -> LLMClient:
             def on_fallback(src: str, dst: str) -> None:
-                sink.publish(ProgressEvent(kind="provider.fallback", message=f"{src} -> {dst}"))
+                sink.publish(
+                    ProgressEvent(
+                        kind="provider.fallback", message=f"{src} did not answer, trying {dst}"
+                    )
+                )
 
-            return providers.router(role, on_fallback=on_fallback)
+            def on_backup(primary: str, used: str) -> None:
+                sink.publish(
+                    ProgressEvent(
+                        kind="provider.backup",
+                        message=f"Answered by backup {used}. {primary} is tried first again "
+                        "on your next message.",
+                    )
+                )
+
+            return providers.router(role, on_fallback=on_fallback, on_backup=on_backup)
 
         return build
 

@@ -47,6 +47,7 @@ class OpenAICompatClient:
         api_key: str,
         model: str,
         timeout: float = 60.0,
+        max_retries: int = 2,
         http_client: httpx2.Client | None = None,
     ) -> None:
         self.provider = provider
@@ -55,7 +56,7 @@ class OpenAICompatClient:
             base_url=base_url,
             api_key=api_key,
             timeout=timeout,
-            max_retries=2,
+            max_retries=max_retries,
             http_client=http_client,
         )
 

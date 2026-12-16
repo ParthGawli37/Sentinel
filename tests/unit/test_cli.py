@@ -314,6 +314,7 @@ def test_setup_saves_key_and_models(home: Path, monkeypatch: pytest.MonkeyPatch)
     assert services.providers.routes() == {
         "planner": ["groq:x/nemotron-a"],
         "actor": ["groq:x/nemotron-a"],
+        "backup": [],
     }
 
 

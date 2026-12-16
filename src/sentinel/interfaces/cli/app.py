@@ -257,8 +257,11 @@ def models_use(
 @models_app.command("show")
 def models_show() -> None:
     """Show the configured model chains."""
-    for role, chain in _services().providers.routes().items():
+    providers = _services().providers
+    for role, chain in providers.routes().items():
         console.print(f"{role}: " + (" -> ".join(chain) or "[dim](not set)[/]"))
+    for role in ("planner", "actor"):
+        console.print(f"[dim]{role} tries, in order: " + " -> ".join(providers.chain(role)) + "[/]")
 
 
 @app.command()
@@ -1137,12 +1140,14 @@ def _home_screen(services: Services) -> None:
     routes = home.routes
     actor = " -> ".join(routes.get("actor") or []) or "[red]not set[/]"
     planner = " -> ".join(routes.get("planner") or []) or "same as actor"
+    backup = " -> ".join(routes.get("backup") or []) or "the other role's models"
     keys = ", ".join(home.keys) or "[red]none[/]"
     browser = "[green]shown live[/]" if home.show_browser else "hidden (background)"
     _logo()
     console.print(
         f"[dim]v{__version__} · QA agent for web and Android · everything stays on this PC[/]\n"
-        f"  models  actor {actor}  ·  planner {planner}\n  keys    {keys}\n"
+        f"  models  actor {actor}  ·  planner {planner}  ·  backup {backup}\n"
+        f"  keys    {keys}\n"
         f"  browser {browser}  ·  /browser show or /browser hide to switch"
     )
     console.print(Panel(GUIDE, expand=False, border_style="green"))

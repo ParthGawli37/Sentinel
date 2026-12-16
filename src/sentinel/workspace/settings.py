@@ -6,7 +6,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-ROLES = ("planner", "actor")
+ROLES = ("planner", "actor", "backup")  # backup: tried when a role's own models fail
 
 
 class Settings(BaseModel):

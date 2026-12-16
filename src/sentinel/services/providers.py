@@ -24,7 +24,12 @@ class ProviderStatus(BaseModel):
     key_source: str = ""  # "keyring", "environment", "not needed" or ""
 
 
-ClientFactory = Callable[[ModelRoute], LLMClient]
+ClientFactory = Callable[[ModelRoute, bool], LLMClient]
+
+# A route with backups after it gives up quickly, so a dead primary does not hang the
+# chat; the last route of a chain waits longer and retries.
+FIRST_TIMEOUT = 25.0
+LAST_TIMEOUT = 60.0
 
 
 class ProviderService:
@@ -125,8 +130,10 @@ class ProviderService:
         *,
         factory: ClientFactory | None = None,
         on_fallback: FallbackHook | None = None,
+        on_backup: FallbackHook | None = None,
     ) -> Router:
-        specs = self.routes().get(role) or self.routes().get("actor") or []
+        routes = self.routes()
+        specs = routes.get(role) or routes.get("actor") or []
         if not specs:
             raise ConfigError(
                 "No model is set up yet. Pick one with, for example:\n"
@@ -134,12 +141,15 @@ class ProviderService:
                 "  sentinel models use actor nim:<model-id>"
             )
         make = factory or self._client
-        chain: list[tuple[str, LLMClient]] = []
-        for spec in specs:
+        usable: list[ModelRoute] = []
+        for spec in self.chain(role, specs):
             route = ModelRoute.parse(spec)
             if factory is None and resolve_key(get_provider(route.provider), self._env) is None:
                 continue  # an unconfigured provider is skipped in a chain (ADR-005)
-            chain.append((str(route), make(route)))
+            usable.append(route)
+        chain: list[tuple[str, LLMClient]] = [
+            (str(route), make(route, i == len(usable) - 1)) for i, route in enumerate(usable)
+        ]
         if not chain:
             keys = ", ".join(
                 p.key_env
@@ -147,17 +157,38 @@ class ProviderService:
                 if p.key_env
             )
             raise ConfigError(f"No API key found for the configured models. Set: {keys}.")
-        return Router(chain, on_fallback=on_fallback)
+        return Router(chain, on_fallback=on_fallback, on_backup=on_backup)
+
+    def chain(self, role: str, specs: list[str] | None = None) -> list[str]:
+        """The role's own models, then the backups: the `backup` role, then the other
+        roles' models. Within the backups, models of the primary's provider come first,
+        so one NIM key keeps working when one NIM model is down (ADR-021)."""
+        routes = self.routes()
+        own = specs if specs is not None else (routes.get(role) or routes.get("actor") or [])
+        extra = [*routes.get("backup", []), *(s for r in ROLES if r != role for s in routes[r])]
+        first = own[0].split(":", 1)[0] if own else ""
+        backups = [s for s in extra if s.split(":", 1)[0] == first]
+        backups += [s for s in extra if s not in backups]
+        out: list[str] = []
+        for spec in [*own, *backups]:
+            if spec not in out:
+                out.append(spec)
+        return out
 
     def secrets(self) -> list[str]:
         """Configured key values, so they can be redacted everywhere."""
         return [k for p in PROVIDERS.values() if p.key_env and (k := self._env.get(p.key_env))]
 
-    def _client(self, route: ModelRoute) -> OpenAICompatClient:
+    def _client(self, route: ModelRoute, last: bool = True) -> OpenAICompatClient:
         provider = get_provider(route.provider)
         key = resolve_key(provider, self._env)
         if key is None:
             raise ConfigError(f"Set {provider.key_env} to use {provider.label}.")
         return OpenAICompatClient(
-            provider=provider.name, base_url=provider.base_url, api_key=key, model=route.model
+            provider=provider.name,
+            base_url=provider.base_url,
+            api_key=key,
+            model=route.model,
+            timeout=LAST_TIMEOUT if last else FIRST_TIMEOUT,
+            max_retries=1 if last else 0,
         )
