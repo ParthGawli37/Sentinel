@@ -47,6 +47,12 @@ class _Yes:
         return ApprovalDecision.ALLOW
 
 
+class _No(_Yes):
+    def request(self, request: ApprovalRequest) -> ApprovalDecision:
+        self.asked.append(request)
+        return ApprovalDecision.DENY
+
+
 def _handler(request: httpx2.Request) -> httpx2.Response:
     if request.url.path == "/cart":
         return httpx2.Response(500, text="Internal error: cart service down")
@@ -914,3 +920,66 @@ def test_suite_commands_in_chat(shop: Path) -> None:
     assert '/suite run "Smoke"' in [o.command for o in ran.options]
     assert "last run 1 of 1 passed (TC-02)" in say("/suite").text
     assert say("/suite export Smoke word").text.startswith("Saved: ")
+
+
+def test_plain_words_work_like_the_commands(shop: Path) -> None:
+    from sentinel.history.cases import CaseStatus, Priority
+    from sentinel.services.chat import browser_choice
+
+    # The browser setting: answered without the model.
+    assert browser_choice("show me the browser") == "show"
+    assert browser_choice("I want to watch the browser live") == "show"
+    assert browser_choice("hide the browser please") == "hide"
+    assert browser_choice("keep the browser hidden") == "hide"
+    assert browser_choice("open the browser and test login") == ""  # a task
+    assert browser_choice("what is a browser") == ""
+
+    project = ProjectStore(shop).open("shop")
+    for title, area in (("Cart opens", "Cart"), ("Home loads", "Home")):
+        CaseStore(project.db).add(title=title, area=area, priority=Priority.HIGH,
+                                  steps=[f"Open {SITE}/"], expected="HTTP 200",
+                                  status=CaseStatus.APPROVED)  # fmt: skip
+    project.close()
+    run = [
+        "1. Run it",
+        call("http_get", url=SITE + "/"),
+        call("case_result", status="passed", actual="shown", evidence_ids=[]),
+        call("finish", summary="passed", passed=True),
+        "Nothing else.",
+    ]
+    said = lambda command: _j(type="command", command=command, why="asked")  # noqa: E731
+    llm = FakeLLM(
+        [
+            said('/suite save "Release 1.4"'),
+            said('/suite run "Release 1.4" Cart'),
+            *run,
+            said("/runcases TC-02"),
+            *run,
+            said("/login"),
+            said("/verify fd_1"),  # not allowed from plain words
+            said("/explore remap"),  # asks first; refused here
+            said("/suite"),
+        ]
+    )
+    chat = _chat(shop, llm)
+    session = chat.start("shop")
+    yes, no = _Yes(), _No()
+    say = lambda text, a=yes: chat.turn(session, text, approvals=a, sink=RecordingProgressSink())  # noqa: E731
+
+    assert "shown live" in say("show me the browser").text
+    assert "hidden" in say("hide the browser").text
+    saved = say("lock the approved cases as Release 1.4")
+    assert saved.text.startswith('(/suite save "Release 1.4")\nSuite Release 1.4 locked')
+    ran = say("run the Release 1.4 suite, only Cart")
+    assert ran.text.startswith("Suite Release 1.4 (Cart): 1 of 1 passed.")
+    assert len(yes.asked) == 1  # the suite asked once itself, nothing more
+    again = say("run TC-02 again")
+    assert len(yes.asked) == 2 and yes.asked[1].action == "run /runcases TC-02"
+    assert "1 of 1 passed" in again.text
+    assert say("save my login").options[0].command == "/login"
+    assert "could not tell" in say("verify fd_1").text
+    assert say("read the menu again", no).text == "OK, not running it."
+    listed = say("what suites do I have?")
+    assert "Release 1.4: 2 cases" in listed.text
+    prompt = str(llm.requests[-1][0].content)
+    assert '"type": "command"' in prompt and "- Release 1.4: 2 cases; modules Cart, Home" in prompt

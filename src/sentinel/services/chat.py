@@ -25,7 +25,7 @@ from sentinel.core.ids import new_id
 from sentinel.history.auto import JobStatus
 from sentinel.history.cases import CaseStatus, CaseStore, ChatMessage
 from sentinel.history.store import HistoryStore, TaskStatus
-from sentinel.history.suites import Suite
+from sentinel.history.suites import Suite, SuiteStore
 from sentinel.llm.client import LLMClient
 from sentinel.llm.types import Message
 from sentinel.policy.engine import EnvClass, Permission
@@ -68,6 +68,17 @@ Reply with ONE JSON object and nothing else:
   its navigation or modules, or to learn and list the users' workflows. It saves each
   module's workflow as it goes and resumes where an earlier run stopped.
 - {{"type": "recheck", "finding": "fd_...", "why": "..."}} to re-check a finding.
+- {{"type": "command", "command": "/...", "why": "..."}} when what they ask is one of
+  Sentinel's own commands said in words. Examples: "lock these cases as Release 1.4"
+  -> /suite save "Release 1.4"; "run the Release 1.4 suite, only Cart" -> /suite run
+  "Release 1.4" Cart; "run TC-03 and TC-07 of Smoke" -> /suite run "Smoke" TC-03 TC-07;
+  "what suites do I have" -> /suite; "show me the browser" -> /browser show; "run in
+  the background" -> /browser hide; "use my file C:\\QA\\cases.xlsx" -> /import PATH;
+  "run my imported cases with your fixes" -> /runfile fixed; "explore the menu again"
+  -> /explore remap; "start exploring over" -> /explore restart; "run TC-02" ->
+  /runcases TC-02; "test login and cart on autopilot" -> /auto login, cart.
+  Allowed: /suite, /import, /runfile, /runcases, /runall, /browser, /explore, /workflows,
+  /auto, /export, /findings, /cases, /status, /report, /summary, /approve.
 Nothing runs until the person confirms, so propose freely.
 Sentinel itself saves test scenarios (TS) and test cases (TC) as Excel or Word files:
 for that, offer /export excel or /export word; never make a task to export.
@@ -91,6 +102,9 @@ Findings:
 
 Test cases:
 {cases}
+
+Suites (locked sets of cases, run in a fixed order):
+{suites}
 
 Latest QA run:
 {qa}
@@ -135,6 +149,42 @@ ITEM_PROMPT = """Explore one item of the navigation map: {path} (item {position}
 If it cannot be opened, or it only logs out or leaves the app, call `skip_menu_item`
 with the reason instead of `save_workflow`, then `finish`.
 The browser keeps the login from earlier runs; log in only if a login form is shown."""
+
+# /commands the chat model may run for a request in plain words (ADR-013), and those
+# that start work without asking for their own yes (asked once here instead).
+SAID_COMMANDS = {
+    "suite", "suites", "import", "runfile", "runcases", "runall", "browser", "explore",
+    "workflows", "auto", "export", "findings", "cases", "status", "report", "summary",
+    "approve",
+}  # fmt: skip
+SAID_NEEDS_YES = {"runcases", "runall", "explore"}
+
+# "show me the browser" / "hide the browser": answered without the model.
+_BROWSER_SHOW = re.compile(
+    r"\b(show|open|see|watch|visible|live)\b.*\bbrowser\b|\bbrowser\b.*\b(visible|live|on)\b",
+    re.IGNORECASE,
+)
+_BROWSER_HIDE = re.compile(
+    r"\b(hide|close|don.?t show|stop showing|headless|background|invisible)\b.*\bbrowser\b"
+    r"|\bbrowser\b.*\b(hidden|off|background|headless)\b",
+    re.IGNORECASE,
+)
+
+
+_BROWSER_TASK = re.compile(
+    r"\b(test|check|login|log in|go to|click|run|type|search|buy|add|open \S+ page)\b",
+    re.IGNORECASE,
+)
+
+
+def browser_choice(text: str) -> str:
+    """ "hide" or "show" for a plain request about the browser window, else ""."""
+    if len(text.split()) > 9 or "/" in text or _BROWSER_TASK.search(text):
+        return ""  # "open the browser and test login" is a task, not the setting
+    if _BROWSER_HIDE.search(text):
+        return "hide"
+    return "show" if _BROWSER_SHOW.search(text) else ""
+
 
 # Words that do not narrow /explore to part of the map ("/explore all modules").
 _EXPLORE_ALL = {
@@ -332,8 +382,9 @@ class ChatOption(BaseModel):
 
 
 class Intent(BaseModel):
-    type: Literal["answer", "task", "qa", "explore", "recheck"]
+    type: Literal["answer", "task", "qa", "explore", "recheck", "command"]
     text: str = ""
+    command: str = ""
     instruction: str = ""
     area: str = ""
     finding: str = ""
@@ -611,6 +662,10 @@ class ChatService:
                 path = file.group("path").strip()
                 # Read and review first; it runs only after the person picks how.
                 reply = self._command(session, f"/import {path}", approvals, sink, grants, cancel)
+            elif choice := browser_choice(text):
+                reply = self._command(
+                    session, f"/browser {choice}", approvals, sink, grants, cancel
+                )
             elif fmt := export_format(text):
                 # Sentinel writes the file itself; never hand this to the agent.
                 reply = self._command(session, f"/export {fmt}", approvals, sink, grants, cancel)
@@ -656,7 +711,46 @@ class ChatService:
             return ChatReply(
                 kind="answer", text=intent.text or "(no answer)", options=intent.options
             )
+        if intent.type == "command":
+            return self._said_command(session, intent, approvals, sink, grants, cancel)
         return self._act(session, intent, approvals, sink, grants, cancel)
+
+    def _said_command(
+        self,
+        session: ChatSession,
+        intent: Intent,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """A request in plain words that is one of the /commands: run that command. One
+        that starts work asks first, unless the command asks for its own yes."""
+        command = " ".join(intent.command.strip().split())
+        verb = command.split(" ", 1)[0].lstrip("/").lower()
+        if verb in ("login", "logout"):
+            return ChatReply(
+                kind="answer",
+                text="Type /login: the password is typed hidden and kept in your keyring.",
+                options=[ChatOption(label="Save the login", command="/login", recommended=True)],
+            )
+        if not command.startswith("/") or verb not in SAID_COMMANDS:
+            return ChatReply(kind="answer", text="I could not tell what to do. Try /help.")
+        if verb in SAID_NEEDS_YES:
+            answer = approvals.request(
+                ApprovalRequest(
+                    action=f"run {command}",
+                    target=session.project,
+                    permission="review",
+                    reason=intent.why or "asked in chat",
+                )
+            )
+            if answer is not ApprovalDecision.ALLOW:
+                return ChatReply(kind="command", text="OK, not running it.")
+        reply = self._command(session, command, approvals, sink, grants, cancel)
+        if reply.kind in ("command", "answer"):
+            reply.text = f"({command})\n{reply.text}"
+        return reply
 
     def _act(
         self,
@@ -1601,6 +1695,7 @@ class ChatService:
                 runs=_runs(p) or "(none)",
                 findings=_findings(p) or "(none)",
                 cases=_cases(p) or "(none)",
+                suites=_suites(p) or "(none)",
                 qa=_qa_summary(p) or "(none)",
                 steps="\n".join(
                     f"- {s.seq}. {s.tool} {'ok' if s.ok else 'FAILED'}: "
@@ -1798,10 +1893,25 @@ def _findings(p: Project, limit: int = 15) -> str:
     )
 
 
+def _suites(p: Project) -> str:
+    store, cases = SuiteStore(p.db), CaseStore(p.db)
+    out: list[str] = []
+    for suite in store.list()[-10:]:
+        runs = store.runs(suite.name)
+        last = cases.runs(batch=runs[-1].batch) if runs else []
+        passed = sum(r.status.value == "passed" for r in last)
+        result = f"last run {passed} of {len(last)} passed" if runs else "not run yet"
+        out.append(
+            f"- {suite.name}: {len(suite.cases)} cases; modules {', '.join(suite.modules())};"
+            f" {result}"
+        )
+    return "\n".join(out)
+
+
 def _cases(p: Project, limit: int = 20) -> str:
     return "\n".join(
         f"- {c.id} [{c.priority.value}, {c.status.value}] {c.title}"
-        + (f" ({c.scenario})" if c.scenario else "")
+        + (f" ({c.area}: {c.scenario})" if c.scenario else f" ({c.area})" if c.area else "")
         for c in CaseStore(p.db).list()[-limit:]
     )
 

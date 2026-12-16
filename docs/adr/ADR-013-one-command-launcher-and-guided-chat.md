@@ -49,3 +49,17 @@ to plain input.
 choice is saved in `settings.json`, read at the start of every run (no restart needed)
 and shown on the start screen. `--headed` on a command still forces a window for that
 command only.
+
+## Update (2026-12-16, plain words run the commands)
+
+Parth: "this can work in natural language right without commands". Every /command can
+be asked for in plain words. The chat model may answer with a `command` intent
+(`{"type": "command", "command": "/suite run \"Release 1.4\" Cart"}`), which runs that
+command. Only these may be run that way: /suite, /import, /runfile, /runcases, /runall,
+/browser, /explore, /workflows, /auto, /export, /findings, /cases, /status, /report,
+/summary, /approve. /runcases, /runall and /explore ask for one yes first; /suite run,
+/runfile and /auto ask for their own. /login stays a command (the password is typed
+hidden), and /verify and /reject stay commands (a person decides a finding). "Show me
+the browser" / "hide the browser" are answered without the model; a file path pasted in
+a message is imported (ADR-019). The reply starts with the command it ran, so people
+learn the shortcut. The model sees the suites and each case's module.
