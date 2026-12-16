@@ -772,3 +772,20 @@ def test_login_questions_demo_urls_and_requests_kept_across_the_site_question(
     assert "Saved login: 9000000000" in chat.welcome(session).text
     # The saved password typed in a sentence is caught even without the word.
     assert "don't type passwords" in say("try fake-pass-8 on the form").text
+
+
+def test_browser_can_be_shown_live_or_hidden_and_it_is_remembered(tmp_path: Path) -> None:
+    from sentinel.workspace.settings import SettingsStore
+
+    chat = _chat(tmp_path, FakeLLM([]))
+    session = chat.start()
+    say = lambda text: chat.turn(  # noqa: E731
+        session, text, approvals=_Yes(), sink=RecordingProgressSink()
+    )
+    assert "Browser: hidden" in say("/browser").text and not chat.home().show_browser
+    shown = say("/browser show")
+    assert "shown live" in shown.text and shown.options[0].command == "/browser hide"
+    assert SettingsStore(tmp_path).load().show_browser and chat.home().show_browser
+    assert _chat(tmp_path, FakeLLM([])).show_browser()  # a new start remembers it
+    assert "hidden" in say("/browser off").text
+    assert say("/browser sideways").kind == "error"

@@ -41,3 +41,11 @@ the ones starting with a. Tab or the arrow keys pick one. This adds `prompt-tool
 (CLI layer only; it works in Windows cmd and PowerShell). The suggestions come from the
 same command list as `/help`. Outside a real terminal (pipes, tests) the chat falls back
 to plain input.
+
+## Update 2026-12-16: watch the browser live
+
+`/browser show` opens a real browser window for runs so a person can watch, slowed by
+250 ms per action to be easy to follow; `/browser hide` goes back to the background. The
+choice is saved in `settings.json`, read at the start of every run (no restart needed)
+and shown on the start screen. `--headed` on a command still forces a window for that
+command only.

@@ -11,6 +11,7 @@ ROLES = ("planner", "actor")
 
 class Settings(BaseModel):
     roles: dict[str, list[str]] = Field(default_factory=dict[str, list[str]])
+    show_browser: bool = False  # watch runs live in a browser window (/browser show)
 
 
 class SettingsStore:

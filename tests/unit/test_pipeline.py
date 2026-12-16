@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from pydantic import BaseModel
 
 from sentinel.adapters.api.http import HttpAdapter
@@ -180,3 +181,33 @@ def test_tool_arguments_sent_as_one_string_are_accepted() -> None:
     )
     assert w.steps == ["Open PIM", "Search"] and w.tabs == ["List", "Add"] and w.fields == ["A"]
     assert WorkflowArgs.model_validate({"module": "X", "actions": "[broken"}).actions == ["[broken"]
+
+
+def test_runs_follow_the_saved_browser_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sentinel.adapters.browser import playwright_adapter
+    from sentinel.services import ProjectService, build_services
+    from sentinel.workspace import ProjectStore
+    from sentinel.workspace.keys import MemoryKeyStore
+    from sentinel.workspace.settings import SettingsStore
+
+    made: list[bool] = []
+    real = playwright_adapter.BrowserSession.__init__
+
+    def spy(self: object, **kw: object) -> None:
+        made.append(bool(kw.get("headless", True)))
+        real(self, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(playwright_adapter.BrowserSession, "__init__", spy)
+    ProjectService(tmp_path).create("shop", url="https://shop.test")
+    services = build_services(tmp_path, {}, keys=MemoryKeyStore())
+    project = ProjectStore(tmp_path).open("shop")
+    try:
+        services.tasks._tools(project)  # type: ignore[attr-defined]
+        services.chat.show_browser(True)
+        assert SettingsStore(tmp_path).load().show_browser
+        services.tasks._tools(project)  # type: ignore[attr-defined]
+    finally:
+        project.close()
+    assert made == [True, False]  # hidden, then shown live without a restart

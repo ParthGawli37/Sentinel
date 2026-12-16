@@ -491,7 +491,11 @@ def print_pdf(html_path: str, pdf_path: str, channel: str | None = None) -> None
         browser.close()
 
 
+WATCH_SLOW_MO = 250  # ms between actions when a person watches the browser
+
+
 def _launch(pw: Playwright, channel: str, headless: bool) -> Browser:
+    slow = 0 if headless else WATCH_SLOW_MO  # slow enough to follow, fast enough to wait for
     if channel == "chromium":
-        return pw.chromium.launch(headless=headless)
-    return pw.chromium.launch(headless=headless, channel=channel)
+        return pw.chromium.launch(headless=headless, slow_mo=slow)
+    return pw.chromium.launch(headless=headless, channel=channel, slow_mo=slow)

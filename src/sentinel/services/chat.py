@@ -46,6 +46,7 @@ from sentinel.services.tasks import TaskService
 from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.logins import LoginStore
 from sentinel.workspace.profiles import Project, ProjectProfile, ProjectStore, Target
+from sentinel.workspace.settings import SettingsStore
 
 SYSTEM_PROMPT = """You are Sentinel, a senior QA engineer (10 years of experience) in a terminal
 chat about one project. Think like a QA lead: workflows first, then positive and
@@ -159,6 +160,7 @@ Commands:
   /schedule MIN TEXT  run TEXT every MIN minutes (needs `sentinel watch`)
   /suggest            ask Sentinel what to test next
   /models             model routes
+  /browser show|hide  watch runs live in a browser window, or keep it hidden
   /help, /exit"""
 
 # Shown on the start screen: short /commands ("skills") for common jobs, so nobody has
@@ -168,6 +170,7 @@ SKILLS: list[tuple[str, list[tuple[str, str]]]] = [
         ("/login", "save a test login (password hidden)"),
         ("/open NAME", "switch project"),
         ("/demo", "practice site"),
+        ("/browser show|hide", "watch the browser live"),
     ]),
     ("Learn the app", [
         ("/explore [AREA]", "map every module's workflow"),
@@ -320,6 +323,7 @@ class SetupNeed(BaseModel):
 
 
 class HomeStatus(BaseModel):
+    show_browser: bool = False
     routes: dict[str, list[str]]
     keys: list[str]  # providers with a saved key
     projects: list[ProjectInfo]
@@ -354,6 +358,7 @@ class ChatService:
         auto: AutoService | None = None,
     ) -> None:
         self._projects = ProjectStore(home)
+        self._settings = SettingsStore(home)
         self._llm = llm
         self._tasks = tasks
         self._qa = qa
@@ -390,7 +395,22 @@ class ChatService:
                         SetupNeed(kind="key", provider="nim", message="No model key is saved.")
                     )
                 needs.append(SetupNeed(kind="models", message="No model is chosen yet."))
-        return HomeStatus(routes=routes, keys=keys, projects=self.projects(), needs=needs)
+        return HomeStatus(
+            routes=routes,
+            keys=keys,
+            projects=self.projects(),
+            needs=needs,
+            show_browser=self._settings.load().show_browser,
+        )
+
+    def show_browser(self, on: bool | None = None) -> bool:
+        """Watch runs live in a browser window, or run it in the background. Saved, so it
+        lasts to the next start; the next run uses it."""
+        settings = self._settings.load()
+        if on is not None:
+            settings.show_browser = on
+            self._settings.save(settings)
+        return settings.show_browser
 
     def find_models(self, provider: str, contains: str = "", limit: int = 15) -> list[str]:
         """Models a provider offers whose ID contains ``contains`` (for first-run setup)."""
@@ -1125,6 +1145,24 @@ class ChatService:
                 url = self.start_demo()
                 session.project = "demo-site"
                 return self._suggest(session, sink, f"Demo site running at {url}.")
+            case "browser":
+                choice = arg.lower()
+                if choice in ("show", "on", "live", "visible"):
+                    self.show_browser(True)
+                elif choice in ("hide", "off", "background", "headless"):
+                    self.show_browser(False)
+                elif choice:
+                    raise ConfigError("Usage: /browser show  or  /browser hide")
+                live = self.show_browser()
+                return done(
+                    "Browser: shown live. The next run opens a window you can watch "
+                    "(a little slower, so you can follow it)."
+                    if live
+                    else "Browser: hidden. Runs work in the background; results and "
+                    "screenshots are the same.",
+                    [ChatOption(label="Hide the browser" if live else "Show the browser live",
+                                command="/browser hide" if live else "/browser show")],
+                )  # fmt: skip
             case "models":
                 routes = self._routes()
                 body = "\n".join(f"{r}: {' -> '.join(c) or '(not set)'}" for r, c in routes.items())

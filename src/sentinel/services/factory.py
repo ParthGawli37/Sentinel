@@ -35,6 +35,7 @@ from sentinel.workspace.keys import KeyringStore, KeyStore, MemoryKeyStore
 from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.logins import LoginStore, SessionCookies
 from sentinel.workspace.profiles import Project
+from sentinel.workspace.settings import SettingsStore
 
 
 @dataclass(frozen=True)
@@ -58,11 +59,13 @@ def build_services(
     home: Path | None = None,
     env: Mapping[str, str] | None = None,
     *,
-    headless: bool = True,
+    headless: bool | None = None,
     keys: KeyStore | None = None,
 ) -> Services:
-    """``keys`` defaults to the OS keyring for a real run (no ``env`` given) and to an
-    empty in-memory store when an ``env`` is passed (tests), or SENTINEL_KEYRING=off."""
+    """``headless`` None follows the saved setting (``/browser show|hide``), read at the
+    start of every run so the switch works at once. ``keys`` defaults to the OS keyring
+    for a real run (no ``env`` given) and to an empty in-memory store when an ``env`` is
+    passed (tests), or SENTINEL_KEYRING=off."""
     real = env is None
     env = dict(os.environ) if env is None else env
     home = home or sentinel_home(env)
@@ -90,7 +93,8 @@ def build_services(
         screen = ScreenTracker()
         hosts = [urlsplit(t.url).hostname or "" for t in project.profile.targets]
         cookies = SessionCookies(keys, project.profile.name, hosts)
-        session = BrowserSession(channel=channel, headless=headless, cookies=cookies)
+        hide = headless if headless is not None else not SettingsStore(home).load().show_browser
+        session = BrowserSession(channel=channel, headless=hide, cookies=cookies)
         specs = [
             *browser_tools(
                 session,

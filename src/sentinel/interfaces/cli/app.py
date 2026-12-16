@@ -61,7 +61,8 @@ _STYLE = {CheckStatus.OK: "green", CheckStatus.WARN: "yellow", CheckStatus.MISSI
 ProjectOpt = Annotated[str, typer.Option("--project", "-p", help="Project name.")]
 
 
-def _services(headless: bool = True) -> Services:
+def _services(headless: bool | None = None) -> Services:
+    """``headless`` None follows the saved /browser setting."""
     return build_services(headless=headless)
 
 
@@ -270,7 +271,7 @@ def run(
     headed: Annotated[bool, typer.Option(help="Show the browser window.")] = False,
 ) -> None:
     """Run a QA task: plan, act through tools, collect evidence, report."""
-    services = _services(headless=not headed)
+    services = _services(headless=False if headed else None)
     cancel = CancellationToken()
     outcome: list[TaskResult | SentinelError] = []
 
@@ -655,7 +656,7 @@ def qa_design(
     max_cases: Annotated[int, typer.Option(min=1, max=30)] = 8,
 ) -> None:
     """Stages 1-2: explore the area and write draft test cases for you to review."""
-    services = _services(headless=not headed)
+    services = _services(headless=False if headed else None)
     result = _background(
         lambda cancel: services.qa.design(
             project,
@@ -689,7 +690,7 @@ def qa_run(
     no_input: Annotated[bool, typer.Option(help="Deny every approval prompt.")] = False,
 ) -> None:
     """Stages 3-5: run approved cases, re-check failures, write the QA report and Excel."""
-    services = _services(headless=not headed)
+    services = _services(headless=False if headed else None)
     result = _background(
         lambda cancel: services.qa.run(
             project,
@@ -714,7 +715,7 @@ def qa_full(
     auto: Annotated[bool, typer.Option(help="Approve the new cases without asking.")] = False,
 ) -> None:
     """All five stages: design, (you approve), run, re-check, report."""
-    services = _services(headless=not headed)
+    services = _services(headless=False if headed else None)
     design, run = _background(
         lambda cancel: services.qa.full(
             project,
@@ -983,10 +984,12 @@ def _home_screen(services: Services) -> None:
     actor = " -> ".join(routes.get("actor") or []) or "[red]not set[/]"
     planner = " -> ".join(routes.get("planner") or []) or "same as actor"
     keys = ", ".join(home.keys) or "[red]none[/]"
+    browser = "[green]shown live[/]" if home.show_browser else "hidden (background)"
     _logo()
     console.print(
         f"[dim]v{__version__} · QA agent for web and Android · everything stays on this PC[/]\n"
-        f"  models  actor {actor}  ·  planner {planner}\n  keys    {keys}"
+        f"  models  actor {actor}  ·  planner {planner}\n  keys    {keys}\n"
+        f"  browser {browser}  ·  /browser show or /browser hide to switch"
     )
     console.print(Panel(GUIDE, expand=False, border_style="green"))
     console.print(_skills_panel())
@@ -1019,7 +1022,7 @@ def _setup(services: Services) -> Services:
                 continue
             console.print("  Saved in the OS keyring.")
             changed = True
-            services = _services(headless=True)
+            services = _services()
         elif need.kind == "models":
             home = services.chat.home()
             if not home.keys:
@@ -1055,7 +1058,7 @@ def _setup(services: Services) -> Services:
                 f"  Using {provider}:{actor} (actions) and {provider}:{planner} (planning)."
             )
             changed = True
-    return _services(headless=True) if changed else services
+    return _services() if changed else services
 
 
 def _pick(count: int, question: str, default: int = 1) -> int:
@@ -1132,7 +1135,7 @@ def _login(services: Services, project: str, *, forget: bool) -> None:
 def _chat_loop(
     project: str, *, resume: bool, allow: list[Permission], headed: bool, start: bool
 ) -> None:
-    services = _services(headless=not headed)
+    services = _services(headless=False if headed else None)
     if start:
         _home_screen(services)
         services = _setup(services)
@@ -1213,7 +1216,7 @@ def auto_run(
     headed: HeadedOpt = False,
 ) -> None:
     """Hands-off QA: learn, design, run, re-check and save each feature. Ctrl+C stops it."""
-    services = _services(headless=not headed)
+    services = _services(headless=False if headed else None)
     sink = ConsoleProgressSink(console)
     if resume:
         job = _background(
