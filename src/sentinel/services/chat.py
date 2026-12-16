@@ -365,6 +365,7 @@ _CASE_FILE = re.compile(
     r"""(?P<q>["'])?(?P<path>(?:[A-Za-z]:[\\/]|[~.]?/|\\\\)[^"'<>|\n]*?\.(?:xlsx|xlsm|csv|docx))(?P=q)?(?=\s|$|[.,;])""",
     re.IGNORECASE,
 )
+_SLASH_COMMAND = re.compile(r"^/[A-Za-z-]+(?:\s|$)")  # "/import X", not "/home/me/x.csv"
 _EVERY = re.compile(r"\s*--every[ =]?(\d+)\b", re.IGNORECASE)
 _JSON = re.compile(r"\{.*\}", re.DOTALL)
 _LOCAL_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "::1")  # noqa: S104 - a name, not a bind
@@ -408,6 +409,7 @@ class ChatSession(BaseModel):
     history: list[ChatMessage]
     pending_site: str = ""  # a pasted URL waiting for its site type
     pending_request: str = ""  # what the person asked for while that question was open
+    pending_file: str = ""  # a test case file given before a project was picked
 
 
 class ProjectInfo(BaseModel):
@@ -650,18 +652,21 @@ class ChatService:
                 reply = self._login_status(session)
             elif url:
                 reply = self._url(session, url.group(1), sink)
-            elif text.startswith("/"):
+            elif text.startswith("/") and (
+                _SLASH_COMMAND.match(text) or not _CASE_FILE.match(text)
+            ):
                 reply = self._command(session, text, approvals, sink, grants, cancel)
+            elif file := _CASE_FILE.search(text):
+                # A file path in a sentence, or "PATH /import": read and review first; it
+                # runs only after the person picks how.
+                path = file.group("path").strip()
+                reply = self._command(session, f"/import {path}", approvals, sink, grants, cancel)
             elif not session.project:
                 reply = ChatReply(
                     kind="command",
                     text="First paste the URL of the site to test, or pick one:",
                     options=self.welcome(session).options,
                 )
-            elif (file := _CASE_FILE.search(text)) and session.project:
-                path = file.group("path").strip()
-                # Read and review first; it runs only after the person picks how.
-                reply = self._command(session, f"/import {path}", approvals, sink, grants, cancel)
             elif choice := browser_choice(text):
                 reply = self._command(
                     session, f"/browser {choice}", approvals, sink, grants, cancel
@@ -673,10 +678,30 @@ class ChatService:
                 reply = self._ask(session, text, approvals, sink, grants, cancel)
         except SentinelError as exc:
             reply = ChatReply(kind="error", text=str(exc))
+        if session.pending_file and session.project and not session.pending_site:
+            reply = self._pending_import(session, reply, approvals, sink, grants, cancel)
         reply.project = session.project
         if reply.kind != "exit":
             self._save(session, "sentinel", reply.text)
         return reply
+
+    def _pending_import(
+        self,
+        session: ChatSession,
+        reply: ChatReply,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """A project is open now: import the file given before it was picked."""
+        path, session.pending_file = session.pending_file, ""
+        try:
+            got = self._command(session, f"/import {path}", approvals, sink, grants, cancel)
+        except SentinelError as exc:
+            got = ChatReply(kind="error", text=str(exc))
+        lead = f"{reply.text}\n\nNow your file:\n" if reply.text else ""
+        return ChatReply(kind=got.kind, text=lead + got.text, options=got.options)
 
     def _model(
         self, session: ChatSession, text: str, sink: ProgressSink, *, saved: bool
@@ -1542,6 +1567,13 @@ class ChatService:
                 return done(body or "No model routes set.")
             case _:
                 pass
+        if not session.project and name == "import" and arg:
+            session.pending_file = arg
+            return done(
+                f"Got it: {arg.strip().strip(chr(34))}. Which site is it for? Paste its URL or "
+                "pick a project, and I'll import the file right after.",
+                self.welcome(session).options,
+            )
         if not session.project:
             return done(
                 "Pick a project first: paste a site URL, or use /open NAME.",
@@ -1606,7 +1638,7 @@ class ChatService:
             case "import":
                 if not arg:
                     return self._import_choices(project)
-                got = self._qa.import_cases(project, arg)
+                got = self._qa.import_cases(project, arg, sink=sink)
                 review = self._qa.review_file(project, got.file, sink=sink)
                 return _import_reply(got, review)
             case "runfile":
@@ -1795,6 +1827,10 @@ def _import_reply(got: ImportSummary, review: CaseReview) -> ChatReply:
         f"Read {len(got.cases)} test cases in {len(got.scenarios)} scenarios from {got.file}, "
         "kept in your order:"
     ]
+    if got.how == "model":
+        lines[0] += " (I read your headings with the model; check the steps below look right)"
+    elif got.how == "list":
+        lines[0] += " (no heading row, so I read the numbered lines under each title)"
     lines += [f"  {c.id} [{c.scenario}] {c.title}" for c in got.cases[:30]]
     if len(got.cases) > 30:
         lines.append(f"  ... and {len(got.cases) - 30} more")

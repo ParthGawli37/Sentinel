@@ -303,3 +303,119 @@ def test_import_without_a_path_offers_files_and_runfile_asks_how(
     ask = say("/runfile")
     assert ask.text.startswith("The review suggested changes")
     assert [o.command for o in ask.options][:2] == ["/runfile fixed", "/runfile asis"]
+
+
+def _workflow_workbook(path: Path) -> Path:
+    """A step-by-step workflow pack: a title, headings on row 3 in the team's own words,
+    one step per row, the workflow name only on its first row (merged cells)."""
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Workflows"
+    ws.append(["Shop - simple step by step workflows"])
+    ws.append([])
+    ws.append(["Workflow ID", "Workflow Name", "Step #", "Step Description",
+               "Expected Outcome", "Remarks"])  # fmt: skip
+    ws.append(["WF-01", "Add an item to the cart", 1, "Open the shop", "Home page shows", ""])
+    ws.append([None, None, 2, "Click Add on the first mug", None, "slow"])
+    ws.append([None, None, 3, "Open the cart", "The mug is in the cart", None])
+    ws.append(["WF-02", "Search", 1, "Type mug in Search", None, None])
+    ws.append([None, None, 2, "Press Enter", "Mugs are listed", None])
+    single = wb.create_sheet("Login")
+    single.append(["Step", "Action"])
+    single.append([1, "Open the login page"])
+    single.append([2, "Sign in with the test account"])
+    notes = wb.create_sheet("Read me")
+    notes.append(["Run these on staging only."])
+    wb.save(path)
+    return path
+
+
+def test_workflow_sheets_become_cases_whatever_the_headings(tmp_path: Path) -> None:
+    got = read_cases(_workflow_workbook(tmp_path / "flows.xlsx"))
+    assert got.how == "headings"
+    assert [c.title for c in got.cases] == [
+        "Add an item to the cart", "Search", "Login workflow 1",
+    ]  # fmt: skip
+    cart, search, login = got.cases
+    assert cart.steps == [
+        "Open the shop (expect: Home page shows)", "Click Add on the first mug", "Open the cart",
+    ]  # fmt: skip
+    assert cart.expected == "The mug is in the cart" and cart.ref["tc"] == "WF-01"
+    assert cart.ref["row"] == 3 and cart.ref["header"] == 2
+    assert search.steps == ["Type mug in Search", "Press Enter"]
+    assert login.steps == ["Open the login page", "Sign in with the test account"]
+    assert login.expected == "Each step works with no error" and login.scenario == "Login"
+
+
+def test_plain_numbered_lines_and_the_model_read_what_rules_cannot(tmp_path: Path) -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Flows"
+    for line in ["Log in", "1. Open the site", "2. Sign in", "Expected: the dashboard shows",
+                 "Add a member:", "- Open Members", "- Click Add", "Done."]:  # fmt: skip
+        ws.append([line])
+    wb.save(tmp_path / "lines.xlsx")
+    got = read_cases(tmp_path / "lines.xlsx")
+    assert got.how == "list" and [c.title for c in got.cases] == ["Log in", "Add a member"]
+    assert got.cases[0].steps == ["Open the site", "Sign in"]
+    assert got.cases[0].expected == "the dashboard shows"
+
+    # Headings no rule knows: the model says which column holds what.
+    with (tmp_path / "odd.csv").open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["Kaam", "Kadam", "Natija"])
+        w.writerow(["Login", "Open the site; sign in", "Dashboard shows"])
+    asked: list[str] = []
+
+    def mapper(prompt: str) -> str:
+        asked.append(prompt)
+        return (
+            'Sure: {"sheets": {"csv": {"header_row": 0, "columns": {"title": 0, '
+            '"steps": 1, "expected": 2, "bogus": 9}}, "Other": {}}}'
+        )
+
+    odd = read_cases(tmp_path / "odd.csv", mapper)
+    assert odd.how == "model" and "row 0: [0] Kaam | [1] Kadam" in asked[0]
+    case = odd.cases[0]
+    assert (case.title, case.steps, case.expected) == (
+        "Login", ["Open the site; sign in"], "Dashboard shows",
+    )  # fmt: skip
+    # Nothing found: say what was seen.
+    with pytest.raises(ConfigError, match=r"What I saw:\n  - csv, row 1: Kaam \| Kadam"):
+        read_cases(tmp_path / "odd.csv", lambda _p: "no idea")
+    with pytest.raises(ConfigError, match=r"No test cases found in odd\.csv"):
+        read_cases(tmp_path / "odd.csv")
+
+
+def test_parse_mapping_drops_what_does_not_fit() -> None:
+    from sentinel.history.case_import import parse_mapping
+
+    assert parse_mapping("not json", ["a"]) == {}
+    assert parse_mapping("{broken", ["a"]) == {}
+    assert parse_mapping('{"sheets": []}', ["a"]) == {}
+    raw = (
+        '{"sheets": {"a": {"header_row": 2, "columns": {"steps": 1, "title": true}}, '
+        '"b": {"columns": {"expected": 1}}, "c": {"columns": []}}}'
+    )
+    assert parse_mapping(raw, ["a", "b", "c"]) == {"a": (2, {"steps": 1})}
+
+
+def test_a_file_given_before_the_project_is_imported_after_it(shop: Path) -> None:
+    from tests.headless.test_chat import _chat, _Yes  # type: ignore[attr-defined]
+
+    pack = _workflow_workbook(shop / "flows.xlsx")
+    chat = _chat(shop, FakeLLM([]))
+    session = chat.start()
+    say = lambda text: chat.turn(  # noqa: E731
+        session, text, approvals=_Yes(), sink=RecordingProgressSink()
+    )
+    wait = say(f"/import {pack}")
+    assert "Which site is it for?" in wait.text and session.pending_file
+    done = say("/open shop")
+    assert session.project == "shop" and not session.pending_file
+    assert "Now your file:" in done.text and "Read 3 test cases" in done.text
+    # The path first, then /import, also works.
+    again = say(f'"{pack}" /import')
+    assert again.text.startswith("Read 3 test cases")

@@ -32,3 +32,25 @@
   added have no row in the file and appear in Sentinel's own report and workbook.
 - CLI: `sentinel cases import FILE -p NAME` (reads and reviews), `sentinel qa runfile
   [FILE] -p NAME [--fixed]`.
+
+## Update: any heading names, workflow sheets, file before project (16 Dec 2026)
+
+Parth's step-by-step workflow workbook was rejected ("No test cases found").
+
+- **Headings by meaning.** Exact names first, then words in the heading ("Step
+  Description" = steps, "Workflow Name" = title, "Expected Outcome" = expected,
+  "Step #" / "S.No" = step number; Status, Remarks, Date ... are ignored). Every sheet,
+  heading row anywhere in the first 40 rows. The data is checked too: a "Step" column
+  of plain numbers is the step number, and the steps are in the next text column.
+- **Workflow sheets.** One step per row, grouped by workflow ID or name (a blank cell,
+  as under merged cells, continues the one above; a step number back at 1 starts a new
+  one). Each workflow becomes one case; a step's expected result stays with the step
+  ("... (expect: ...)"), the last one is the case's. No expected column: "Each step
+  works with no error".
+- **The model, when the rules find nothing.** It gets the first 12 rows of each sheet
+  and answers which row is the heading and which column holds what (JSON, checked).
+- **Plain lines.** No heading row at all: a title line followed by numbered or bulleted
+  lines is a workflow; "Expected: ..." and "Precondition: ..." lines are kept.
+- **Nothing found** lists each sheet and the heading row it saw.
+- **Chat.** `/import FILE` with no project open remembers the file and imports it as
+  soon as a project is picked (URL or /open). "PATH /import" works like "/import PATH".

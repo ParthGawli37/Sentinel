@@ -103,6 +103,7 @@ class ImportSummary(BaseModel):
     cases: list[TestCase]
     scenarios: list[str]
     replaced: int = 0  # cases from an earlier import of the same file, now retired
+    how: str = "headings"  # headings | model | list: how the columns were understood
 
 
 class FileRunResult(BaseModel):
@@ -278,10 +279,26 @@ class QAService:
         return self._with(project_name, lambda p: CaseStore(p.db).update(case_id, **fields))
 
     # -- cases the person already wrote (ADR-019) -------------------------------------
-    def import_cases(self, project_name: str, path: str | Path) -> ImportSummary:
+    def import_cases(
+        self, project_name: str, path: str | Path, *, sink: ProgressSink | None = None
+    ) -> ImportSummary:
         """Read the person's own scenarios and cases, keep their order, approve them (a
-        person wrote them). Importing the same file again replaces the earlier copy."""
-        found = read_cases(Path(path))
+        person wrote them). Importing the same file again replaces the earlier copy.
+        Headings the rules do not know are read by the model (with ``sink``)."""
+        mapper: Callable[[str], str] | None = None
+        if self._reviewer is not None and sink is not None:
+            reviewer, progress = self._reviewer, sink
+
+            def read_headings(prompt: str) -> str:
+                progress.publish(
+                    ProgressEvent(kind="qa.import", message="reading the headings with the model")
+                )
+                answer = reviewer(progress).complete([Message(role="user", content=prompt)], [])
+                return answer.message.content or ""
+
+            mapper = read_headings
+
+        found = read_cases(Path(path), mapper)
 
         def store(p: Project) -> ImportSummary:
             cases = CaseStore(p.db)
@@ -299,8 +316,9 @@ class QAService:
                 for c in found.cases
             ]  # fmt: skip
             return ImportSummary(
-                file=found.file, cases=added, scenarios=found.scenarios, replaced=len(old)
-            )
+                file=found.file, cases=added, scenarios=found.scenarios, replaced=len(old),
+                how=found.how,
+            )  # fmt: skip
 
         return self._with(project_name, store)
 

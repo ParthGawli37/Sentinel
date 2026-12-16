@@ -794,8 +794,9 @@ def cases_import(
     """Import test cases you already wrote, keeping their order (approved, ready to run)."""
     services = _services()
     try:
-        got = services.qa.import_cases(project, file)
-        review = services.qa.review_file(project, got.file, sink=ConsoleProgressSink(console))
+        sink = ConsoleProgressSink(console)
+        got = services.qa.import_cases(project, file, sink=sink)
+        review = services.qa.review_file(project, got.file, sink=sink)
     except SentinelError as exc:
         raise _fail(exc) from exc
     _print_cases(got.cases)
