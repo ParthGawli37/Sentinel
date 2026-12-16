@@ -370,3 +370,27 @@ def test_typing_a_slash_suggests_the_skills() -> None:
     assert [t for t, _ in shown("/ex")] == ["/export ", "/explore ", "/exit"]
     assert shown("/qa login") == [] and shown("hello") == []
     assert cli._prompt_session() is None  # type: ignore[attr-defined]  # not a terminal in tests
+
+
+def test_suite_commands(home: Path) -> None:
+    from sentinel.history.cases import CaseStatus, CaseStore, Priority
+    from sentinel.workspace import ProjectStore
+
+    runner.invoke(cli.app, ["project", "create", "shop", "--url", "https://shop.test"])
+    none = runner.invoke(cli.app, ["suite", "save", "Smoke", "-p", "shop"])
+    assert none.exit_code == 2 and "No approved" in none.output
+    project = ProjectStore(home).open("shop")
+    CaseStore(project.db).add(
+        title="Home loads", area="Home", priority=Priority.HIGH, steps=["Open /"],
+        expected="200", status=CaseStatus.APPROVED,
+    )  # fmt: skip
+    project.close()
+    saved = runner.invoke(cli.app, ["suite", "save", "Smoke", "-p", "shop"])
+    assert saved.exit_code == 0 and "Smoke" in saved.output and "Home loads" in saved.output
+    assert "Smoke" in runner.invoke(cli.app, ["suite", "list", "-p", "shop"]).output
+    assert "TC-01" in runner.invoke(cli.app, ["suite", "show", "Smoke", "-p", "shop"]).output
+    assert runner.invoke(cli.app, ["suite", "show", "Nope", "-p", "shop"]).exit_code == 2
+    out = runner.invoke(cli.app, ["suite", "export", "Smoke", "-p", "shop", "-f", "word"])
+    assert out.exit_code == 0 and ".docx" in out.output
+    bad = runner.invoke(cli.app, ["suite", "run", "Smoke", "-p", "shop", "-c", "TC-09"])
+    assert bad.exit_code == 2 and "TC-09" in bad.output

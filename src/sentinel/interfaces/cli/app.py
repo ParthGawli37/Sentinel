@@ -24,6 +24,7 @@ from rich.table import Table
 from sentinel import __version__
 from sentinel.core.errors import SentinelError
 from sentinel.history.cases import CaseStatus, TestCase
+from sentinel.history.suites import Suite
 from sentinel.interfaces.cli.ports import ConsoleApprovalPort, ConsoleProgressSink
 from sentinel.policy import EnvClass, Permission
 from sentinel.reporting import Verification
@@ -47,6 +48,7 @@ knowledge_app = typer.Typer(help="What Sentinel has learned about an app.")
 schedule_app = typer.Typer(help="Recurring tasks that `sentinel watch` runs unattended.")
 qa_app = typer.Typer(help="QA workflow: design test cases, run them, re-check failures, report.")
 cases_app = typer.Typer(help="Review test cases: list, show, approve, retire, edit, export.")
+suite_app = typer.Typer(help="Test suites: lock approved cases in order, run all or part.")
 app.add_typer(project_app, name="project")
 app.add_typer(models_app, name="models")
 app.add_typer(keys_app, name="keys")
@@ -55,6 +57,7 @@ app.add_typer(knowledge_app, name="knowledge")
 app.add_typer(schedule_app, name="schedule")
 app.add_typer(qa_app, name="qa")
 app.add_typer(cases_app, name="cases")
+app.add_typer(suite_app, name="suite")
 console = Console()
 
 _STYLE = {CheckStatus.OK: "green", CheckStatus.WARN: "yellow", CheckStatus.MISSING: "red"}
@@ -763,6 +766,98 @@ def qa_run(
         )
     )
     _print_qa_run(result)
+
+
+@suite_app.command("save")
+def suite_save(
+    name: Annotated[str, typer.Argument(help='Suite name, e.g. "Release 1.4".')],
+    project: ProjectOpt,
+) -> None:
+    """Lock the approved test cases as a suite, in the app's order."""
+    try:
+        suite = _services().qa.save_suite(project, name)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"Suite [bold]{suite.name}[/] locked: {len(suite.cases)} cases.")
+    _print_suite(suite)
+
+
+@suite_app.command("list")
+def suite_list(project: ProjectOpt) -> None:
+    """Every suite with its size and last result."""
+    table = Table("Suite", "Cases", "Modules", "Runs", "Last result")
+    for v in _services().qa.suites(project):
+        last = f"{v.last_passed}/{v.last_total} passed" if v.runs else "-"
+        table.add_row(
+            v.suite.name, str(len(v.suite.cases)), str(len(v.suite.modules())), str(v.runs), last
+        )
+    console.print(table)
+
+
+@suite_app.command("show")
+def suite_show(
+    name: Annotated[str, typer.Argument(help="Suite name.")], project: ProjectOpt
+) -> None:
+    """The order a suite runs in."""
+    try:
+        suite, _ = _services().qa.suite(project, f'"{name}"')
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    _print_suite(suite)
+
+
+@suite_app.command("run")
+def suite_run(
+    name: Annotated[str, typer.Argument(help="Suite name.")],
+    project: ProjectOpt,
+    module: Annotated[
+        list[str] | None, typer.Option("--module", "-m", help="Only these modules.")
+    ] = None,
+    case: Annotated[
+        list[str] | None, typer.Option("--case", "-c", help="Only these cases.")
+    ] = None,
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+    no_input: Annotated[bool, typer.Option(help="Deny every approval prompt.")] = False,
+) -> None:
+    """Run a suite in its saved order: all of it, some modules or some cases."""
+    services = _services(headless=False if headed else None)
+    scope = ", ".join([*(module or []), *(case or [])])
+    try:
+        result = _background(
+            lambda cancel: services.qa.run_suite(
+                project,
+                f'"{name}" {scope}',
+                approvals=ConsoleApprovalPort(console, assume_no=no_input),
+                sink=ConsoleProgressSink(console),
+                grants=allow or [],
+                cancel=cancel,
+            )
+        )
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    _print_qa_run(result.run)
+
+
+@suite_app.command("export")
+def suite_export(
+    name: Annotated[str, typer.Argument(help="Suite name.")],
+    project: ProjectOpt,
+    fmt: Annotated[str, typer.Option("--format", "-f", help="excel or word")] = "excel",
+) -> None:
+    """The suite with its results as the QA workbook or document."""
+    try:
+        path = _services().qa.export_suite(project, f'"{name}" {fmt}')
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"Saved: {path}")
+
+
+def _print_suite(suite: Suite) -> None:
+    table = Table("#", "Module", "Scenario", "Case", "Title")
+    for i, c in enumerate(suite.cases, 1):
+        table.add_row(str(i), c.area, c.scenario, c.id, c.title)
+    console.print(table)
 
 
 @qa_app.command("full")

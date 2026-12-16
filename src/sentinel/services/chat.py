@@ -25,6 +25,7 @@ from sentinel.core.ids import new_id
 from sentinel.history.auto import JobStatus
 from sentinel.history.cases import CaseStatus, CaseStore, ChatMessage
 from sentinel.history.store import HistoryStore, TaskStatus
+from sentinel.history.suites import Suite
 from sentinel.llm.client import LLMClient
 from sentinel.llm.types import Message
 from sentinel.policy.engine import EnvClass, Permission
@@ -184,9 +185,13 @@ Commands:
   /import [FILE]      your own test cases (Excel, CSV, Word): read, reviewed, kept in order
                       (or drag the file into this window)
   /runfile fixed|asis run imported cases in order; results go into a copy of the file
+  /suite save NAME    lock the approved cases as a suite, in the app's order
+  /suite run NAME [MODULES|IDS]  run a suite in order: all, some modules or some cases
+  /suite [show NAME]  list suites, or one suite's run order
+  /suite export NAME excel|word  the suite with its results as a QA document
   /run TEXT           run a task now
   /qa AREA            plan scenarios and write test cases for an area
-  /explore [AREA]     map every module's workflow (saved as it goes; resumes)
+  /explore [AREA]     read the menu, then explore it in order (resumes; remap, restart)
   /workflows          the workflows written down so far
   /auto A, B [--every MIN]  test features hands-off: learn, design, run, save
                       (Ctrl+C stops; --every repeats the cases until stopped)
@@ -215,6 +220,7 @@ SKILLS: list[tuple[str, list[tuple[str, str]]]] = [
     ("Test", [
         ("/qa AREA", "scenarios and test cases"),
         ("/import [FILE]", "your own cases, reviewed first"),
+        ("/suite save|run NAME", "lock cases as a suite, run in order"),
         ("/runall", "run all cases (one yes)"),
         ("/auto A, B", "hands-off: learn, design, run, save"),
         ("/recheck ID", "replay a failure without the model"),
@@ -260,6 +266,7 @@ ALLOWED_OPTION_COMMANDS = (
     "/runcases ",
     "/runfile ",
     "/runall ",
+    "/suite ",
     "/approve ",
     "/export ",
 )
@@ -1176,6 +1183,112 @@ class ChatService:
             options=self._explore_options(area, finished and bool(flows)),
         )
 
+    def _suite_command(
+        self,
+        session: ChatSession,
+        arg: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """/suite [list|save NAME|show NAME|run NAME [MODULES or CASE IDS]|export NAME
+        [excel|word]] (ADR-020)."""
+        project = session.project
+        verb, _, rest = arg.strip().partition(" ")
+        verb, rest = verb.lower(), rest.strip()
+        if verb not in ("", "list", "save", "show", "run", "export"):
+            verb, rest = "show", arg.strip()  # "/suite Release 1.4" shows it
+
+        def reply(text: str, options: list[ChatOption] | None = None) -> ChatReply:
+            return ChatReply(kind="command", text=text, options=options or [])
+
+        if verb in ("", "list"):
+            views = self._qa.suites(project)
+            if not views:
+                return reply(
+                    "No suites yet. Approve your test cases, then lock them with "
+                    '/suite save "NAME".',
+                    [ChatOption(label="Show test cases", command="/cases", recommended=True)],
+                )
+            lines = ["Suites (locked; each runs in its saved order):"]
+            for v in views:
+                last = (
+                    f"last run {v.last_passed} of {v.last_total} passed"
+                    + (f" ({v.last_scope})" if v.last_scope else "")
+                    if v.runs
+                    else "not run yet"
+                )
+                lines.append(
+                    f"  {v.suite.name}: {len(v.suite.cases)} cases, "
+                    f"{len(v.suite.modules())} modules, {last}"
+                )
+            newest = views[-1].suite.name
+            return reply(
+                "\n".join(lines),
+                [
+                    ChatOption(label=f"Run {newest} (all)", command=f'/suite run "{newest}"',
+                               recommended=True),
+                    ChatOption(label=f"Show the order of {newest}",
+                               command=f'/suite show "{newest}"'),
+                ],
+            )  # fmt: skip
+        if verb == "save":
+            suite = self._qa.save_suite(project, rest)
+            lines = [f"Suite {suite.name} locked: {len(suite.cases)} cases, in this order:"]
+            lines += _suite_lines(suite)
+            return reply(
+                "\n".join(lines),
+                [
+                    ChatOption(label="Run the whole suite (one yes)",
+                               command=f'/suite run "{suite.name}"', recommended=True),
+                    ChatOption(label="Save it as an Excel workbook",
+                               command=f'/suite export "{suite.name}" excel'),
+                ],
+            )  # fmt: skip
+        if verb == "show":
+            suite, _ = self._qa.suite(project, rest)
+            lines = [f"Suite {suite.name} ({len(suite.cases)} cases), run in this order:"]
+            lines += _suite_lines(suite)
+            options = [
+                ChatOption(label="Run the whole suite (one yes)",
+                           command=f'/suite run "{suite.name}"', recommended=True),
+            ] + [
+                ChatOption(label=f"Run only {m}", command=f'/suite run "{suite.name}" {m}')
+                for m in suite.modules()[:2]
+            ]  # fmt: skip
+            return reply("\n".join(lines), options)
+        if verb == "export":
+            return reply(f"Saved: {self._qa.export_suite(project, rest)}")
+        suite, scope = self._qa.suite(project, rest)
+        count = len(suite.select(scope))
+        answer = approvals.request(
+            ApprovalRequest(
+                action=f"run suite {suite.name}: {count} case(s) in its saved order"
+                + (f" (only {scope})" if scope else ""),
+                target=suite.name,
+                permission="review",
+                reason="one yes for the whole run; clicking and typing on test sites",
+            )
+        )
+        if answer is not ApprovalDecision.ALLOW:
+            return reply("OK, not running it.")
+        result = self._qa.run_suite(
+            project, rest, approvals=approvals, sink=sink, grants=grants, cancel=cancel
+        )
+        out = _qa_reply(result.run)
+        out.text = (
+            f"Suite {result.suite}" + (f" ({result.scope})" if result.scope else "") + ": "
+        ) + out.text
+        out.options = [
+            o for o in out.options if o.command not in ("/runcases", "/export word")
+        ] + [
+            ChatOption(label="Run the whole suite again", command=f'/suite run "{suite.name}"'),
+            ChatOption(label="Save the suite with results as Excel",
+                       command=f'/suite export "{suite.name}" excel'),
+        ]  # fmt: skip
+        return self._next(session, sink, out)
+
     def _import_choices(self, project: str) -> ChatReply:
         files = self._qa.case_files(project)
         inbox = self._qa.inbox(project)
@@ -1394,6 +1507,8 @@ class ChatService:
                     case_ids=arg.replace(",", " ").split(),
                 )  # fmt: skip
                 return self._next(session, sink, _qa_reply(run))
+            case "suite" | "suites":
+                return self._suite_command(session, arg, approvals, sink, grants, cancel)
             case "import":
                 if not arg:
                     return self._import_choices(project)
@@ -1541,6 +1656,7 @@ def parse_intent(raw: str) -> Intent:
         "/runall",
         "/explore",
         "/workflows",
+        "/suite",
     )
     options = [
         o
@@ -1555,6 +1671,18 @@ def parse_intent(raw: str) -> Intent:
         o.recommended = False
     intent.options = best + rest
     return intent
+
+
+def _suite_lines(suite: Suite) -> list[str]:
+    lines: list[str] = []
+    module = None
+    for i, case in enumerate(suite.cases, 1):
+        if case.area != module:
+            module = case.area
+            lines.append(f"  {module or 'Other'}")
+        scenario = f"[{case.scenario}] " if case.scenario else ""
+        lines.append(f"    {i}. {case.id} {scenario}{case.title}")
+    return lines[:120]
 
 
 def _run_choices(file: str = "") -> list[ChatOption]:

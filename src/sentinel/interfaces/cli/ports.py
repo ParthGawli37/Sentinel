@@ -84,6 +84,8 @@ class ConsoleProgressSink:
                     c.print(f"  report: {event.data['report']}")
             case "qa.designed":
                 c.print(Panel(event.message, title="New test cases", expand=False))
+            case "qa.suite":
+                c.print(f"\n[bold green]Suite[/] {event.message}")
             case "qa.case":
                 c.print(f"\n[bold cyan]Test case[/] {event.message}")
             case "qa.recheck":

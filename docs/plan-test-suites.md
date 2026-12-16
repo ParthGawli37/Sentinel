@@ -1,6 +1,6 @@
 # Plan: test suites (lock, run all / one module / one case, web + API + Android)
 
-Status: proposed 16 Dec 2026, waiting for Parth's go. Source: Parth: "after finalizing one
+Status: approved 16 Dec 2026 (order: steps 1+2, review, then 3, review, then 4). Steps 1 and 2 built (ADR-020, ADR-016 update). Source: Parth: "after finalizing one
 full suite it should be capable of executing the full suite or unit, and should support
 API and APK also; instead of randomly exploring or testing make it follow an order".
 

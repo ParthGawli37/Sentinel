@@ -873,3 +873,44 @@ def test_browser_can_be_shown_live_or_hidden_and_it_is_remembered(tmp_path: Path
     assert _chat(tmp_path, FakeLLM([])).show_browser()  # a new start remembers it
     assert "hidden" in say("/browser off").text
     assert say("/browser sideways").kind == "error"
+
+
+def test_suite_commands_in_chat(shop: Path) -> None:
+    from sentinel.history.cases import CaseStatus, Priority
+
+    project = ProjectStore(shop).open("shop")
+    for title, area in (("Cart opens", "Cart"), ("Home loads", "Home")):
+        CaseStore(project.db).add(title=title, area=area, priority=Priority.HIGH,
+                                  steps=[f"Open {SITE}/"], expected="HTTP 200",
+                                  status=CaseStatus.APPROVED)  # fmt: skip
+    project.close()
+    llm = FakeLLM(
+        [
+            "1. Run it",
+            call("http_get", url=SITE + "/"),
+            call("case_result", status="passed", actual="Home shown", evidence_ids=[]),
+            call("finish", summary="passed", passed=True),
+            "Nothing else.",
+        ]
+    )
+    chat = _chat(shop, llm)
+    session = chat.start("shop")
+    yes = _Yes()
+    say = lambda text: chat.turn(session, text, approvals=yes, sink=RecordingProgressSink())  # noqa: E731
+
+    assert say("/suite").text.startswith("No suites yet")
+    saved = say('/suite save "Smoke"')
+    assert "Suite Smoke locked: 2 cases" in saved.text and "1. TC-01 Cart opens" in saved.text
+    assert saved.options[0].command == '/suite run "Smoke"'
+    assert "Smoke: 2 cases, 2 modules, not run yet" in say("/suite list").text
+    shown = say("/suite Smoke")
+    assert "run in this order" in shown.text
+    assert shown.options[1].command == '/suite run "Smoke" Cart'
+    ran = say("/suite run Smoke TC-02")
+    assert (
+        len(yes.asked) == 1 and "1 case(s) in its saved order (only TC-02)" in yes.asked[0].action
+    )
+    assert ran.text.startswith("Suite Smoke (TC-02): 1 of 1 passed.")
+    assert '/suite run "Smoke"' in [o.command for o in ran.options]
+    assert "last run 1 of 1 passed (TC-02)" in say("/suite").text
+    assert say("/suite export Smoke word").text.startswith("Saved: ")

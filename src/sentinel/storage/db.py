@@ -145,6 +145,18 @@ CREATE TABLE IF NOT EXISTS nav_items (
     task_id TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS suites (
+    name TEXT NOT NULL,
+    key TEXT PRIMARY KEY,
+    cases TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS suite_runs (
+    batch TEXT PRIMARY KEY,
+    suite TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS auto_jobs (
     id TEXT PRIMARY KEY,
     status TEXT NOT NULL,

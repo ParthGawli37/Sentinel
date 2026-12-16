@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import re
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,6 +32,7 @@ from sentinel.history.cases import (
     TestCase,
 )
 from sentinel.history.store import HistoryStore, TaskStatus
+from sentinel.history.suites import Suite, SuiteStore, ordered
 from sentinel.llm.client import LLMClient
 from sentinel.llm.types import Message
 from sentinel.policy.engine import EnvClass, Permission
@@ -106,6 +108,20 @@ class ImportSummary(BaseModel):
 class FileRunResult(BaseModel):
     run: QaRunResult
     results: str  # the copy of the person's file with Status / Actual Result filled in
+
+
+class SuiteView(BaseModel):
+    suite: Suite
+    runs: int
+    last_scope: str = ""
+    last_passed: int = 0
+    last_total: int = 0
+
+
+class SuiteRunResult(BaseModel):
+    suite: str
+    scope: str
+    run: QaRunResult
 
 
 class RecheckReport(BaseModel):
@@ -448,6 +464,22 @@ class QAService:
                 "No approved test cases. Design some with `sentinel qa design`, review them "
                 "with `sentinel cases list`, then `sentinel cases approve all`."
             )
+        return self._execute(
+            project_name, selected, approvals, sink, grants, cancel, recheck, max_steps
+        )
+
+    def _execute(
+        self,
+        project_name: str,
+        selected: list[TestCase],
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: Iterable[Permission],
+        cancel: CancellationToken | None,
+        recheck: bool = True,
+        max_steps: int = 25,
+    ) -> QaRunResult:
+        """Run these cases in this order, re-check failures, write the report."""
         cancel = cancel or CancellationToken()
         grants = self.run_grants(project_name, grants)
         batch = new_id("qa")
@@ -596,6 +628,97 @@ class QAService:
                 lambda p: FindingStore(p.db).set_status(finding.id, Verification.VERIFIED, note),
             )
         return RecheckReport(finding=finding, replay_task=replay.task_id, result=verdict)
+
+    # -- Suites (ADR-020) ------------------------------------------------------------
+    def save_suite(self, project_name: str, name: str) -> Suite:
+        """Lock the approved cases, in the app's order, as a suite."""
+
+        def save(p: Project) -> Suite:
+            cases = CaseStore(p.db).list(CaseStatus.APPROVED)
+            modules = [f.module for f in KnowledgeStore(p.db).workflows()]
+            return SuiteStore(p.db).save(name, ordered(cases, modules))
+
+        return self._with(project_name, save)
+
+    def suites(self, project_name: str) -> list[SuiteView]:
+        def views(p: Project) -> list[SuiteView]:
+            store, cases = SuiteStore(p.db), CaseStore(p.db)
+            out: list[SuiteView] = []
+            for suite in store.list():
+                runs = store.runs(suite.name)
+                last = cases.runs(batch=runs[-1].batch) if runs else []
+                out.append(
+                    SuiteView(
+                        suite=suite,
+                        runs=len(runs),
+                        last_scope=runs[-1].scope if runs else "",
+                        last_passed=sum(r.status is RunStatus.PASSED for r in last),
+                        last_total=len(last),
+                    )
+                )
+            return out
+
+        return self._with(project_name, views)
+
+    def suite(self, project_name: str, text: str) -> tuple[Suite, str]:
+        """The suite named at the start of ``text`` (quotes optional), and the rest."""
+        return self._with(project_name, lambda p: SuiteStore(p.db).split(text))
+
+    def run_suite(
+        self,
+        project_name: str,
+        text: str,
+        *,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: Iterable[Permission] = (),
+        cancel: CancellationToken | None = None,
+    ) -> SuiteRunResult:
+        """Run a suite in its locked order: all of it, some modules or some cases."""
+        suite, scope = self.suite(project_name, text)
+        selected = suite.select(scope)
+        sink.publish(
+            ProgressEvent(
+                kind="qa.suite",
+                message=f"{suite.name}: {len(selected)} case(s) in order"
+                + (f" ({scope})" if scope else ""),
+            )
+        )
+        run = self._execute(project_name, selected, approvals, sink, grants, cancel)
+        if run.runs:
+            self._with(
+                project_name, lambda p: SuiteStore(p.db).add_run(run.batch, suite.name, scope)
+            )
+        return SuiteRunResult(suite=suite.name, scope=scope, run=run)
+
+    def export_suite(self, project_name: str, text: str, fmt: str = "excel") -> str:
+        """A suite as the QA workbook or document, with the results of its own runs."""
+        suite, rest = self.suite(project_name, text)
+        kind = (rest or fmt).lower().strip()
+        if kind not in ("excel", "xlsx", "word", "docx"):
+            raise ConfigError("Export as excel or word.")
+
+        def build(p: Project) -> tuple[QaDocData, Path]:
+            batches = {r.batch for r in SuiteStore(p.db).runs(suite.name)}
+            runs = [r for r in CaseStore(p.db).runs() if r.batch in batches]
+            target = p.profile.targets[0].url if p.profile.targets else ""
+            data = build_doc_data(
+                project=f"{p.profile.name} - {suite.name}",
+                url=target,
+                generated_at=datetime.now(UTC).isoformat(),
+                cases=suite.cases,
+                runs=runs,
+                findings=FindingStore(p.db).list(),
+                workflows=KnowledgeStore(p.db).workflows(),
+            )
+            return data, p.root / "reports"
+
+        data, folder = self._with(project_name, build)
+        excel_tpl, word_tpl = templates(self._home / "templates")
+        stem = re.sub(r"[^\w.-]+", "-", f"{project_name}-suite-{suite.name}").strip("-")
+        if kind in ("word", "docx"):
+            return str(fill_word(word_tpl, folder / f"{stem}.docx", data))
+        return str(fill_excel(excel_tpl, folder / f"{stem}.xlsx", data))
 
     # -- Stage 5: report -----------------------------------------------------------
     def batches(self, project_name: str) -> list[str]:
