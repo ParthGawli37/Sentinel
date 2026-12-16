@@ -395,3 +395,17 @@ def test_suite_commands(home: Path) -> None:
     assert out.exit_code == 0 and ".docx" in out.output
     bad = runner.invoke(cli.app, ["suite", "run", "Smoke", "-p", "shop", "-c", "TC-09"])
     assert bad.exit_code == 2 and "TC-09" in bad.output
+
+
+def test_models_tier_and_rank(home: Path) -> None:
+    assert runner.invoke(cli.app, ["models", "use", "planner", "nim:big"]).exit_code == 0
+    out = runner.invoke(cli.app, ["models", "use", "backup", "nim:a", "nim:b"])
+    assert "backup: nim:a -> nim:b" in out.output
+    added = runner.invoke(cli.app, ["models", "use", "backup", "nim:c", "--add"])
+    assert "backup: nim:a -> nim:b -> nim:c" in added.output
+    assert "tier 1" in runner.invoke(cli.app, ["models", "tier", "nim:big", "1"]).output
+    assert runner.invoke(cli.app, ["models", "tier", "nim:big", "12"]).exit_code == 2
+    ranked = runner.invoke(cli.app, ["models", "rank"])
+    assert ranked.exit_code == 0 and "nim:big" in ranked.output and "Usual start" in ranked.output
+    shown = runner.invoke(cli.app, ["models", "show"]).output
+    assert "planner tries, in order: nim:big -> nim:a -> nim:b -> nim:c" in shown

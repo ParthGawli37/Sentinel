@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any, Protocol, cast
 
 import httpx2
 import openai
-from openai.types.chat import ChatCompletion
+from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
 from sentinel.core.errors import ProviderError
 from sentinel.llm.types import Completion, Message, ToolCall, ToolSchema, Usage
@@ -90,6 +91,62 @@ class OpenAICompatClient:
             provider=self.provider,
             model=self.model,
             usage=usage,
+        )
+
+    def complete_streaming(
+        self,
+        messages: list[Message],
+        tools: list[ToolSchema],
+        on_first: Callable[[], None],
+    ) -> Completion:
+        """Like ``complete``, but streamed: ``on_first`` is called as soon as the model
+        starts answering, so a router can tell a slow model from a dead one (ADR-021)."""
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": [_to_wire(m) for m in messages],
+            "temperature": 0.2,
+            "stream": True,
+        }
+        if tools:
+            kwargs["tools"] = [_tool_wire(t) for t in tools]
+            kwargs["tool_choice"] = "auto"
+        text: list[str] = []
+        calls: dict[int, dict[str, str]] = {}
+        started = False
+        try:
+            stream = cast(
+                "openai.Stream[ChatCompletionChunk]", self._client.chat.completions.create(**kwargs)
+            )
+            for chunk in stream:
+                if not started:
+                    started = True
+                    on_first()
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                if delta.content:
+                    text.append(delta.content)
+                for tc in delta.tool_calls or []:
+                    slot = calls.setdefault(tc.index, {"id": "", "name": "", "args": ""})
+                    if tc.id:
+                        slot["id"] = tc.id
+                    if tc.function is not None and tc.function.name:
+                        slot["name"] += tc.function.name
+                    if tc.function is not None and tc.function.arguments:
+                        slot["args"] += tc.function.arguments
+        except openai.APIError as exc:
+            raise ProviderError(f"{self.provider}:{self.model} failed: {exc}") from exc
+        if not started:
+            raise ProviderError(f"{self.provider}:{self.model} returned nothing")
+        tool_calls = [
+            ToolCall(id=c["id"] or f"call_{i}", name=c["name"], arguments=c["args"] or "{}")
+            for i, c in sorted(calls.items())
+            if c["name"]
+        ]
+        return Completion(
+            message=Message(role="assistant", content="".join(text), tool_calls=tool_calls),
+            provider=self.provider,
+            model=self.model,
         )
 
     def list_models(self) -> list[str]:

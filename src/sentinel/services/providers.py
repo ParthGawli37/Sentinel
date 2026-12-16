@@ -10,9 +10,22 @@ from pydantic import BaseModel
 from sentinel.core.errors import ConfigError, SentinelError
 from sentinel.llm.client import LLMClient, OpenAICompatClient
 from sentinel.llm.providers import PROVIDERS, ModelRoute, get_provider, resolve_key
-from sentinel.llm.router import FallbackHook, Router
+from sentinel.llm.router import PROBE_EVERY, FallbackHook, RouteHealth, Router
+from sentinel.llm.stats import ModelStats
 from sentinel.workspace.keys import KeyStore, MemoryKeyStore
 from sentinel.workspace.settings import ROLES, SettingsStore
+
+
+class ModelRank(BaseModel):
+    """One model in `sentinel models rank`: its skill tier, roles and measured speed."""
+
+    route: str
+    tier: int | None = None
+    roles: list[str]
+    p50: float | None = None  # seconds to the first token, usual
+    p90: float | None = None  # seconds to the first token, slow end
+    samples: int = 0
+    fail_rate: float = 0.0
 
 
 class ProviderStatus(BaseModel):
@@ -28,8 +41,8 @@ ClientFactory = Callable[[ModelRoute, bool], LLMClient]
 
 # A route with backups after it gives up quickly, so a dead primary does not hang the
 # chat; the last route of a chain waits longer and retries.
-FIRST_TIMEOUT = 25.0
-LAST_TIMEOUT = 60.0
+FIRST_TIMEOUT = 60.0  # a silent route is hedged after a few seconds anyway (router)
+LAST_TIMEOUT = 90.0
 
 
 class ProviderService:
@@ -38,6 +51,10 @@ class ProviderService:
         self._keys: KeyStore = keys or MemoryKeyStore()
         self._from_env = dict(env)
         self._env: dict[str, str] = {}
+        # One view of which models are down, for every router of this process (ADR-021).
+        self.health = RouteHealth(
+            probe_every=PROBE_EVERY, stats=ModelStats(home / "model-stats.json")
+        )
         self._reload()
 
     def _reload(self) -> None:
@@ -115,11 +132,17 @@ class ProviderService:
         roles = self._settings.load().roles
         return {role: roles.get(role, []) for role in ROLES}
 
-    def set_routes(self, role: str, specs: list[str]) -> list[str]:
+    def set_routes(self, role: str, specs: list[str], *, add: bool = False) -> list[str]:
+        """Replace the role's models (or, with ``add``, append to them; repeats dropped)."""
         if role not in ROLES:
             raise ConfigError(f"Unknown role '{role}'. Roles: {', '.join(ROLES)}.")
-        routes = [str(ModelRoute.parse(s)) for s in specs]
         settings = self._settings.load()
+        before = settings.roles.get(role, []) if add else []
+        routes: list[str] = []
+        for spec in [*before, *specs]:
+            route = str(ModelRoute.parse(spec))
+            if route not in routes:
+                routes.append(route)
         settings.roles[role] = routes
         self._settings.save(settings)
         return routes
@@ -157,23 +180,75 @@ class ProviderService:
                 if p.key_env
             )
             raise ConfigError(f"No API key found for the configured models. Set: {keys}.")
-        return Router(chain, on_fallback=on_fallback, on_backup=on_backup)
+        tiers = self._settings.load().tiers
+        return Router(
+            chain,
+            on_fallback=on_fallback,
+            on_backup=on_backup,
+            health=self.health,
+            tier=tiers.get,
+        )
 
     def chain(self, role: str, specs: list[str] | None = None) -> list[str]:
-        """The role's own models, then the backups: the `backup` role, then the other
-        roles' models. Within the backups, models of the primary's provider come first,
-        so one NIM key keeps working when one NIM model is down (ADR-021)."""
+        """The role's own models, then the backups: the `backup` role and the other
+        roles' models. Backups as good as the primary (by skill tier) come first, the
+        faster first; weaker ones are a last resort. Without tiers, models of the
+        primary's provider come first, so one NIM key keeps working (ADR-021)."""
         routes = self.routes()
         own = specs if specs is not None else (routes.get(role) or routes.get("actor") or [])
         extra = [*routes.get("backup", []), *(s for r in ROLES if r != role for s in routes[r])]
         first = own[0].split(":", 1)[0] if own else ""
-        backups = [s for s in extra if s.split(":", 1)[0] == first]
-        backups += [s for s in extra if s not in backups]
+        tiers = self._settings.load().tiers
+        top = tiers.get(own[0]) if own else None
+
+        def key(spec: str) -> tuple[int, int, int, float]:
+            tier = tiers.get(spec)
+            # equal or better first; not rated next; weaker last
+            group = 1 if tier is None or top is None else 0 if tier <= top else 2
+            same = 0 if spec.split(":", 1)[0] == first else 1
+            p50 = self.health.stats.speed(spec).percentile(0.5)
+            return (group, tier if tier is not None else 99, same, p50 if p50 is not None else 0)
+
+        backups = sorted(dict.fromkeys(extra), key=key)
         out: list[str] = []
         for spec in [*own, *backups]:
             if spec not in out:
                 out.append(spec)
         return out
+
+    def set_tier(self, spec: str, tier: int) -> str:
+        """Rate a model's skill: 1 = best. 0 removes the rating."""
+        route = str(ModelRoute.parse(spec))
+        if tier < 0 or tier > 9:
+            raise ConfigError("Use a tier from 1 (best) to 9, or 0 to remove it.")
+        settings = self._settings.load()
+        if tier:
+            settings.tiers[route] = tier
+        else:
+            settings.tiers.pop(route, None)
+        self._settings.save(settings)
+        return route
+
+    def rank(self) -> list[ModelRank]:
+        """Every configured or rated model, best tier first, with its measured speed."""
+        routes = self.routes()
+        tiers = self._settings.load().tiers
+        names = list(dict.fromkeys([*(s for r in ROLES for s in routes[r]), *tiers]))
+        out: list[ModelRank] = []
+        for spec in names:
+            speed = self.health.stats.speed(spec)
+            out.append(
+                ModelRank(
+                    route=spec,
+                    tier=tiers.get(spec),
+                    roles=[r for r in ROLES if spec in routes[r]],
+                    p50=speed.percentile(0.5),
+                    p90=speed.percentile(0.9),
+                    samples=len(speed.seconds),
+                    fail_rate=speed.fail_rate,
+                )
+            )
+        return sorted(out, key=lambda m: (m.tier or 99, m.p50 if m.p50 is not None else 99))
 
     def secrets(self) -> list[str]:
         """Configured key values, so they can be redacted everywhere."""

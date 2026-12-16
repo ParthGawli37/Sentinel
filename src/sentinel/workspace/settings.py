@@ -12,6 +12,8 @@ ROLES = ("planner", "actor", "backup")  # backup: tried when a role's own models
 class Settings(BaseModel):
     roles: dict[str, list[str]] = Field(default_factory=dict[str, list[str]])
     show_browser: bool = False  # watch runs live in a browser window (/browser show)
+    # Skill tier of each model, 1 = best (`sentinel models tier ROUTE N`, ADR-021).
+    tiers: dict[str, int] = Field(default_factory=dict[str, int])
 
 
 class SettingsStore:

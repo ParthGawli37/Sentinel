@@ -120,6 +120,8 @@ def test_saved_login_is_typed_without_the_model_seeing_it(
     )
     text = "\n".join(e.message for e in sink.events)
     assert "Login: typed the saved user" in text and "/account.html" in text
+    steps = services.tasks.detail("demo-site", result.task_id).steps
+    assert next(s for s in steps if s.tool == "browser_login").ok  # signed in = ok
     assert password not in text
     assert not any(password in (m.content or "") for r in llm.requests for m in r)
     assert result.report

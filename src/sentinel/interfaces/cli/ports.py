@@ -69,9 +69,9 @@ class ConsoleProgressSink:
                 ev = ", ".join(str(e) for e in event.data.get("evidence", []))  # type: ignore[union-attr]
                 c.print(f"  {mark} {event.message}  [dim]{ev}[/]")
             case "provider.fallback":
-                c.print(f"[yellow]Model fallback:[/] {event.message}")
+                pass  # switching models is quiet (ADR-021); the answer line names the model
             case "provider.backup":
-                c.print(f"[yellow]Model:[/] {event.message}")
+                c.print(f"[dim]· model: {event.message}[/]")
             case "task.finished":
                 pass
             case "watch.run":

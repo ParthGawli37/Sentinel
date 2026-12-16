@@ -236,13 +236,20 @@ def models_list(
 
 @models_app.command("use")
 def models_use(
-    role: Annotated[str, typer.Argument(help="planner or actor.")],
-    routes: Annotated[list[str], typer.Argument(help="provider:model, in fallback order.")],
+    role: Annotated[str, typer.Argument(help="planner, actor or backup.")],
+    routes: Annotated[
+        list[str],
+        typer.Argument(help="One or more provider:model, in order, separated by spaces."),
+    ],
+    add: Annotated[
+        bool, typer.Option("--add", help="Add to the role's models instead of replacing them.")
+    ] = False,
 ) -> None:
-    """Set the model chain for a role, e.g. `models use actor nim:<id> groq:<id>`."""
+    """Set a role's models, in order. This replaces the role's list, so give every model in
+    one go (e.g. `models use backup nim:ID1 nim:ID2 groq:ID3`), or use --add."""
     try:
         providers = _services().providers
-        saved = providers.set_routes(role, routes)
+        saved = providers.set_routes(role, routes, add=add)
     except SentinelError as exc:
         raise _fail(exc) from exc
     console.print(f"{role}: " + " -> ".join(saved))
@@ -252,6 +259,36 @@ def models_use(
             f"[yellow]Warning: {route} is not in the {provider} model list. "
             f"Check the ID with `sentinel models list {provider}`.[/yellow]"
         )
+
+
+@models_app.command("tier")
+def models_tier(
+    route: Annotated[str, typer.Argument(help="provider:model")],
+    tier: Annotated[int, typer.Argument(help="1 = best ... 9; 0 removes the rating.")],
+) -> None:
+    """Rate a model's skill, so backups as good as the main model are tried first."""
+    try:
+        saved = _services().providers.set_tier(route, tier)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"{saved}: " + (f"tier {tier}" if tier else "rating removed"))
+
+
+@models_app.command("rank")
+def models_rank() -> None:
+    """Your models by skill tier, with their measured speed and failure rate."""
+    table = Table("Model", "Tier", "Roles", "Usual start", "Slow start", "Calls", "Failed")
+    secs = lambda v: f"{v:.1f} s" if v is not None else "-"  # noqa: E731
+    for m in _services().providers.rank():
+        table.add_row(
+            m.route, str(m.tier or "-"), ", ".join(m.roles) or "-", secs(m.p50), secs(m.p90),
+            str(m.samples), f"{m.fail_rate:.0%}",
+        )  # fmt: skip
+    console.print(table)
+    console.print(
+        "[dim]Start = seconds until the model begins to answer. Rate models with "
+        "`sentinel models tier provider:model N` (1 = best).[/]"
+    )
 
 
 @models_app.command("show")

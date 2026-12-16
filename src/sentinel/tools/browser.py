@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, HttpUrl
 
@@ -95,10 +96,19 @@ def browser_tools(
             task_id=ctx.task_id,
             elements=[e.describe() for e in state.elements],
         )
+        hosts = {urlsplit(c.split(" ", 2)[-1]).hostname or "" for c in state.api_calls}
+        knowledge.record_api_hosts(state.url, sorted(h for h in hosts if h))
         shot = session.screenshot()
         problems = bool(state.console_errors) or (state.status or 200) >= 400
+        summary = state.summary()
+        if session.reopened:
+            session.reopened = False
+            summary = (
+                "Note: the browser window had been closed, so Sentinel opened it again on the "
+                "last page. Read the page and carry on.\n" + summary
+            )
         return ToolOutput(
-            observation=state.summary(),
+            observation=summary,
             ok=not problems,
             artifacts=[
                 Artifact("screenshot", "image/png", shot, f"{note}: {state.url}"),
@@ -174,10 +184,12 @@ def browser_tools(
         session.fill(a.username_element, saved.username, shown_as="the saved user name")
         state = session.fill(a.password_element, saved.password, shown_as="the saved password")
         note = "typed the saved user name and the saved password"
+        signed_in = True
         if a.submit_element:
             before = session.current_url
             session.click(a.submit_element)
             state = session.wait_for_change(before)
+            signed_in = state.url != before
             note += f", then clicked {a.submit_element}"
             if state.url == before:
                 note += (
@@ -189,6 +201,9 @@ def browser_tools(
             else:
                 note += f". Signed in: now on {state.url}"
         out = page_output(state, ctx, note)
+        if signed_in and not out.ok:
+            note += " (the page after login shows errors: see below; the login itself worked)"
+        out.ok = signed_in  # page errors after login are findings, not a failed login
         out.observation = f"Login: {note}.\n{out.observation}"
         return out
 

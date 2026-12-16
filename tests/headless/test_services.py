@@ -113,3 +113,40 @@ def test_keyring_store_without_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     keyring.set_keyring(FailKeyring())
     store = KeyringStore()
     assert store.get("nim") is None and store.delete("nim") is False
+
+
+def test_models_tiers_rank_speed_and_adding_backups(tmp_path: Path) -> None:
+    from sentinel.services.providers import ProviderService
+
+    providers = ProviderService(tmp_path, {"NVIDIA_API_KEY": "k"})
+    providers.set_routes("planner", ["nim:ultra"])
+    providers.set_routes("actor", ["nim:vision"])
+    providers.set_routes("backup", ["nim:fast"])
+    assert providers.set_routes("backup", ["nim:nano", "nim:fast"], add=True) == [
+        "nim:fast", "nim:nano",
+    ]  # fmt: skip
+    # Without tiers: in the order given.
+    assert providers.chain("planner") == ["nim:ultra", "nim:fast", "nim:nano", "nim:vision"]
+    providers.set_tier("nim:ultra", 1)
+    providers.set_tier("nim:vision", 1)
+    providers.set_tier("nim:fast", 3)
+    providers.set_tier("nim:nano", 2)
+    # Equal or better first, then the weaker ones by tier.
+    assert providers.chain("planner") == ["nim:ultra", "nim:vision", "nim:nano", "nim:fast"]
+    for seconds in (1.0, 1.2, 1.1, 0.9, 1.3, 1.0):
+        providers.health.stats.record("nim:ultra", seconds)
+    providers.health.stats.fail("nim:ultra")
+    ranked = providers.rank()
+    assert [m.route for m in ranked][:2] == ["nim:ultra", "nim:vision"]
+    top = ranked[0]
+    assert top.roles == ["planner"] and top.samples == 6 and top.p50 == 1.1
+    assert round(top.fail_rate, 2) == 0.14
+    assert providers.health.stats.wait_for("nim:ultra", 4.0) == 2.0  # 1.3 x 1.5, floor 2
+    assert providers.health.stats.wait_for("nim:nano", 4.0) == 4.0  # no timings yet
+    # Timings are kept for the next start.
+    again = ProviderService(tmp_path, {"NVIDIA_API_KEY": "k"})
+    assert again.health.stats.speed("nim:ultra").ok == 6
+    providers.set_tier("nim:nano", 0)
+    assert all(m.tier is None for m in providers.rank() if m.route == "nim:nano")
+    with pytest.raises(ConfigError, match="tier from 1"):
+        providers.set_tier("nim:nano", 12)

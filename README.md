@@ -181,7 +181,7 @@ Or all at once, with one approval prompt after the cases are written: `uv run se
    uv run sentinel models use actor nim:<model-id> groq:<model-id>
    ```
 
-   Choose a model whose card says it supports tool calling. If a model does not answer (it times out after 25 seconds when there are backups), Sentinel uses a backup for that message and tries the first model again on the next one. Backups are the other role's models, plus any you add with `sentinel models use backup nim:ID nim:ID2` (same NIM key). `sentinel models show` lists the order.
+   Choose a model whose card says it supports tool calling. Switching models is quiet: if a model has not started answering within its usual time, Sentinel also asks a backup and uses the first good answer, preferring models of equal or better skill; a model that is down is skipped and rejoins by itself when it answers again. Add backups in one go with `sentinel models use backup nim:ID1 nim:ID2` (or `--add`), rate skill with `sentinel models tier nim:ID 1` (1 = best), and see measured speeds with `sentinel models rank`.
 3. Create a project for the app you want to test, then run a task:
 
    ```bat

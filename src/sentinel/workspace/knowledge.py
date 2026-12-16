@@ -114,6 +114,20 @@ class KnowledgeStore:
             (url, title, first, now, task_id, visits, json.dumps(elements[:40])),
         )
 
+    def record_api_hosts(self, page_url: str, hosts: list[str]) -> None:
+        """Hosts the app's own pages call (its API), with a page that called them."""
+        now = datetime.now(UTC).isoformat()
+        for host in hosts:
+            self._db.execute(
+                "INSERT OR REPLACE INTO api_hosts (host, page, updated_at) VALUES (?, ?, ?)",
+                (host.lower(), page_url, now),
+            )
+
+    def api_page(self, host: str) -> str:
+        """A page of the app that called ``host``, or ""."""
+        rows = self._db.query("SELECT page FROM api_hosts WHERE host = ?", (host.lower(),))
+        return str(rows[0]["page"]) if rows else ""
+
     def pages(self) -> list[KnownPage]:
         rows = self._db.query("SELECT * FROM pages ORDER BY url")
         return [

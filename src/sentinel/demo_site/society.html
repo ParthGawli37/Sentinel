@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Bluebird Shop - Store picker</title></head>
+<body>
+  <main id="main">
+    <h1>Pick a store</h1>
+    <button id="picker" type="button" aria-haspopup="listbox">Select store</button>
+    <p id="chosen">No store selected</p>
+  </main>
+  <script>
+    // A dropdown drawn the way UI kits (Radix and others) do it: the list is added at the
+    // end of the page, and the rest of the page is hidden while it is open.
+    fetch('/api/current.json');
+    fetch('/api/missing.json');
+    const picker = document.getElementById('picker');
+    picker.addEventListener('click', () => {
+      if (document.getElementById('portal')) return;
+      const portal = document.createElement('div');
+      portal.id = 'portal';
+      portal.setAttribute('data-radix-popper-content-wrapper', '');
+      portal.innerHTML = '<div role="listbox">' +
+        '<input placeholder="Search stores">' +
+        '<div role="option">Maple Court</div><div role="option">Cedar Park</div></div>';
+      document.body.appendChild(portal);
+      document.getElementById('main').setAttribute('aria-hidden', 'true');
+      portal.addEventListener('click', (ev) => {
+        if (ev.target.getAttribute('role') !== 'option') return;
+        document.getElementById('chosen').textContent = 'Store: ' + ev.target.textContent;
+        document.getElementById('main').removeAttribute('aria-hidden');
+        portal.remove();
+      });
+    });
+  </script>
+</body>
+</html>

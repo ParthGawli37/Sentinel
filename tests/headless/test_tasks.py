@@ -12,7 +12,7 @@ from sentinel.llm.providers import ModelRoute
 from sentinel.policy import Permission
 from sentinel.ports import HeadlessApprovalPort, RecordingProgressSink
 from sentinel.runtime.cancellation import CancellationToken
-from sentinel.services import ProviderService
+from sentinel.services import ProjectService, ProviderService
 from sentinel.services.tasks import TaskService
 from sentinel.tools.builtin import finish_tool
 from sentinel.tools.contract import Toolkit
@@ -169,3 +169,40 @@ def test_a_repeated_call_gets_a_loop_note(make_tasks: MakeTasks) -> None:
     tool_messages = [m for m in llm.requests[-1] if m.role == "tool"]
     assert "going round in a loop" not in (tool_messages[1].content or "")
     assert "exactly this call 3 times" in (tool_messages[2].content or "")
+
+
+def test_a_call_that_failed_twice_or_repeats_too_often_is_not_run_again(
+    make_tasks: MakeTasks,
+) -> None:
+    bad = call("http_get", url="https://elsewhere.test/")  # denied each time
+    llm = FakeLLM(["plan", bad, bad, bad, call("finish", summary="blocked", passed=False)])
+    tasks, result, sink = _run(make_tasks, llm)
+    tool_messages = [m for m in llm.requests[-1] if m.role == "tool"]
+    assert "Not run by Sentinel" in (tool_messages[2].content or "")
+    assert len(tasks.detail("demo", result.task_id).steps) == 3  # 2 runs + finish
+    assert any("Not run by Sentinel" in e.message for e in sink.events)
+
+
+def test_the_apps_own_api_host_takes_the_site_class(tmp_path: Path) -> None:
+    from sentinel.policy import EnvClass
+    from sentinel.services.tasks import _classifier  # pyright: ignore[reportPrivateUsage]
+    from sentinel.workspace import ProjectStore
+    from sentinel.workspace.knowledge import KnowledgeStore
+    from sentinel.workspace.profiles import same_app
+
+    assert same_app("api.stg.bluebird-shop.in", "bluebird-staging.web.app")
+    assert not same_app("www.google-analytics.com", "bluebird-staging.web.app")
+    ProjectService(tmp_path).create("shop", url="https://bluebird-staging.web.app")
+    project = ProjectStore(tmp_path).open("shop")
+    try:
+        classify = _classifier(project)
+        api = "https://api.stg.bluebird-shop.in/v1/stores/current"
+        assert classify(api) is EnvClass.UNCLASSIFIED  # not seen yet
+        KnowledgeStore(project.db).record_api_hosts(
+            "https://bluebird-staging.web.app/app/stores",
+            ["api.stg.bluebird-shop.in", "www.google-analytics.com"],
+        )
+        assert classify(api) is EnvClass.STAGING
+        assert classify("https://www.google-analytics.com/x") is EnvClass.UNCLASSIFIED
+    finally:
+        project.close()

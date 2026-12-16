@@ -81,7 +81,8 @@ def build_services(
             def on_fallback(src: str, dst: str) -> None:
                 sink.publish(
                     ProgressEvent(
-                        kind="provider.fallback", message=f"{src} did not answer, trying {dst}"
+                        kind="provider.fallback",
+                        message=f"{src} is slow or down; also asking {dst}",
                     )
                 )
 
@@ -89,8 +90,8 @@ def build_services(
                 sink.publish(
                     ProgressEvent(
                         kind="provider.backup",
-                        message=f"Answered by backup {used}. {primary} is tried first again "
-                        "on your next message.",
+                        message=f"{used.split('/')[-1]} (backup while "
+                        f"{primary.split('/')[-1]} is slow; it rejoins by itself)",
                     )
                 )
 

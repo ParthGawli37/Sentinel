@@ -10,6 +10,7 @@ from sentinel.llm import (
     Message,
     ModelRoute,
     OpenAICompatClient,
+    RouteHealth,
     Router,
     ToolSchema,
     get_provider,
@@ -180,7 +181,7 @@ def test_router_skips_a_dead_primary_for_a_while_then_tries_it_again() -> None:
     backup = FakeLLM(["backup 1", "backup 2", "backup 3"])
     router = Router(
         [("nim:primary", primary), ("nim:backup", backup)],  # type: ignore[list-item]
-        clock=lambda: now[0],
+        health=RouteHealth(clock=lambda: now[0]),
     )
     assert router.complete([], []).message.content == "backup 1"
     assert router.answered == "nim:backup" and primary.calls == 1
@@ -224,3 +225,100 @@ def test_router_says_once_which_backup_answered() -> None:
     router.complete([], [])
     router.complete([], [])  # same backup again: said once only
     assert said == [("nim:primary", "nim:backup")]
+
+
+class _Silent:
+    """Starts answering only after ``delay`` seconds (a model that hangs)."""
+
+    def __init__(self, delay: float, text: str = "late") -> None:
+        self.delay, self.text, self.calls = delay, text, 0
+
+    def complete(self, messages: list[Message], tools: list[ToolSchema]) -> object:
+        import time
+
+        self.calls += 1
+        time.sleep(self.delay)
+        return FakeLLM([self.text]).complete(messages, tools)
+
+
+class _Streams:
+    """Starts streaming at once, but takes a while to finish (a big model thinking)."""
+
+    def complete_streaming(
+        self, messages: list[Message], tools: list[ToolSchema], on_first: object
+    ) -> object:
+        import time
+
+        on_first()  # type: ignore[operator]
+        time.sleep(0.3)
+        return FakeLLM(["primary, slow but alive"]).complete(messages, tools)
+
+
+def test_a_silent_primary_is_hedged_and_skipped_until_a_probe_brings_it_back() -> None:
+    import time
+
+    health = RouteHealth(probe_every=0.05, probe_fast=0.1)
+    primary = _Silent(0.6, "primary")
+    router = Router(
+        [("nim:primary", primary), ("nim:backup", FakeLLM(["fast", "fast again"]))],  # type: ignore[list-item]
+        health=health,
+        hedge_after=0.05,
+    )
+    began = time.monotonic()
+    assert router.complete([], []).message.content == "fast"
+    assert time.monotonic() - began < 0.5  # no waiting for the silent primary
+    assert health.is_down("nim:primary")
+    assert router.complete([], []).message.content == "fast again"  # skipped at once
+    primary.delay = 0.0
+    for _ in range(100):  # the background probe finds it answering again
+        if not health.is_down("nim:primary"):
+            break
+        time.sleep(0.02)
+    assert not health.is_down("nim:primary")
+    assert router.complete([], []).message.content == "primary"
+
+
+def test_a_streaming_primary_that_started_answering_is_not_cut_off() -> None:
+    backup = FakeLLM(["backup"])
+    router = Router(
+        [("nim:big", _Streams()), ("nim:backup", backup)],  # type: ignore[list-item]
+        hedge_after=0.05,
+    )
+    assert router.complete([], []).message.content == "primary, slow but alive"
+    assert backup.requests == []  # never asked
+
+
+class _LateStream:
+    """Starts streaming after ``start`` seconds and finishes ``finish`` seconds later."""
+
+    def __init__(self, start: float, finish: float, text: str) -> None:
+        self.start, self.finish, self.text = start, finish, text
+
+    def complete_streaming(
+        self, messages: list[Message], tools: list[ToolSchema], on_first: object
+    ) -> object:
+        import time
+
+        time.sleep(self.start)
+        on_first()  # type: ignore[operator]
+        time.sleep(self.finish)
+        return FakeLLM([self.text]).complete(messages, tools)
+
+
+def test_quality_first_a_better_model_that_is_answering_beats_a_faster_weaker_one() -> None:
+    tiers = {"nim:best": 1, "nim:weaker": 3, "nim:equal": 1}
+    router = Router(
+        [("nim:best", _LateStream(0.15, 0.25, "best")),  # type: ignore[list-item]
+         ("nim:weaker", _LateStream(0.0, 0.1, "weaker"))],  # type: ignore[list-item]
+        hedge_after=0.05,
+        tier=tiers.get,
+    )  # fmt: skip
+    assert router.complete([], []).message.content == "best"
+    # An equally good backup that finishes first is used: no loss in quality.
+    router = Router(
+        [("nim:best", _LateStream(0.15, 0.25, "best")),  # type: ignore[list-item]
+         ("nim:equal", _LateStream(0.0, 0.1, "equal"))],  # type: ignore[list-item]
+        hedge_after=0.05,
+        tier=tiers.get,
+    )  # fmt: skip
+    assert router.complete([], []).message.content == "equal"

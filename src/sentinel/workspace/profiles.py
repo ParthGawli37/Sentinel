@@ -15,6 +15,26 @@ from sentinel.storage.db import Database
 _NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 
 
+_GENERIC = {
+    "www", "web", "app", "apps", "api", "apis", "stg", "stage", "staging", "dev", "test",
+    "qa", "uat", "prod", "beta", "demo", "com", "net", "org", "in", "io", "co", "uk",
+    "cloud", "server", "backend", "v1", "v2",
+}  # fmt: skip
+
+
+def _words(host: str) -> set[str]:
+    parts = re.split(r"[.-]", host.lower())
+    return {w for w in parts if len(w) >= 4 and w not in _GENERIC}
+
+
+def same_app(api_host: str, site_host: str) -> bool:
+    """True when an API host plainly belongs to the same app as the site, e.g.
+    api.stg.example-shop.in for example-shop-staging.web.app (a shared name word)."""
+    return any(
+        a.startswith(b) or b.startswith(a) for a in _words(api_host) for b in _words(site_host)
+    )
+
+
 class Target(BaseModel):
     """Something Sentinel may act on, with its environment class."""
 

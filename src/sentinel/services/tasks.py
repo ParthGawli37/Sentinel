@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
@@ -25,7 +26,7 @@ from sentinel.tools.contract import Toolkit, ToolSpec
 from sentinel.tools.pipeline import ToolPipeline
 from sentinel.tools.registry import ToolRegistry
 from sentinel.workspace.knowledge import KnowledgeStore
-from sentinel.workspace.profiles import Project, ProjectStore
+from sentinel.workspace.profiles import Project, ProjectStore, same_app
 
 ToolsFactory = Callable[[Project], Toolkit]
 ExtraTools = Callable[[Project], list[ToolSpec]]
@@ -264,7 +265,15 @@ class TaskService:
 def _classifier(project: Project) -> Callable[[str], EnvClass]:
     def classify(target: str) -> EnvClass:
         if target.startswith(("http://", "https://")):
-            return project.profile.env_for(target)
+            env = project.profile.env_for(target)
+            if env is EnvClass.UNCLASSIFIED:
+                # The app's own API on another host (seen in its pages' network calls)
+                # takes the class of the page that called it.
+                host = urlsplit(target).hostname or ""
+                page = KnowledgeStore(project.db).api_page(host)
+                if page and same_app(host, urlsplit(page).hostname or ""):
+                    return project.profile.env_for(page)
+            return env
         if target == "android://device":
             # Before an app is in the foreground, a device action takes the class of the
             # project's first Android target (the device is attached for that app).

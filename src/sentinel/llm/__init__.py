@@ -3,7 +3,7 @@
 from sentinel.llm.client import LLMClient, OpenAICompatClient
 from sentinel.llm.fake import FakeLLM
 from sentinel.llm.providers import PROVIDERS, ModelRoute, ProviderConfig, get_provider, resolve_key
-from sentinel.llm.router import Router
+from sentinel.llm.router import RouteHealth, Router
 from sentinel.llm.types import Completion, Message, ToolCall, ToolSchema, Usage
 
 __all__ = [
@@ -15,6 +15,7 @@ __all__ = [
     "ModelRoute",
     "OpenAICompatClient",
     "ProviderConfig",
+    "RouteHealth",
     "Router",
     "ToolCall",
     "ToolSchema",

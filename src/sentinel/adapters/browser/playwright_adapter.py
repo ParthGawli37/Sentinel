@@ -28,45 +28,62 @@ from pydantic import BaseModel, Field
 _TAG_ELEMENTS_JS = """
 () => {
   const sel = 'a[href], button, input, select, textarea, summary, [role=button], [role=link],' +
-              ' [role=tab], [role=slider], [onclick], [ondblclick], [draggable=true],' +
-              ' [contenteditable=true], .ui-slider-handle';
+              ' [role=tab], [role=slider], [role=option], [role=menuitem],' +
+              ' [role=menuitemcheckbox], [role=menuitemradio], [role=combobox],' +
+              ' [role=checkbox], [role=radio], [role=switch], [role=treeitem], [cmdk-item],' +
+              ' [onclick], [ondblclick], [draggable=true], [contenteditable=true],' +
+              ' .ui-slider-handle';
+  // Open popups (dropdowns, menus, dialogs) are often drawn in a "portal" at the end of
+  // the page while the rest is hidden: list what is in them first.
+  const popupSel = '[data-radix-popper-content-wrapper], [role=listbox], [role=menu],' +
+                   ' [role=dialog], [role=alertdialog], [cmdk-root], .dropdown-menu.show,' +
+                   ' .MuiPopover-root, .ant-select-dropdown';
   const out = [];
   let n = 0;
   const seen = new Set();
+  const shown = (el) => {
+    const r = el.getBoundingClientRect();
+    const style = window.getComputedStyle(el);
+    if (r.width === 0 || r.height === 0 || style.visibility === 'hidden') return false;
+    // closed menus and drawers: hidden from assistive tech, inert, or off to the side
+    if (el.closest('[aria-hidden="true"], [inert]')) return false;
+    return !(r.right <= 0 || r.left >= document.documentElement.scrollWidth);
+  };
+  const add = (el, root, shadow, popup) => {
+    if (n >= 150 || seen.has(el)) return;
+    seen.add(el);
+    if (!shown(el)) return;
+    n += 1;
+    const id = 'e' + n;
+    el.setAttribute('data-sentinel-id', id);
+    const tag = el.tagName;
+    const forLabel = el.id
+      ? root.querySelector('label[for="' + CSS.escape(el.id) + '"]') : null;
+    const ownText = (tag === 'SELECT' || tag === 'TEXTAREA') ? '' : (el.innerText || '');
+    const isChoice = tag === 'INPUT' && /^(checkbox|radio)$/i.test(el.type);
+    const label = [
+      el.getAttribute('aria-label'), forLabel && forLabel.innerText, ownText,
+      el.getAttribute('placeholder'),
+      isChoice || /^password$/i.test(el.type) ? el.id : el.value, el.getAttribute('name'),
+      el.getAttribute('title'), el.id
+    ].map(v => (v || '').trim().replace(/\\s+/g, ' ')).find(v => v) || '';
+    const options = el.tagName === 'SELECT'
+      ? Array.from(el.options).slice(0, 15).map(o => o.label || o.value) : [];
+    out.push({
+      id, tag: el.tagName.toLowerCase(),
+      type: el.getAttribute('type') || el.getAttribute('role') || '',
+      label: label.slice(0, 80), href: el.getAttribute('href') || '',
+      hint: (el.id || el.getAttribute('data-test') || el.getAttribute('data-testid') || '')
+        .slice(0, 60),
+      options, shadow, popup
+    });
+  };
+  for (const layer of document.querySelectorAll(popupSel)) {
+    if (!shown(layer) && !layer.querySelector(sel)) continue;
+    for (const el of layer.querySelectorAll(sel)) add(el, document, false, true);
+  }
   const visit = (root, shadow) => {
-    for (const el of root.querySelectorAll(sel)) {
-      if (n >= 120 || seen.has(el)) continue;
-      seen.add(el);
-      const r = el.getBoundingClientRect();
-      const style = window.getComputedStyle(el);
-      if (r.width === 0 || r.height === 0 || style.visibility === 'hidden') continue;
-      // closed menus and drawers: hidden from assistive tech, inert, or off to the side
-      if (el.closest('[aria-hidden="true"], [inert]')) continue;
-      if (r.right <= 0 || r.left >= document.documentElement.scrollWidth) continue;
-      n += 1;
-      const id = 'e' + n;
-      el.setAttribute('data-sentinel-id', id);
-      const tag = el.tagName;
-      const forLabel = el.id
-        ? root.querySelector('label[for="' + CSS.escape(el.id) + '"]') : null;
-      const ownText = (tag === 'SELECT' || tag === 'TEXTAREA') ? '' : (el.innerText || '');
-      const isChoice = tag === 'INPUT' && /^(checkbox|radio)$/i.test(el.type);
-      const label = [
-        el.getAttribute('aria-label'), forLabel && forLabel.innerText, ownText,
-        el.getAttribute('placeholder'),
-        isChoice || /^password$/i.test(el.type) ? el.id : el.value, el.getAttribute('name'),
-        el.getAttribute('title'), el.id
-      ].map(v => (v || '').trim().replace(/\\s+/g, ' ')).find(v => v) || '';
-      const options = el.tagName === 'SELECT'
-        ? Array.from(el.options).slice(0, 15).map(o => o.label || o.value) : [];
-      out.push({
-        id, tag: el.tagName.toLowerCase(), type: el.getAttribute('type') || '',
-        label: label.slice(0, 80), href: el.getAttribute('href') || '',
-        hint: (el.id || el.getAttribute('data-test') || el.getAttribute('data-testid') || '')
-          .slice(0, 60),
-        options, shadow
-      });
-    }
+    for (const el of root.querySelectorAll(sel)) add(el, root, shadow, false);
     for (const host of root.querySelectorAll('*')) {
       if (host.shadowRoot) visit(host.shadowRoot, true);
     }
@@ -85,6 +102,7 @@ class Element(BaseModel):
     href: str = ""
     options: list[str] = Field(default_factory=list[str])
     shadow: bool = False
+    popup: bool = False  # inside an open dropdown, menu or dialog
     hint: str = ""  # the element's id or test id, to tell same-label elements apart
 
     def describe(self) -> str:
@@ -96,6 +114,8 @@ class Element(BaseModel):
             extra += f" #{self.hint}"
         if self.shadow:
             extra += " (in shadow DOM)"
+        if self.popup:
+            extra += " (in open popup)"
         return f"{self.id}: {kind} '{self.label}'{extra}"
 
 
@@ -105,6 +125,11 @@ class StalePageError(Exception):
 
 class UnknownElementError(Exception):
     """The agent named an element ID that is not on the current page."""
+
+
+class ClickBlockedError(Exception):
+    """A click could not reach its element (an open popup covers the page, or it is
+    disabled)."""
 
 
 class PageLoadError(Exception):
@@ -130,6 +155,7 @@ class PageState(BaseModel):
     elements: list[Element] = Field(default_factory=list[Element])
     console_errors: list[str] = Field(default_factory=list[str])
     failed_requests: list[str] = Field(default_factory=list[str])
+    api_calls: list[str] = Field(default_factory=list[str])  # the page's fetch/XHR calls
     dialogs: list[str] = Field(default_factory=list[str])
     action: str = ""
 
@@ -147,8 +173,20 @@ class PageState(BaseModel):
             lines.append("Console errors: " + " | ".join(self.console_errors[:5]))
         if self.failed_requests:
             lines.append("Failed requests: " + " | ".join(self.failed_requests[:5]))
+        if self.api_calls:
+            lines.append(
+                "API calls the page made (the network log; this is what DevTools would "
+                "show): " + " | ".join(self.api_calls[-8:])
+            )
         if self.dialogs:
             lines.append("Dialogs shown: " + " | ".join(self.dialogs[:5]))
+        if any(e.popup for e in self.elements):
+            lines.append(
+                "A dropdown, menu or dialog is open: its items are listed first, marked "
+                "'(in open popup)'. Click one of them to choose it, type into its search box "
+                "if it has one, or press Escape to close it. The page behind it cannot be "
+                "clicked while it is open."
+            )
         lines.append("Interactive elements (IDs are valid for this page only):")
         if self.elements:
             lines.extend(f"  {e.describe()}" for e in self.elements)
@@ -206,16 +244,20 @@ class BrowserSession:
         self._page: Page | None = None
         self._console: list[str] = []
         self._failed: list[str] = []
+        self._api: list[str] = []
         self._dialogs: list[str] = []
         self.dialog_action = "accept"
         self.prompt_text = ""
         self._last: PageState | None = None
+        self.reopened = False  # set when a closed window had to be opened again
 
     @property
     def current_url(self) -> str:
         return self._page.url if self._page is not None else ""
 
     def _ensure(self) -> Page:
+        if self._page is not None and self._page.is_closed():
+            self._reopen()
         if self._page is None:
             self._pw = sync_playwright().start()
             self._browser = _launch(self._pw, self.channel, self.headless)
@@ -226,6 +268,26 @@ class BrowserSession:
             self._context = context
             self._page = self._new_page(context)
         return self._page
+
+    def _reopen(self) -> None:
+        """The window was closed under us (closed by hand, or Ctrl+C reached the browser):
+        start again and go back to the page the agent last saw."""
+        back = self._last.url if self._last is not None else ""
+        alive = self._browser is not None and self._browser.is_connected()
+        if alive and self._context is not None:
+            with contextlib.suppress(PlaywrightError):
+                self._page = self._new_page(self._context)
+        if not alive or self._page is None or self._page.is_closed():
+            with contextlib.suppress(PlaywrightError, RuntimeError):
+                if self._pw is not None:
+                    self._pw.stop()
+            self._pw = self._browser = self._context = self._page = None
+            self._ensure()
+        if back.startswith(("http://", "https://")) and self._page is not None:
+            with contextlib.suppress(PlaywrightError):
+                self._page.goto(back, wait_until="domcontentloaded", timeout=30_000)
+        self._last = None
+        self.reopened = True
 
     def _new_page(self, context: BrowserContext) -> Page:
         page = context.new_page()
@@ -246,6 +308,9 @@ class BrowserSession:
     def _on_response(self, resp: Response) -> None:
         if resp.status >= 400 and not is_noise(resp.url):
             self._failed.append(f"{resp.status} {resp.url}")
+        with contextlib.suppress(PlaywrightError):
+            if resp.request.resource_type in ("xhr", "fetch") and len(self._api) < 40:
+                self._api.append(f"{resp.request.method} {resp.status} {resp.url[:160]}")
 
     def _on_dialog(self, dialog: Dialog) -> None:
         self._dialogs.append(f"{dialog.type}: '{dialog.message}' ({self.dialog_action}ed)")
@@ -268,11 +333,13 @@ class BrowserSession:
             elements=[Element.model_validate(e) for e in raw],
             console_errors=list(self._console),
             failed_requests=list(self._failed),
+            api_calls=list(self._api),
             dialogs=list(self._dialogs),
             action=action,
         )
         self._console.clear()
         self._failed.clear()
+        self._api.clear()
         self._dialogs.clear()
         self._last = state
         return state
@@ -360,6 +427,20 @@ class BrowserSession:
             # The click went through and the page moved on (a login, a link): that is
             # success, not an error. Anything else is a real failure.
             if page.url == before and not _navigating(exc):
+                el = self._last.element(element_id) if self._last is not None else None
+                popup = self._last is not None and any(e.popup for e in self._last.elements)
+                if popup and el is not None and not el.popup:
+                    raise ClickBlockedError(
+                        f"{element_id} cannot be clicked: a dropdown or menu is open over the "
+                        "page. Click one of its items (marked '(in open popup)'), or press "
+                        "Escape to close it first."
+                    ) from exc
+                if "Timeout" in str(exc):
+                    raise ClickBlockedError(
+                        f"{element_id} did not respond to the click within 10 s (covered, "
+                        "disabled or not ready). Call browser_read to see the page now, then "
+                        "try another element; do not click it again the same way."
+                    ) from exc
                 raise
         self._settle(page)
         if page.url != before:
@@ -400,8 +481,22 @@ class BrowserSession:
     def fill(self, element_id: str, text: str, *, shown_as: str = "") -> PageState:
         """``shown_as`` names what was typed instead of showing it ("the saved password")."""
         page, sel, desc = self._target(element_id)
-        page.fill(sel, text, timeout=10_000)
         shown = shown_as or repr(text)
+        try:
+            page.fill(sel, text, timeout=10_000)
+        except PlaywrightError as exc:
+            if "not an <input>" not in str(exc) or shown_as:
+                raise
+            # A custom dropdown or combobox button: open it and type, as a person would
+            # (many of them search or jump as you type).
+            page.click(sel, timeout=10_000)
+            self._settle(page)
+            page.keyboard.type(text, delay=30)
+            self._settle(page)
+            return self._state(
+                action=f"{desc} is not a text box: clicked it and typed {shown} on the "
+                "keyboard. If a list opened, click the matching item (in open popup)"
+            )
         return self._state(action=f"typed {shown} into {desc}")
 
     def select(self, element_id: str, option: str) -> PageState:

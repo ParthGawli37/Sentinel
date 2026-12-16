@@ -97,3 +97,33 @@ def test_waiting_after_a_login_submit(session: BrowserSession, site: str) -> Non
     started = time.monotonic()
     s = session.wait_for_change(session.current_url, seconds=1)
     assert time.monotonic() - started < 4 and "index.html" in s.url
+
+
+def test_an_open_dropdown_lists_its_items_first_and_api_calls_are_shown(
+    session: BrowserSession, site: str
+) -> None:
+    first = session.goto(site + "/society.html")
+    session._page.wait_for_timeout(300)  # type: ignore[union-attr]  # let the fetches finish
+    s = session.read()
+    calls = " ".join(first.api_calls + s.api_calls)
+    assert "GET 200" in calls and "/api/current.json" in calls and "404" in calls
+    assert "API calls the page made" in (first if first.api_calls else s).summary()
+    s = session.click(_id(s.elements, "Select store"))
+    popup = [e for e in s.elements if e.popup]
+    assert [e.label for e in popup] == ["Search stores", "Maple Court", "Cedar Park"]
+    assert s.elements[0].popup and "(in open popup)" in s.summary()
+    assert "A dropdown, menu or dialog is open" in s.summary()
+    assert not any(e.label == "Select store" for e in s.elements)  # hidden behind it
+    s = session.click(_id(s.elements, "Cedar Park"))
+    assert "Store: Cedar Park" in s.text and not any(e.popup for e in s.elements)
+
+
+def test_typing_into_a_button_opens_it_and_a_closed_window_reopens(
+    session: BrowserSession, site: str
+) -> None:
+    s = session.goto(site + "/society.html")
+    s = session.fill(_id(s.elements, "Select store"), "Maple")
+    assert "is not a text box: clicked it" in s.action and any(e.popup for e in s.elements)
+    session._page.close()  # type: ignore[union-attr]  # as if the window was closed
+    s = session.read()
+    assert session.reopened and "society.html" in s.url

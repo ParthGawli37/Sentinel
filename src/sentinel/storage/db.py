@@ -145,6 +145,11 @@ CREATE TABLE IF NOT EXISTS nav_items (
     task_id TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS api_hosts (
+    host TEXT PRIMARY KEY,
+    page TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS suites (
     name TEXT NOT NULL,
     key TEXT PRIMARY KEY,

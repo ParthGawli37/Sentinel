@@ -101,4 +101,6 @@ class Replayer:
 
 def _could_not_act(text: str) -> bool:
     """The page no longer matches the recording (element gone, page changed)."""
-    return text.startswith(("StalePageError", "UnknownElementError", "TimeoutError"))
+    return text.startswith(
+        ("StalePageError", "UnknownElementError", "TimeoutError", "ClickBlockedError")
+    )

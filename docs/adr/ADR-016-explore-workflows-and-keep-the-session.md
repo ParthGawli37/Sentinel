@@ -66,3 +66,21 @@ navigation map:
 - The map with its ticks is in every prompt, in `/workflows` and in `workflows.md`;
   workflows are listed in map order. `/auto` learning names the matching map items in
   order. With no menu to read, the old round-based exploration is used.
+
+## Update (2026-12-16, fixes from a staging run)
+
+- Login: `browser_login` is OK when the page moved on after submit; errors on the next
+  page are reported as page problems, not as a failed login.
+- Dropdowns and menus drawn in a portal (Radix and similar): items with roles option,
+  menuitem, combobox, checkbox, radio, switch, treeitem and cmdk items are listed, and
+  items of an open popup come first, marked "(in open popup)". Clicking the page behind
+  an open popup explains what to do instead of timing out silently. Typing into a
+  button-like dropdown clicks it and types on the keyboard.
+- Every page state lists the page's own API calls (fetch/XHR: method, status, URL), so
+  "check the network tab" uses captured evidence; the agent has no DevTools.
+- An API host the app's pages call, whose name shares a word with the site's host
+  (api.stg.example-shop.in for example-shop-staging.web.app), takes the site's class
+  instead of "unclassified".
+- The agent may not make up URLs or query parameters.
+- The same call is not run again after it failed twice, or after 4 repeats in 12 steps.
+- If the browser window is closed under a run, it is opened again on the last page.
