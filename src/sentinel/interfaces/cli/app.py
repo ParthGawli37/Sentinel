@@ -25,7 +25,7 @@ from sentinel import __version__
 from sentinel.core.errors import SentinelError
 from sentinel.history.cases import CaseStatus, TestCase
 from sentinel.history.suites import Suite
-from sentinel.interfaces.cli.ports import ConsoleApprovalPort, ConsoleProgressSink
+from sentinel.interfaces.cli.ports import ASKING, ConsoleApprovalPort, ConsoleProgressSink
 from sentinel.policy import EnvClass, Permission
 from sentinel.reporting import Verification
 from sentinel.runtime.cancellation import CancellationToken
@@ -81,8 +81,28 @@ AllowOpt = Annotated[
 HeadedOpt = Annotated[bool, typer.Option(help="Show the browser window.")]
 
 
+ESC = "\x1b"
+
+
+def _esc_pressed() -> bool:
+    """Windows: was Esc pressed during a run? Keys typed while nothing is being asked are
+    read and dropped; while an approval question is on screen the keys are left alone."""
+    if sys.platform != "win32" or ASKING.is_set():
+        return False
+    import msvcrt
+
+    hit = False
+    while msvcrt.kbhit():
+        hit = msvcrt.getwch() == ESC or hit
+    return hit
+
+
 def _background[T](work: Callable[[CancellationToken], T]) -> T:
-    """Run ``work`` in a thread so Ctrl+C cancels after the current step."""
+    """Run ``work`` in a thread. Esc (Windows) or Ctrl+C stops it after the current step.
+
+    Esc is the gentle stop: only Sentinel sees it. Ctrl+C reaches every program in the
+    window (the browser driver and the launcher too), so on Windows it is the "quit now"
+    key; Esc keeps the browser and the chat alive."""
     cancel = CancellationToken()
     outcome: list[T | SentinelError] = []
 
@@ -91,12 +111,19 @@ def _background[T](work: Callable[[CancellationToken], T]) -> T:
             outcome.append(work(cancel))
         except SentinelError as exc:
             outcome.append(exc)
+        except Exception as exc:  # never lose the chat to an unexpected error in a run
+            outcome.append(SentinelError(f"{type(exc).__name__}: {exc}"))
 
     worker = threading.Thread(target=target, daemon=True)
     worker.start()
+    if sys.platform == "win32":
+        console.print("[dim]Esc: stop after this step.[/]")
     try:
         while worker.is_alive():
             worker.join(0.2)
+            if not cancel.cancelled and _esc_pressed():
+                console.print("[yellow]Stopping after the current step...[/]")
+                cancel.cancel("stopped by a person (Esc)")
     except KeyboardInterrupt:
         console.print("[yellow]Cancelling after the current step... (Ctrl+C again to quit)[/]")
         cancel.cancel()
@@ -1123,7 +1150,7 @@ GUIDE = (
     "[bold]Paste a site URL[/], type a [cyan]number[/] to pick "
     "([yellow]★[/] = recommended), use a [cyan]/skill[/] below, or just type in plain words.\n"
     "[cyan]/help[/] every command · [cyan]/exit[/] leave · "
-    "Nothing runs until you pick it or say yes. Ctrl+C stops a run."
+    "Nothing runs until you pick it or say yes. Esc stops a run (Ctrl+C quits)."
 )
 
 
@@ -1417,11 +1444,19 @@ def _chat_loop(
                 if command.lower() in ("/login", "/logout"):
                     _login(services, session.project, forget=command.lower() == "/logout")
                     continue
-                reply = _background(
-                    lambda cancel, text=command: services.chat.turn(
-                        session, text, approvals=approvals, sink=sink, grants=allow, cancel=cancel
+                try:
+                    reply = _background(
+                        lambda cancel, text=command: services.chat.turn(
+                            session, text, approvals=approvals, sink=sink, grants=allow,
+                            cancel=cancel,
+                        )
+                    )  # fmt: skip
+                except typer.Exit:  # the error is printed; the chat goes on
+                    console.print(
+                        "[yellow]That stopped early. You are still in the chat: "
+                        "/auto resume continues an autonomous run.[/]"
                     )
-                )
+                    break
                 if reply.kind == "exit":
                     console.print(reply.text)
                     return
@@ -1456,7 +1491,7 @@ def auto_run(
     allow: AllowOpt = None,
     headed: HeadedOpt = False,
 ) -> None:
-    """Hands-off QA: learn, design, run, re-check and save each feature. Ctrl+C stops it."""
+    """Hands-off QA: learn, design, run, re-check and save each feature. Esc stops it."""
     services = _services(headless=False if headed else None)
     sink = ConsoleProgressSink(console)
     if resume:

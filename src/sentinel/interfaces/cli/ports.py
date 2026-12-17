@@ -11,6 +11,9 @@ from rich.prompt import Prompt
 
 from sentinel.ports import ApprovalDecision, ApprovalRequest, ProgressEvent
 
+# Set while a question is on screen, so the Esc watcher (app.py) leaves the keys alone.
+ASKING = threading.Event()
+
 
 class ConsoleApprovalPort:
     """Asks in the terminal: y (yes, once), n (no) or a (yes to every request like this
@@ -34,13 +37,17 @@ class ConsoleApprovalPort:
             if self._assume_no:
                 self._console.print("  [red]denied[/] (non-interactive)")
                 return ApprovalDecision.DENY
-            answer = Prompt.ask(
-                "  Allow? [bold]y[/]es once, [bold]n[/]o, [bold]a[/]ll like this",
-                choices=["y", "n", "a"],
-                default="n",
-                show_choices=False,
-                console=self._console,
-            )
+            ASKING.set()
+            try:
+                answer = Prompt.ask(
+                    "  Allow? [bold]y[/]es once, [bold]n[/]o, [bold]a[/]ll like this",
+                    choices=["y", "n", "a"],
+                    default="n",
+                    show_choices=False,
+                    console=self._console,
+                )
+            finally:
+                ASKING.clear()
             if answer == "a":
                 self._always.add(key)
             return ApprovalDecision.ALLOW if answer in ("y", "a") else ApprovalDecision.DENY

@@ -244,7 +244,7 @@ Commands:
   /explore [AREA]     read the menu, then explore it in order (resumes; remap, restart)
   /workflows          the workflows written down so far
   /auto A, B [--every MIN]  test features hands-off: learn, design, run, save
-                      (Ctrl+C stops; --every repeats the cases until stopped)
+                      (Esc stops; --every repeats the cases until stopped)
   /auto resume        continue the last stopped autonomous run
   /recheck ID         replay a finding's run without the model
   /schedule MIN TEXT  run TEXT every MIN minutes (needs `sentinel watch`)
@@ -1458,7 +1458,7 @@ class ChatService:
                 target=", ".join(features) or project,
                 permission="review",
                 reason="one yes for the whole job: clicking, typing and test data on test "
-                "and local sites; live sites stay look-only. Ctrl+C stops it.",
+                "and local sites; live sites stay look-only. Esc stops it after the current step.",
             )
         )
         if answer is not ApprovalDecision.ALLOW:

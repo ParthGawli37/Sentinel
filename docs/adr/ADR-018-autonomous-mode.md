@@ -41,3 +41,18 @@ other things: no prompts, restarts after trouble, and it stops only when done or
 
 - A person can leave Sentinel testing several features; a crash or closed window loses
   at most the stage that was running.
+
+## Update (17 Dec 2026): Esc stops, Ctrl+C quits
+
+On Windows, Ctrl+C goes to every program in the console window, not just Sentinel. That
+includes the browser driver and the `sentinel.cmd` launcher, which asks "Terminate batch
+job (Y/N)?". So Parth's Ctrl+C on a run ended the whole chat, even after he answered N.
+Now, during any run:
+
+- **Esc** (Windows) stops the run after the current step. Only Sentinel sees it, so the
+  browser and the chat stay open and `/auto resume` continues. Esc is ignored while an
+  approval question is on screen.
+- **Ctrl+C** still stops after the current step where it can, but on Windows it is the
+  "quit now" key.
+- A run that breaks with an unexpected error no longer closes the chat: the error is
+  shown and the chat waits for the next command.
