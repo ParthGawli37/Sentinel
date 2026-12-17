@@ -60,3 +60,6 @@ class ToolSpec:
     # A stronger permission this call needs, with the reason (ADR-024): e.g. a click on
     # a "Delete" button needs Delete, not just Execute. None: ``permission`` is enough.
     risk: Callable[[Any], tuple[Permission, str] | None] | None = None
+    # What this call does in plain words, and where (page address, element locator), for
+    # the screen and approvals (ADR-026). None: the wording table in ``tools.wording``.
+    describe: Callable[[Any], tuple[str, str]] | None = None

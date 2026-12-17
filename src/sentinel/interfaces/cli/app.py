@@ -30,7 +30,12 @@ from sentinel import __version__
 from sentinel.core.errors import SentinelError
 from sentinel.history.cases import CaseStatus, TestCase
 from sentinel.history.suites import Suite
-from sentinel.interfaces.cli.ports import ASKING, ConsoleApprovalPort, ConsoleProgressSink
+from sentinel.interfaces.cli.ports import (
+    ASKING,
+    DETAILS,
+    ConsoleApprovalPort,
+    ConsoleProgressSink,
+)
 from sentinel.policy import EnvClass, Permission
 from sentinel.reporting import Verification
 from sentinel.runtime.cancellation import CancellationToken
@@ -128,7 +133,12 @@ def _background[T](work: Callable[[CancellationToken], T]) -> T:
             outcome.append(exc)
         except Exception as exc:  # never lose the chat to an unexpected error in a run
             log.exception("Unexpected error in a run")
-            outcome.append(SentinelError(f"{type(exc).__name__}: {exc}"))
+            outcome.append(
+                SentinelError(
+                    f"Something went wrong inside Sentinel ({type(exc).__name__}). "
+                    "The details are in the log: type /logs to see them."
+                )
+            )
 
     worker = threading.Thread(target=target, daemon=True)
     worker.start()
@@ -1291,6 +1301,18 @@ def _open_folder(folder: str) -> None:
 def _logs_command(services: Services, text: str) -> bool:
     """/logs, /logs open, /debug on|off: handled here. False for anything else."""
     words = text.lower().split()
+    if words and words[0] == "/details":
+        on = len(words) < 2 or words[1] in ("on", "yes", "1")
+        if on:
+            DETAILS.set()
+        else:
+            DETAILS.clear()
+        console.print(
+            "Each step now also shows the technical view (tool, arguments, evidence IDs)."
+            if on
+            else "Back to plain words only. The technical view is still in /logs and reports."
+        )
+        return True
     if not words or words[0] not in ("/logs", "/log", "/debug"):
         return False
     if words[0] == "/debug":

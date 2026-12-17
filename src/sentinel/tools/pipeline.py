@@ -19,6 +19,7 @@ from sentinel.policy.engine import Decision, EnvClass, Permission, PolicyEngine
 from sentinel.ports.contracts import ApprovalDecision, ApprovalPort, ApprovalRequest
 from sentinel.tools.contract import ToolContext, ToolOutput, ToolSpec
 from sentinel.tools.registry import ToolRegistry
+from sentinel.tools.wording import effect, outcome, plain_call
 
 MAX_OBSERVATION = 4000
 
@@ -34,6 +35,9 @@ class Observation:
     decision: Decision
     text: str
     evidence_ids: list[str] = field(default_factory=list[str])
+    plain: str = ""  # what was done, in plain words (ADR-026)
+    where: str = ""  # page address and element locator
+    outcome: str = ""  # how it went: done, skipped: ..., failed: ...
 
 
 class ToolPipeline:
@@ -56,16 +60,35 @@ class ToolPipeline:
         self._classify = classify
         self._redact = redact or Redactor()
 
+    def describe(self, name: str, arguments: dict[str, object]) -> tuple[str, str]:
+        """What a call would do, in plain words, and where (ADR-026). Never raises."""
+        spec = self._registry.get(name)
+        plain = self._redact(plain_call(name, arguments))
+        if spec is None or spec.describe is None:
+            return plain, ""
+        try:
+            said, where = spec.describe(spec.input_model.model_validate(arguments))
+        except Exception:  # wording must never break a run
+            return plain, ""
+        return self._redact(said or plain), self._redact(where)
+
     def invoke(self, name: str, arguments: dict[str, object], ctx: ToolContext) -> Observation:
         spec = self._registry.get(name)
         if spec is None:
-            return Observation(name, False, Decision.DENY, f"Unknown tool '{name}'.")
+            return Observation(
+                name, False, Decision.DENY, f"Unknown tool '{name}'.",
+                plain=plain_call(name, arguments), outcome="failed: Sentinel has no such step",
+            )  # fmt: skip
 
         # 1. validate
         try:
             args = spec.input_model.model_validate(arguments)
         except ValidationError as exc:
-            return Observation(name, False, Decision.DENY, f"Invalid arguments: {exc}")
+            return Observation(
+                name, False, Decision.DENY, f"Invalid arguments: {exc}",
+                plain=plain_call(name, arguments),
+                outcome="failed: the AI gave this step incomplete details",
+            )  # fmt: skip
 
         # 2. policy
         target = spec.target(args)
@@ -75,6 +98,7 @@ class ToolPipeline:
         if risk is not None:  # e.g. a click that deletes or pays (ADR-024)
             permission, why = risk
         decision = self._policy.decide(permission, env)
+        plain, where = self.describe(name, arguments)
         if decision is Decision.ASK:
             answer = self._approvals.request(
                 ApprovalRequest(
@@ -83,6 +107,9 @@ class ToolPipeline:
                     permission=permission.value,
                     reason=f"{permission.value} on a {env.value} target"
                     + (f": this {why}" if why else ""),
+                    plain=plain,
+                    effect=effect(permission.value, why),
+                    where=where or target,
                 )
             )
             decision = Decision.ALLOW if answer is ApprovalDecision.ALLOW else Decision.DENY
@@ -100,6 +127,9 @@ class ToolPipeline:
                 False,
                 decision,
                 f"Denied: {permission.value} on {target} ({env.value}) is not allowed.{note}",
+                plain=plain,
+                where=where,
+                outcome=outcome(False, "deny", "", permission=permission.value, why=why),
             )
 
         # 3. adapter
@@ -151,7 +181,10 @@ class ToolPipeline:
         if len(text) > MAX_OBSERVATION:
             text = text[:MAX_OBSERVATION] + "\n[truncated; full output stored as evidence]"
         text += "\nEvidence: " + ", ".join(ids)
-        return Observation(name, output.ok, decision, text, ids)
+        return Observation(
+            name, output.ok, decision, text, ids, plain=plain, where=where,
+            outcome=outcome(output.ok, decision.value, text),
+        )  # fmt: skip
 
     def _record(
         self,

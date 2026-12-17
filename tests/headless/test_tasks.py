@@ -206,3 +206,39 @@ def test_the_apps_own_api_host_takes_the_site_class(tmp_path: Path) -> None:
         assert classify("https://www.google-analytics.com/x") is EnvClass.UNCLASSIFIED
     finally:
         project.close()
+
+
+def test_a_run_reads_plainly_on_screen(make_tasks: MakeTasks) -> None:
+    """ADR-026: rendered with the CLI sink, a recorded run shows no tool names, element
+    numbers, evidence IDs or JSON; every step has a plain sentence."""
+    import io
+
+    from rich.console import Console
+
+    from sentinel.interfaces.cli.ports import ConsoleProgressSink
+
+    llm = FakeLLM(
+        [
+            "1. Open the page",
+            call("http_get", url="https://demo.test/"),
+            call("http_get", url="https://elsewhere.test/"),
+            call("finish", summary="Page loads.", passed=True),
+        ]
+    )
+    sink = RecordingProgressSink()
+    make_tasks(llm).run("demo", "Check", approvals=HeadlessApprovalPort(), sink=sink)
+    started = [e for e in sink.events if e.kind == "step.started"]
+    finished = [e for e in sink.events if e.kind == "step.finished"]
+    assert [e.data["plain"] for e in started] == [
+        "Fetch https://demo.test/",
+        "Fetch https://elsewhere.test/",
+        "Finish and report",
+    ]
+    assert finished[0].data["outcome"] == "done"
+    assert str(finished[1].data["outcome"]).startswith("skipped:")
+    out = io.StringIO()
+    screen = ConsoleProgressSink(Console(file=out, width=200))
+    for event in sink.events:
+        screen.publish(event)
+    text = out.getvalue()
+    assert "http_get" not in text and "ev_" not in text and "{" not in text

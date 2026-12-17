@@ -987,3 +987,23 @@ def test_plain_words_work_like_the_commands(shop: Path) -> None:
     assert "Release 1.4: 2 cases" in listed.text
     prompt = str(llm.requests[-1][0].content)
     assert '"type": "command"' in prompt and "- Release 1.4: 2 cases; modules Cart, Home" in prompt
+
+
+def test_model_replies_are_cleaned_before_the_person_sees_them(shop: Path) -> None:
+    """ADR-026: tool names, element numbers and evidence IDs never reach the screen."""
+    llm = FakeLLM(
+        [
+            _j(
+                type="answer",
+                text="I ran browser_click on element e12 and saw a 500 (ev_0123456789ab). "
+                "See fd_1 and https://shop.test/cart.",
+            )
+        ]
+    )
+    chat = _chat(shop, llm)
+    reply = chat.turn(
+        chat.start("shop"), "what happened?", approvals=_Yes(), sink=RecordingProgressSink()
+    )
+    assert reply.text == (
+        "I ran click on the element and saw a 500. See fd_1 and https://shop.test/cart."
+    )

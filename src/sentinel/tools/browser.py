@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, HttpUrl
 
-from sentinel.adapters.browser.playwright_adapter import BrowserSession, PageState
+from sentinel.adapters.browser.playwright_adapter import BrowserSession, Element, PageState
 from sentinel.policy.engine import Permission
 from sentinel.policy.risk import assess, assess_click, assess_url
 from sentinel.tools.common import ScreenTracker
@@ -369,4 +370,93 @@ def browser_tools(
     if login is None or login() is None:
         # Offered only when a login is saved, so the model never reaches for it in vain.
         specs = [spec for spec in specs if spec.name != "browser_login"]
-    return specs
+    return [_with_words(spec, session) for spec in specs]
+
+
+_KIND = {"a": "link", "button": "button", "select": "dropdown", "textarea": "text box"}
+
+
+def element_name(el: Element) -> str:
+    """``link "Roles & Permissions"``: what a person would call the element."""
+    kind = _KIND.get(el.tag, "")
+    if el.tag == "input":
+        kind = {"checkbox": "checkbox", "radio": "option", "submit": "button"}.get(
+            el.type.lower(), "field"
+        )
+    kind = kind or (el.type if el.type in ("button", "link", "tab", "menuitem") else "")
+    label = el.label or el.hint or el.id
+    return f'{kind} "{label}"'.strip() if kind else f'"{label}"'
+
+
+def element_locator(el: Element) -> str:
+    """The element's most stable handle Sentinel knows today: its test id or id, else
+    its link. (The full locator map with fallbacks comes in Stage A4.)"""
+    if el.hint:
+        return f"#{el.hint}"
+    return el.href.split("?", 1)[0] if el.href else ""
+
+
+def _path(url: str) -> str:
+    parts = urlsplit(url)
+    return (parts.path or "/") + (f"?{parts.query}" if parts.query else "") if url else ""
+
+
+def _with_words(spec: ToolSpec, session: BrowserSession) -> ToolSpec:
+    """Attach plain wording (ADR-026): a sentence naming the element by its label, and
+    where: the page and the element's locator. Read before the action runs."""
+
+    def find(element_id: str) -> Element | None:
+        state = session.last_state
+        return state.element(element_id) if state is not None else None
+
+    def where(el: Element | None) -> str:
+        page = _path(session.current_url)
+        if el is None:
+            return page
+        locator = element_locator(el)
+        return " · ".join(
+            p for p in (page, element_name(el) + (f" ({locator})" if locator else "")) if p
+        )
+
+    def on_element(verb: str) -> Callable[[Any], tuple[str, str]]:
+        def describe(a: Any) -> tuple[str, str]:
+            el = find(str(getattr(a, "element", "")))
+            name = element_name(el) if el is not None else "an element"
+            return f"{verb} {name}", where(el)
+
+        return describe
+
+    def typing(a: Any) -> tuple[str, str]:
+        el = find(str(a.element))
+        name = element_name(el) if el is not None else "a field"
+        text = " ".join(str(a.text).split())
+        shown = text if len(text) <= 40 else text[:39] + "..."
+        return f'Type "{shown}" into {name}', where(el)
+
+    def picking(a: Any) -> tuple[str, str]:
+        el = find(str(a.element))
+        name = element_name(el) if el is not None else "a dropdown"
+        return f'Pick "{a.option}" in {name}', where(el)
+
+    def opening(a: Any) -> tuple[str, str]:
+        return f"Open {_path(str(a.url)) or a.url}", str(a.url)
+
+    def login(a: Any) -> tuple[str, str]:
+        return "Log in with the saved test account", where(find(str(a.submit_element or "")))
+
+    words: dict[str, Callable[[Any], tuple[str, str]]] = {
+        "browser_open": opening,
+        "browser_click": on_element("Click"),
+        "browser_double_click": on_element("Double-click"),
+        "browser_hover": on_element("Point at"),
+        "browser_drag": on_element("Drag"),
+        "browser_upload": on_element("Upload a file to"),
+        "browser_type": typing,
+        "browser_select": picking,
+        "browser_login": login,
+        "browser_read": lambda _a: ("Read the page", _path(session.current_url)),
+        "browser_press": lambda a: (f"Press {a.key}", _path(session.current_url)),
+        "browser_scroll": lambda _a: ("Scroll the page", _path(session.current_url)),
+    }
+    describe = words.get(spec.name)
+    return replace(spec, describe=describe) if describe is not None else spec

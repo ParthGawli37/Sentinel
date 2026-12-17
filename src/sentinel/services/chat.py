@@ -22,6 +22,7 @@ from pydantic import BaseModel, ValidationError
 from sentinel.analysis.case_review import CaseReview
 from sentinel.core.errors import ConfigError, NotFoundError, ProviderError, SentinelError
 from sentinel.core.ids import new_id
+from sentinel.core.plain import clean_text
 from sentinel.history.auto import JobStatus
 from sentinel.history.cases import CaseStatus, CaseStore, ChatMessage
 from sentinel.history.store import HistoryStore, TaskStatus
@@ -56,7 +57,10 @@ chat about one project. Think like a QA lead: workflows first, then positive and
 negative scenarios, risks and edge cases.
 Answer only from the records below and the conversation. If the records do not say,
 say you do not know and suggest a command or task that would find out. Keep answers
-short and plain. Quote IDs (task_..., fd_..., TC-..) exactly.
+short and plain: everyday words a tester reads at a glance, what happened, what it
+means, what to do next. Name pages and buttons by the words on screen; you may quote
+URLs. Never write tool names (browser_click), element numbers (e12), evidence IDs
+(ev_...) or JSON in "text". Quote IDs a person types (task_..., fd_..., TC-..) exactly.
 
 Reply with ONE JSON object and nothing else:
 - {{"type": "answer", "text": "...", "options": [...]}} to answer or explain.
@@ -253,6 +257,7 @@ Commands:
   /browser show|hide  watch runs live in a browser window, or keep it hidden
   /logs [open]        Sentinel's own log (sentinel.log), or open its folder
   /debug on|off       also write DEBUG lines to the log
+  /details on|off     also show each step's technical view (tool, arguments, evidence)
   /help, /exit"""
 
 # Shown on the start screen: short /commands ("skills") for common jobs, so nobody has
@@ -683,6 +688,7 @@ class ChatService:
         if session.pending_file and session.project and not session.pending_site:
             reply = self._pending_import(session, reply, approvals, sink, grants, cancel)
         reply.project = session.project
+        reply.text = clean_text(reply.text)  # plain words on screen (ADR-026)
         if reply.kind != "exit":
             self._save(session, "sentinel", reply.text)
         return reply

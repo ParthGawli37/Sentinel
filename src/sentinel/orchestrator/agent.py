@@ -17,6 +17,7 @@ from sentinel.tools.builtin import FINISH
 from sentinel.tools.contract import ToolContext
 from sentinel.tools.pipeline import ToolPipeline
 from sentinel.tools.registry import ToolRegistry
+from sentinel.tools.wording import PLAIN
 
 SYSTEM_PROMPT = """You are Sentinel, a senior QA engineer with 10 years of experience testing
 web and mobile apps for a QA team.
@@ -65,6 +66,11 @@ Rules:
 - Use `remember` for facts that will help next time (navigation, test data, quirks).
 - Use only test data. Never enter real personal data or real payment details.
 - When done, call `finish` with a short summary and passed=true or false.
+
+How you write (summaries, findings, notes): plain, short sentences a tester reads at a
+glance. Say what you did, what you found, and what is next. Name pages and buttons by
+the words on screen ("the Save button on Leave > Apply"). You may quote URLs. Never
+write tool names (browser_click), element numbers (e12), evidence IDs or JSON.
 """
 
 PLAN_PROMPT = (
@@ -93,22 +99,6 @@ _STEP = re.compile(r"^\s*(\d+[.)]|[-*•])\s+\S")
 NO_PLAN = "1. Carry out the task step by step with the tools."
 
 
-_PLAIN = {
-    "browser_open": "Open {url}",
-    "browser_read": "Read the page",
-    "browser_click": "Click {element}",
-    "browser_type": "Type into {element}",
-    "browser_login": "Log in with the saved test account",
-    "http_get": "Fetch {url}",
-    "remember": "Note what was learned",
-    "save_workflow": "Write down the workflow of {module}",
-    "save_navigation": "Save the navigation map in order",
-    "skip_menu_item": "Skip {label}",
-    "record_finding": "Record the problem found",
-    "finish": "Finish and report",
-}
-
-
 def _tool_line(line: str) -> str | None:
     """A planner line written as a JSON tool call, as a plain step; None if it is not one."""
     try:
@@ -123,7 +113,7 @@ def _tool_line(line: str) -> str | None:
         return None
     raw: object = call.get("args") or call.get("arguments") or None
     args: dict[str, object] = raw if isinstance(raw, dict) else {}  # pyright: ignore[reportUnknownVariableType]
-    template = _PLAIN.get(tool, tool.replace("_", " ").capitalize())
+    template = PLAIN.get(tool, tool.replace("_", " ").capitalize())
     try:
         return template.format(**{k: str(v) for k, v in args.items()})
     except (KeyError, IndexError):
@@ -260,14 +250,28 @@ class Agent:
                     continue
                 key = json.dumps([call.name, args], sort_keys=True)
                 tries, fails = recent.count(key), failed.count(key)
+                plain, where = self._pipeline.describe(call.name, args)
+                started: dict[str, object] = {
+                    "arguments": args, "seq": seq, "plain": plain, "where": where,
+                }  # fmt: skip
                 if call.name != FINISH and (tries >= LOOP_BLOCK - 1 or fails >= FAIL_BLOCK):
                     note = BLOCKED_NOTE.format(times=tries, failed=fails)
-                    self._emit("step.started", task_id, call.name, {"arguments": args, "seq": seq})
-                    self._emit("step.finished", task_id, note, {"tool": call.name, "ok": False})
+                    self._emit("step.started", task_id, call.name, started)
+                    self._emit(
+                        "step.finished",
+                        task_id,
+                        note,
+                        {
+                            "tool": call.name,
+                            "ok": False,
+                            "outcome": "skipped: tried the same thing too often; "
+                            "trying something else",
+                        },
+                    )
                     recent = [*recent, key][-LOOP_WINDOW:]
                     messages.append(Message(role="tool", tool_call_id=call.id, content=note))
                     continue
-                self._emit("step.started", task_id, call.name, {"arguments": args, "seq": seq})
+                self._emit("step.started", task_id, call.name, started)
                 obs = self._pipeline.invoke(call.name, args, ctx)
                 self._history.add_step(
                     StepRecord(
@@ -286,7 +290,12 @@ class Agent:
                     "step.finished",
                     task_id,
                     obs.text.splitlines()[0] if obs.text else "",
-                    {"tool": call.name, "ok": obs.ok, "evidence": obs.evidence_ids},
+                    {
+                        "tool": call.name,
+                        "ok": obs.ok,
+                        "evidence": obs.evidence_ids,
+                        "outcome": obs.outcome,
+                    },
                 )
                 recent = [*recent, key][-LOOP_WINDOW:]
                 if not obs.ok:

@@ -131,6 +131,8 @@ every step line has a plain sentence first and keeps its URL and locator; model
 replies with JSON or tool names are cleaned; approvals show numbered choices.
 Your check: run one `/auto` and tell me any line that is still unclear.
 
+ADR-026: plain-language screen output.
+
 ---
 
 ## A1c. Fewer /commands, more done automatically
@@ -175,7 +177,7 @@ Exit tests: headless test per kept command; each old command maps to its new one
 after a run, report, summary and Excel exist without any command; a new finding is
 re-checked automatically.
 
-ADR-029: command set and automatic steps (updates ADR-012, ADR-013, ADR-018).
+ADR-027: command set and automatic steps (updates ADR-012, ADR-013, ADR-018).
 
 ---
 
@@ -218,7 +220,7 @@ Exit tests (real browser, fixture app): a delete button in a look-only run is
 stopped at the network and recorded; a POST search on the allow-list works; Enter in a
 delete form is denied unattended; Enter in a search form works.
 
-ADR-026: network-level look-only mode.
+ADR-028: network-level look-only mode.
 
 ---
 
@@ -243,7 +245,7 @@ Exit tests (fixture app): rename an element's id between two runs; the replay he
 by label and reports it; remove the element; the replay says "could not replay", not
 "passed".
 
-ADR-027: locator map and self-heal.
+ADR-029: locator map and self-heal.
 
 ---
 
@@ -271,7 +273,7 @@ blueprint rather than add unused states.
 Exit tests: a migrated database shows the right statuses; headline counts leave out
 Suspected; a re-check that reproduces moves Observed to Verified.
 
-ADR-028: finding statuses (updates the findings part of ADR-011 and ADR-022).
+ADR-030: finding statuses (updates the findings part of ADR-011 and ADR-022).
 
 ---
 

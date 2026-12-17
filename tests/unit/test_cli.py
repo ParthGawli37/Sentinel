@@ -121,7 +121,9 @@ def test_run_status_show_logs_recover(
     _with_fake(monkeypatch, home, http, llm)
     result = runner.invoke(cli.app, ["run", "check home", "-p", "demo"], input="n\n")
     assert result.exit_code == 0, result.output
-    assert "Plan" in result.output and "Approval needed" in result.output
+    assert "Plan" in result.output and "Sentinel wants to fetch" in result.output
+    assert "skipped: that site is not one of this project" in result.output
+    assert "ev_" not in result.output and "http_get" not in result.output
     assert "DONE PASSED" in result.output
     task_id = result.output.split("task ")[-1].split(")")[0]
 
@@ -141,7 +143,7 @@ def test_run_failure_and_no_input(
     llm = FakeLLM(["plan", call("http_get", url="https://other.test/"), ""])
     _with_fake(monkeypatch, home, http, llm)
     result = runner.invoke(cli.app, ["run", "x", "-p", "demo", "--no-input"])
-    assert result.exit_code == 1 and "non-interactive" in result.output
+    assert result.exit_code == 1 and "nobody is here to say yes" in result.output
 
 
 def test_report_findings_knowledge_commands(
@@ -443,7 +445,8 @@ def test_a_run_that_breaks_does_not_close_the_chat(
 
     monkeypatch.setattr(real.chat, "turn", boom)
     out = runner.invoke(cli.app, ["chat", "-p", "demo"], input="/status\n/exit\n")
-    assert "browser driver went away" in out.output
+    assert "Something went wrong inside Sentinel (RuntimeError)" in out.output
+    assert "/logs" in out.output and "browser driver went away" not in out.output
     assert "You are still in the chat" in out.output and "Bye." in out.output
 
 

@@ -21,6 +21,11 @@ class ApprovalRequest(BaseModel):
     target: str
     permission: str
     reason: str = ""
+    # In plain words (ADR-026): what Sentinel wants to do, what it would cause, and
+    # where (page address and the element's locator).
+    plain: str = ""
+    effect: str = ""
+    where: str = ""
 
 
 class ProgressEvent(BaseModel):
