@@ -429,3 +429,48 @@ def test_models_test_command(home: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     out = runner.invoke(cli.app, ["models", "test"]).output
     assert "nim:a: 86/100" in out and "missed: write a plan" in out
     assert "nim:b: could not be reached" in out
+
+
+def test_a_run_that_breaks_does_not_close_the_chat(
+    home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
+    _with_fake(monkeypatch, home, http, FakeLLM([]))
+    real = cli._services()
+
+    def boom(*_a: object, **_k: object) -> object:
+        raise RuntimeError("browser driver went away")
+
+    monkeypatch.setattr(real.chat, "turn", boom)
+    out = runner.invoke(cli.app, ["chat", "-p", "demo"], input="/status\n/exit\n")
+    assert "browser driver went away" in out.output
+    assert "You are still in the chat" in out.output and "Bye." in out.output
+
+
+def test_esc_stops_a_run_after_the_current_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from sentinel.runtime.cancellation import CancellationToken
+
+    presses = iter([False, True])
+    monkeypatch.setattr(cli, "_esc_pressed", lambda: next(presses, False))
+    seen = threading.Event()
+
+    def work(cancel: CancellationToken) -> str:
+        while not cancel.cancelled:
+            cancel.wait(0.05)
+        seen.set()
+        return cancel.reason
+
+    assert cli._background(work) == "stopped by a person (Esc)"
+    assert seen.is_set()
+
+
+def test_the_esc_watcher_leaves_keys_alone_while_a_question_is_asked() -> None:
+    from sentinel.interfaces.cli.ports import ASKING
+
+    ASKING.set()
+    try:
+        assert cli._esc_pressed() is False
+    finally:
+        ASKING.clear()
