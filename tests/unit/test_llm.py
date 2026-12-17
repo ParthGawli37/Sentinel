@@ -556,3 +556,20 @@ def test_model_rank_shows_token_use() -> None:
                   wasted_calls=2, wasted_tokens=900, estimated=True)  # fmt: skip
     assert m.usage_line() == "12.3k tokens (900 wasted on 2 unused answers) ~"
     assert ModelRank(route="nim:b", roles=[]).usage_line() == ""
+
+
+def test_thinking_text_counts_in_the_estimate() -> None:
+    thinking = {
+        "id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
+        "choices": [{"index": 0, "delta": {"reasoning_content": "t" * 80}}],
+    }  # fmt: skip
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        body = json.loads(req.content)
+        if "stream_options" in body:
+            return httpx2.Response(400, json={"error": {"message": "no stream_options"}})
+        return _stream_response(_sse(thinking, _chunk("ok")))
+
+    out = _client(handler).complete_streaming([Message(role="user", content="x")], [], lambda: None)
+    assert out.message.content == "ok"  # thinking is not part of the answer
+    assert out.usage.estimated and out.usage.output_tokens == 21  # (80 + 2) chars / 4
