@@ -2,7 +2,7 @@
 
 Checked against `one-command-chat` (PR #7), commit `ab3fc33`, on 17 Dec 2026. That is still the latest commit; nothing has changed since the review. No code has been changed yet.
 
-Status: slice 1 approved and built (ADR-022). Slices 2 and 3 wait for approval.
+Status: slices 1 to 3 approved and built (ADR-022, ADR-023, ADR-024), all in PR #8.
 
 ## 1. The three code findings
 

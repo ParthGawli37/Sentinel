@@ -14,7 +14,7 @@ from pydantic import ValidationError
 from sentinel.core.redact import Redactor
 from sentinel.evidence.store import EvidenceStore
 from sentinel.policy.audit import AuditLog
-from sentinel.policy.engine import Decision, EnvClass, PolicyEngine
+from sentinel.policy.engine import Decision, EnvClass, Permission, PolicyEngine
 from sentinel.ports.contracts import ApprovalDecision, ApprovalPort, ApprovalRequest
 from sentinel.tools.contract import ToolContext, ToolOutput, ToolSpec
 from sentinel.tools.registry import ToolRegistry
@@ -67,24 +67,30 @@ class ToolPipeline:
         # 2. policy
         target = spec.target(args)
         env = self._classify(target)
-        decision = self._policy.decide(spec.permission, env)
+        permission, why = spec.permission, ""
+        risk = spec.risk(args) if spec.risk is not None else None
+        if risk is not None:  # e.g. a click that deletes or pays (ADR-024)
+            permission, why = risk
+        decision = self._policy.decide(permission, env)
         if decision is Decision.ASK:
             answer = self._approvals.request(
                 ApprovalRequest(
                     action=name,
                     target=target,
-                    permission=spec.permission.value,
-                    reason=f"{spec.permission.value} on a {env.value} target",
+                    permission=permission.value,
+                    reason=f"{permission.value} on a {env.value} target"
+                    + (f": this {why}" if why else ""),
                 )
             )
             decision = Decision.ALLOW if answer is ApprovalDecision.ALLOW else Decision.DENY
         if decision is Decision.DENY:
-            self._record(ctx, spec, target, decision, "denied")
+            self._record(ctx, spec, target, decision, "denied", permission)
+            note = f" This action {why}; a person must allow it." if why else ""
             return Observation(
                 name,
                 False,
                 decision,
-                f"Denied: {spec.permission.value} on {target} ({env.value}) is not allowed.",
+                f"Denied: {permission.value} on {target} ({env.value}) is not allowed.{note}",
             )
 
         # 3. adapter
@@ -124,7 +130,7 @@ class ToolPipeline:
                     note=art.note,
                 ).id
             )
-        self._record(ctx, spec, target, decision, "ok" if output.ok else "error")
+        self._record(ctx, spec, target, decision, "ok" if output.ok else "error", permission)
         if output.on_stored is not None:
             output.on_stored(ids)
 
@@ -136,13 +142,19 @@ class ToolPipeline:
         return Observation(name, output.ok, decision, text, ids)
 
     def _record(
-        self, ctx: ToolContext, spec: ToolSpec, target: str, decision: Decision, outcome: str
+        self,
+        ctx: ToolContext,
+        spec: ToolSpec,
+        target: str,
+        decision: Decision,
+        outcome: str,
+        permission: Permission | None = None,
     ) -> None:
         self._audit.record(
             task_id=ctx.task_id,
             tool=spec.name,
             target=target,
-            permission=spec.permission.value,
+            permission=(permission or spec.permission).value,
             decision=decision.value,
             outcome=outcome,
         )

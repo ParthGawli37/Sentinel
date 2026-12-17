@@ -57,3 +57,6 @@ class ToolSpec:
     permission: Permission
     target: Callable[[Any], str]
     handler: Callable[[Any, ToolContext], ToolOutput]
+    # A stronger permission this call needs, with the reason (ADR-024): e.g. a click on
+    # a "Delete" button needs Delete, not just Execute. None: ``permission`` is enough.
+    risk: Callable[[Any], tuple[Permission, str] | None] | None = None

@@ -302,6 +302,11 @@ class BrowserSession:
         self.reopened = False  # set when a closed window had to be opened again
 
     @property
+    def last_state(self) -> PageState | None:
+        """The page as the model last saw it (its element IDs refer to this)."""
+        return self._last
+
+    @property
     def current_url(self) -> str:
         return self._page.url if self._page is not None else ""
 

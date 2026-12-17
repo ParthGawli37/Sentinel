@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, HttpUrl
 
 from sentinel.adapters.browser.playwright_adapter import BrowserSession, PageState
 from sentinel.policy.engine import Permission
+from sentinel.policy.risk import assess
 from sentinel.tools.common import ScreenTracker
 from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
 from sentinel.workspace.knowledge import KnowledgeStore
@@ -84,6 +85,14 @@ def browser_tools(
 ) -> list[ToolSpec]:
     """``login`` returns the project's saved test login (or None): ``browser_login``
     types it without the model ever seeing the password."""
+
+    def risky(a: ElementArgs) -> tuple[Permission, str] | None:
+        """A click that deletes, pays or sends needs more than Execute (ADR-024)."""
+        state = session.last_state
+        el = state.element(a.element) if state is not None else None
+        if el is None:
+            return None
+        return assess(el.label, el.hint, el.href.split("?", 1)[0])
 
     def capture() -> tuple[str, bytes]:
         return session.current_url, session.screenshot()
@@ -233,6 +242,7 @@ def browser_tools(
             Permission.EXECUTE,
             here,
             click,
+            risk=risky,
         ),
         ToolSpec(
             "browser_type",
@@ -257,6 +267,7 @@ def browser_tools(
             Permission.EXECUTE,
             here,
             dblclick,
+            risk=risky,
         ),
         ToolSpec(
             "browser_hover",
