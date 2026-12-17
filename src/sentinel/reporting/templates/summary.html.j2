@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sentinel summary · {{ s.project }}</title>
+<style>
+{% include '_style.css.j2' %}
+  .cols { display:flex; align-items:flex-end; gap:6px; height:180px; border-bottom:1px solid var(--axis); padding:0 4px; overflow-x:auto; }
+  .col { flex:1 0 28px; max-width:56px; display:flex; flex-direction:column; justify-content:flex-end; align-items:stretch; height:100%; text-decoration:none; }
+  .col .bar { display:flex; flex-direction:column-reverse; gap:2px; }
+  .col .bar span { display:block; }
+  .col .bar span:last-child { border-radius:4px 4px 0 0; }
+  .col .n { text-align:center; font-size:12px; font-weight:600; color:var(--ink); margin-bottom:4px; font-variant-numeric:tabular-nums; }
+  .col .zero { text-align:center; font-size:11px; color:var(--ok-text); margin-bottom:4px; }
+  .xlabels { display:flex; gap:6px; padding:6px 4px 0; overflow-x:auto; }
+  .xlabels div { flex:1 0 28px; max-width:56px; text-align:center; font-size:11px; color:var(--muted); line-height:1.25; }
+  .xlabels .o { display:block; width:8px; height:8px; border-radius:50%; margin:0 auto 3px; }
+  .state { display:inline-block; font-size:12px; font-weight:600; border-radius:4px; padding:1px 8px; }
+  .state-new { background:#fde8e8; color:var(--bad-text); }
+  .state-open { background:#fff4d6; color:var(--warn-text); }
+  .state-not-seen { background:#e3f6e6; color:var(--ok-text); }
+  .two { display:grid; grid-template-columns:2fr 1fr; gap:14px; }
+  @media (max-width:900px) { .two { grid-template-columns:1fr; } }
+  @media print { .two { grid-template-columns:2fr 1fr; } }
+</style>
+</head>
+<body>
+{% set latest = s.latest %}
+<header class="hero">
+  <div class="wrap">
+    <div class="brand">Sentinel · Project summary</div>
+    <h1>{{ s.project }}: {{ s.runs | length }} run{{ '' if s.runs | length == 1 else 's' }}</h1>
+    <div>
+      {% if latest %}
+      {% set tone = {'passed':'ok','issues':'bad','incomplete':'warn'}[latest.outcome] %}
+      <span class="pill pill-{{ tone }}">Latest run: {{ {'passed':'passed','issues':'issues found','incomplete':'incomplete'}[latest.outcome] }}</span>
+      <span class="meta">{{ s.runs[0].started[:16].replace('T',' ') }} to {{ latest.started[:16].replace('T',' ') }} UTC · generated {{ s.generated_at[:16].replace('T',' ') }} UTC</span>
+      {% else %}<span class="meta">No runs yet.</span>{% endif %}
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="kpis">
+    <div class="kpi"><div class="v">{{ s.runs | length }}</div><div class="l">runs</div></div>
+    <div class="kpi"><div class="v">{{ '%.0f' % (s.pass_rate * 100) }}%</div><div class="l">pass rate (finished runs)</div></div>
+    <div class="kpi{{ ' alert' if s.state_counts['new'] else '' }}"><div class="v">{{ s.state_counts['new'] }}</div><div class="l">new in latest run</div></div>
+    <div class="kpi{{ ' alert' if s.state_counts['open'] else '' }}"><div class="v">{{ s.state_counts['open'] }}</div><div class="l">still open</div></div>
+    <div class="kpi"><div class="v">{{ s.state_counts['not seen'] }}</div><div class="l">not seen in latest run</div></div>
+  </div>
+
+  <section class="two">
+    <div class="card chart">
+      <h3>Findings per run</h3>
+      <div class="sub">Each column is one run, oldest on the left. Colours show severity; the dot under it shows the run's outcome.</div>
+      <div class="cols">
+        {% for r in s.runs %}
+        <a class="col" href="../{{ r.task_id }}/index.html" title="{{ r.started[:16].replace('T',' ') }} · {{ r.findings }} findings · {{ r.outcome }}">
+          {% if r.findings %}<div class="n">{{ r.findings }}</div>{% else %}<div class="zero">0</div>{% endif %}
+          <div class="bar" style="height:{{ '%.1f' % (r.height * 140) }}px">
+            {% for seg in r.segments %}<span style="flex:{{ seg.value }};background:{{ seg.color }}"></span>{% endfor %}
+          </div>
+        </a>
+        {% endfor %}
+      </div>
+      <div class="xlabels">
+        {% for r in s.runs %}<div><span class="o" style="background:{{ r.color }}"></span>{{ r.started[5:10] }}<br>{{ r.started[11:16] }}</div>{% endfor %}
+      </div>
+      <div class="tl-legend">
+        {% for name, col in SEVERITY_COLORS.items() %}<span><span class="sw" style="background:{{ col }}"></span>{{ name | capitalize }}</span>{% endfor %}
+      </div>
+    </div>
+    <div class="card chart">
+      <h3>Run outcomes</h3>
+      <div class="sub">{{ s.runs | length }} runs</div>
+      {% set total = s.runs | length %}
+      <div class="stack">
+        {% for k, col in RUN_COLORS.items() if s.outcome_counts[k] %}<span style="flex:{{ s.outcome_counts[k] }};background:{{ col }}" title="{{ k }}: {{ s.outcome_counts[k] }}"></span>{% endfor %}
+      </div>
+      <div class="legend">
+        {% for k, col in RUN_COLORS.items() %}{% set name = {'passed':'Passed','issues':'Issues found','incomplete':'Incomplete'}[k] %}
+        <div><span class="sw" style="background:{{ col }}"></span><span>{{ name }}</span><b>{{ s.outcome_counts[k] }} <span class="muted small">({{ '%.0f' % (100 * s.outcome_counts[k] / total if total else 0) }}%)</span></b></div>
+        {% endfor %}
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Issues across runs <span class="count">({{ s.issues | length }})</span></h2>
+    {% if not s.issues %}<p class="muted">No issues recorded yet.</p>{% else %}
+    <table>
+      <thead><tr><th>State</th><th>Severity</th><th>Issue</th><th>Page</th><th>Seen in</th><th>First seen</th><th>Last seen</th></tr></thead>
+      <tbody>
+      {% for i in s.issues %}
+      <tr>
+        <td><span class="state state-{{ i.state.replace(' ','-') }}">{{ i.state }}</span></td>
+        <td><span class="sev sev-{{ i.severity }}">{{ i.severity }}</span></td>
+        <td>{{ i.title }}{% if i.verified %} <span class="status status-verified">verified</span>{% endif %}</td>
+        <td class="small">{% if i.page %}<a href="{{ i.page }}">{{ i.page.rstrip('/').split('/')[-1] or i.page }}</a>{% endif %}</td>
+        <td class="num">{{ i.runs }} of {{ s.runs | length }}</td>
+        <td class="small"><a href="../{{ i.task_ids[0] }}/index.html">{{ i.first_seen[:16].replace('T',' ') }}</a></td>
+        <td class="small"><a href="../{{ i.task_ids[-1] }}/index.html">{{ i.last_seen[:16].replace('T',' ') }}</a></td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <p class="muted small" style="margin-bottom:0">"New" means first seen in the latest run. "Not seen" means it wasn't found in the latest run: it may be fixed, or the latest run may not have tested it. Rejected findings are left out.</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <h2>Runs <span class="count">({{ s.runs | length }})</span></h2>
+    <table>
+      <thead><tr><th>Started (UTC)</th><th>Task</th><th>Outcome</th><th>Steps</th><th>Findings</th><th>By severity</th></tr></thead>
+      <tbody>
+      {% for r in s.runs | reverse %}
+      <tr>
+        <td class="small">{{ r.started[:16].replace('T',' ') }}</td>
+        <td><a href="../{{ r.task_id }}/index.html">{{ r.instruction[:90] }}{{ '…' if r.instruction | length > 90 else '' }}</a><div class="muted small">{{ r.task_id }}</div></td>
+        <td><span class="res res-{{ {'passed':'ok','issues':'problem','incomplete':'denied'}[r.outcome] }}">{{ {'passed':'✔ passed','issues':'✖ issues','incomplete':'! incomplete'}[r.outcome] }}</span></td>
+        <td class="num">{{ r.steps }}</td>
+        <td class="num">{{ r.findings }}</td>
+        <td>{% for seg in r.segments %}<span class="sev sev-{{ seg.severity }}">{{ seg.value }} {{ seg.severity }}</span> {% endfor %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <footer>Built from stored run records. Each run links to its own report with evidence.</footer>
+</main>
+</body>
+</html>

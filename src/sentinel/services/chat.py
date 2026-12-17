@@ -1,0 +1,1989 @@
+"""ChatService: talk to Sentinel, turn by turn (ADR-012, ADR-013).
+
+A chat turn never acts on its own. Questions are answered from stored records (runs,
+findings, test cases, QA results, knowledge). Sentinel suggests next steps as numbered
+options (its recommendation first); picking one, or confirming a proposal through
+``ApprovalPort``, is what runs work, through the existing services in the single
+agent loop. Slash commands skip the model.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import re
+from collections.abc import Callable, Iterable
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlparse
+
+from pydantic import BaseModel, ValidationError
+
+from sentinel.analysis.case_review import CaseReview
+from sentinel.core.errors import ConfigError, NotFoundError, ProviderError, SentinelError
+from sentinel.core.ids import new_id
+from sentinel.history.auto import JobStatus
+from sentinel.history.cases import CaseStatus, CaseStore, ChatMessage
+from sentinel.history.store import HistoryStore, TaskStatus
+from sentinel.history.suites import Suite, SuiteStore
+from sentinel.llm.client import LLMClient
+from sentinel.llm.types import Message
+from sentinel.policy.engine import EnvClass, Permission
+from sentinel.ports.contracts import (
+    ApprovalDecision,
+    ApprovalPort,
+    ApprovalRequest,
+    ProgressEvent,
+    ProgressSink,
+)
+from sentinel.reporting.findings import FindingStore, Verification
+from sentinel.runtime.cancellation import CancellationToken
+from sentinel.runtime.demo_server import DemoServer
+from sentinel.services.auto import AutoService, split_features, summary
+from sentinel.services.demo import DemoService
+from sentinel.services.providers import ProviderService
+from sentinel.services.qa import ImportSummary, QaRunResult, QAService
+from sentinel.services.reports import FindingsService, ReportService
+from sentinel.services.schedules import ScheduleService
+from sentinel.services.tasks import TaskResult, TaskService
+from sentinel.workspace.knowledge import KnowledgeStore, NavItem, NavStatus, matches
+from sentinel.workspace.logins import LoginStore
+from sentinel.workspace.profiles import Project, ProjectProfile, ProjectStore, Target
+from sentinel.workspace.settings import SettingsStore
+
+SYSTEM_PROMPT = """You are Sentinel, a senior QA engineer (10 years of experience) in a terminal
+chat about one project. Think like a QA lead: workflows first, then positive and
+negative scenarios, risks and edge cases.
+Answer only from the records below and the conversation. If the records do not say,
+say you do not know and suggest a command or task that would find out. Keep answers
+short and plain. Quote IDs (task_..., fd_..., TC-..) exactly.
+
+Reply with ONE JSON object and nothing else:
+- {{"type": "answer", "text": "...", "options": [...]}} to answer or explain.
+- {{"type": "task", "instruction": "...", "why": "..."}} when the person describes
+  something to test or check in the app. Write a complete, step-by-step instruction.
+- {{"type": "qa", "area": "...", "why": "..."}} when they ask for test cases or a full
+  QA pass of an area.
+- {{"type": "explore", "area": "...", "why": "..."}} when they ask to explore the app,
+  its navigation or modules, or to learn and list the users' workflows. It saves each
+  module's workflow as it goes and resumes where an earlier run stopped.
+- {{"type": "recheck", "finding": "fd_...", "why": "..."}} to re-check a finding.
+- {{"type": "command", "command": "/...", "why": "..."}} when what they ask is one of
+  Sentinel's own commands said in words. Examples: "lock these cases as Release 1.4"
+  -> /suite save "Release 1.4"; "run the Release 1.4 suite, only Cart" -> /suite run
+  "Release 1.4" Cart; "run TC-03 and TC-07 of Smoke" -> /suite run "Smoke" TC-03 TC-07;
+  "what suites do I have" -> /suite; "show me the browser" -> /browser show; "run in
+  the background" -> /browser hide; "use my file C:\\QA\\cases.xlsx" -> /import PATH;
+  "run my imported cases with your fixes" -> /runfile fixed; "explore the menu again"
+  -> /explore remap; "start exploring over" -> /explore restart; "run TC-02" ->
+  /runcases TC-02; "test login and cart on autopilot" -> /auto login, cart.
+  Allowed: /suite, /import, /runfile, /runcases, /runall, /browser, /explore, /workflows,
+  /auto, /export, /findings, /cases, /status, /report, /summary, /approve.
+Nothing runs until the person confirms, so propose freely.
+Sentinel itself saves test scenarios (TS) and test cases (TC) as Excel or Word files:
+for that, offer /export excel or /export word; never make a task to export.
+
+"options" are 2 to 4 next steps you suggest, best first:
+{{"label": "short text", "command": "/run ...", "recommended": true}}. Allowed commands:
+/run INSTRUCTION, /qa AREA, /explore AREA, /workflows, /recheck FINDING_ID, /findings,
+/cases, /status, /report, /summary, /runall, /export excel, /export word.
+Mark only your best option recommended.
+
+Project: {project}
+Targets:
+{targets}
+Saved test login: {login}
+
+Recent runs (newest first):
+{runs}
+
+Findings:
+{findings}
+
+Test cases:
+{cases}
+
+Suites (locked sets of cases, run in a fixed order):
+{suites}
+
+Latest QA run:
+{qa}
+
+Steps of the latest run:
+{steps}
+
+What Sentinel knows about the app:
+{knowledge}"""
+
+EXPLORE_PROMPT = """Map how people use this app: {area}.
+Work module by module through the main navigation (menu, sidebar, top bar):
+1. Open the module by clicking its link. Look at its main page, then open each of its
+   tabs or sub-pages once. Do not save or delete anything.
+2. As soon as one module is explored, call `save_workflow` for it: its page, what users
+   do there every day, the workflow steps, tabs, fields and buttons. Then go on to the
+   next module. Never explore a module that is already in "Workflows already
+   documented"; start with the first one that is not.
+3. When every module of the navigation has a saved workflow, call `finish` with the
+   list of modules (passed = true).
+The browser keeps the login from earlier runs; log in only if a login form is shown."""
+
+MAP_PROMPT = """Read the whole navigation of this app before exploring it (read-only).
+1. Open the app's start page. The browser keeps the login from earlier runs; log in only
+   if a login form is shown.
+2. Read the main navigation in the order the app shows it: the top bar from left to
+   right, then the sidebar or menu from top to bottom. Open (click or hover) each menu
+   that has sub-menus so you can read them, but do not work in the pages behind them
+   yet. Do not save, submit or delete anything.
+3. Call `save_navigation` once with every item in that order, each sub-menu item with
+   its parent's label and the link's URL when you can see it. Leave out Help, the user's
+   profile menu and links to other sites.
+4. Call `finish` (passed = true)."""
+
+ITEM_PROMPT = """Explore one item of the navigation map: {path} (item {position}).
+{where}1. Open it by clicking it in the navigation{via}. Look at its main page, then open
+   each of its tabs once. Do not save, submit or delete anything.
+2. Call `save_workflow` with module = "{path}": its page, what users do there every
+   day, the workflow steps, tabs, fields and buttons.
+3. Call `finish` (passed = true). Stop there: the other items are explored next, in
+   order, one at a time.
+If it cannot be opened, or it only logs out or leaves the app, call `skip_menu_item`
+with the reason instead of `save_workflow`, then `finish`.
+The browser keeps the login from earlier runs; log in only if a login form is shown."""
+
+# /commands the chat model may run for a request in plain words (ADR-013), and those
+# that start work without asking for their own yes (asked once here instead).
+SAID_COMMANDS = {
+    "suite", "suites", "import", "runfile", "runcases", "runall", "browser", "explore",
+    "workflows", "auto", "export", "findings", "cases", "status", "report", "summary",
+    "approve",
+}  # fmt: skip
+SAID_NEEDS_YES = {"runcases", "runall", "explore"}
+
+# "show me the browser" / "hide the browser": answered without the model.
+_BROWSER_SHOW = re.compile(
+    r"\b(show|open|see|watch|visible|live)\b.*\bbrowser\b|\bbrowser\b.*\b(visible|live|on)\b",
+    re.IGNORECASE,
+)
+_BROWSER_HIDE = re.compile(
+    r"\b(hide|close|don.?t show|stop showing|headless|background|invisible)\b.*\bbrowser\b"
+    r"|\bbrowser\b.*\b(hidden|off|background|headless)\b",
+    re.IGNORECASE,
+)
+
+
+_BROWSER_TASK = re.compile(
+    r"\b(test|check|login|log in|go to|click|run|type|search|buy|add|open \S+ page)\b",
+    re.IGNORECASE,
+)
+
+
+def browser_choice(text: str) -> str:
+    """ "hide" or "show" for a plain request about the browser window, else ""."""
+    if len(text.split()) > 9 or "/" in text or _BROWSER_TASK.search(text):
+        return ""  # "open the browser and test login" is a task, not the setting
+    if _BROWSER_HIDE.search(text):
+        return "hide"
+    return "show" if _BROWSER_SHOW.search(text) else ""
+
+
+# Words that do not narrow /explore to part of the map ("/explore all modules").
+_EXPLORE_ALL = {
+    "all", "every", "each", "everything", "module", "modules", "menu", "menus", "page",
+    "pages", "the", "app", "site", "and", "main", "navigation", "whole", "full", "entire",
+    "sub", "submenu", "submenus", "items", "item", "explore", "from", "start", "next",
+}  # fmt: skip
+
+SCOUT_PROMPT = """First look at {url} (read-only).
+Open the page and read it. You may open links to other pages of the same site, but do
+not type, submit forms or press buttons. Use `remember` for useful facts: what the app
+is, the main pages and forms, and any test accounts or hints the page shows.
+Then call `finish` with two or three sentences on what the app is and what looks
+worth testing (passed = true)."""
+
+SUGGEST_PROMPT = """I just opened this site in the chat. In one or two sentences say what
+the app is (from the records), then suggest what to test first as options, your best
+option first. Reply with an "answer" JSON object with "options"."""
+
+NEXT_PROMPT = """This just finished:
+{result}
+
+From that result and the records, suggest what to do next as options, your best
+option first (for example: re-check a finding, test what failed more deeply, cover an
+area not tested yet). Do not repeat what was just done unless a retry is the best move.
+Saved test login for this project: {login}. Trust this over anything the run said
+about the login.
+Reply with an "answer" JSON object: "text" is one short sentence on why, and "options"
+are the next steps."""
+
+HELP = """Paste a site URL to start testing it, ask anything, or say what to test.
+Pick a numbered option by typing its number.
+Commands:
+  /login              save a test login for this site (password hidden)
+  /projects           your projects
+  /open NAME          switch to a project
+  /demo               start the built-in demo site here
+  /status             recent runs
+  /findings           findings and their status
+  /verify ID          mark a finding verified (/reject ID to reject it)
+  /report [TASK]      build a run report (default: the latest run)
+  /summary            project summary page
+  /cases              test cases
+  /runall             approve the new draft cases and run them (one yes)
+  /export excel|word  save the test cases as an Excel or Word file
+  /approve IDS|all    approve test cases
+  /runcases [IDS]     run approved test cases (or only these)
+  /import [FILE]      your own test cases (Excel, CSV, Word): read, reviewed, kept in order
+                      (or drag the file into this window)
+  /runfile fixed|asis run imported cases in order; results go into a copy of the file
+  /suite save NAME    lock the approved cases as a suite, in the app's order
+  /suite run NAME [MODULES|IDS]  run a suite in order: all, some modules or some cases
+  /suite [show NAME]  list suites, or one suite's run order
+  /suite export NAME excel|word  the suite with its results as a QA document
+  /run TEXT           run a task now
+  /qa AREA            plan scenarios and write test cases for an area
+  /explore [AREA]     read the menu, then explore it in order (resumes; remap, restart)
+  /workflows          the workflows written down so far
+  /auto A, B [--every MIN]  test features hands-off: learn, design, run, save
+                      (Esc stops; --every repeats the cases until stopped)
+  /auto resume        continue the last stopped autonomous run
+  /recheck ID         replay a finding's run without the model
+  /schedule MIN TEXT  run TEXT every MIN minutes (needs `sentinel watch`)
+  /suggest            ask Sentinel what to test next
+  /models             model routes
+  /browser show|hide  watch runs live in a browser window, or keep it hidden
+  /help, /exit"""
+
+# Shown on the start screen: short /commands ("skills") for common jobs, so nobody has
+# to write a long message. Plain sentences keep working; these are shortcuts.
+SKILLS: list[tuple[str, list[tuple[str, str]]]] = [
+    ("Start", [
+        ("/login", "save a test login (password hidden)"),
+        ("/open NAME", "switch project"),
+        ("/demo", "practice site"),
+        ("/browser show|hide", "watch the browser live"),
+    ]),
+    ("Learn the app", [
+        ("/explore [AREA]", "read the menu, then explore it in order"),
+        ("/workflows", "what is written down"),
+        ("/suggest", "what to test next"),
+    ]),
+    ("Test", [
+        ("/qa AREA", "scenarios and test cases"),
+        ("/import [FILE]", "your own cases, reviewed first"),
+        ("/suite save|run NAME", "lock cases as a suite, run in order"),
+        ("/runall", "run all cases (one yes)"),
+        ("/auto A, B", "hands-off: learn, design, run, save"),
+        ("/recheck ID", "replay a failure without the model"),
+    ]),
+    ("Results", [
+        ("/findings", "bugs found"),
+        ("/export excel|word", "QA documents"),
+        ("/status", "recent runs"),
+        ("/summary", "project summary page"),
+    ]),
+]  # fmt: skip
+
+_HELP_LINE = re.compile(r"^  (/\S.*?)\s{2,}(\S.*)$")
+
+
+def command_hints() -> list[tuple[str, str]]:
+    """Every /command with its usage and a short description, from /help, for
+    suggestions while typing: ``[("/auto A, B [--every MIN]", "test features ..."), ...]``."""
+    hints = [(m.group(1), m.group(2)) for m in map(_HELP_LINE.match, HELP.splitlines()) if m]
+    extra = [
+        ("/reject ID", "reject a finding"),
+        ("/logout", "forget this site's saved login"),
+        ("/help", "every command"),
+        ("/exit", "leave"),
+    ]
+    return [*hints, *extra]
+
+
+Kind = Literal["answer", "task", "qa", "explore", "recheck", "command", "site", "exit", "error"]
+
+ALLOWED_OPTION_COMMANDS = (
+    "/run ",
+    "/explore ",
+    "/auto ",
+    "/workflows ",
+    "/qa ",
+    "/recheck ",
+    "/findings ",
+    "/cases ",
+    "/status ",
+    "/report ",
+    "/summary ",
+    "/runcases ",
+    "/runfile ",
+    "/runall ",
+    "/suite ",
+    "/approve ",
+    "/export ",
+)
+_PASSWORD_WORD = r"\b(?:pass(?:word|wd|code)?|pwd|pin)\b"  # noqa: S105 (a pattern)
+# A password written out: the word, then (within a few words) a value with a digit or
+# symbol, or a value right after ':', '=' or '-'. "is the password saved?" is a question.
+_PASSWORD = re.compile(
+    _PASSWORD_WORD + r"(?:\s*[:=\-]\s*\S+"
+    r"|\s+is\s+(?!(?:saved|stored|set|there|correct|wrong|right|ok|okay|not|it|the|a|my)\b)\S{4,}"
+    r"|(?:\s+\S+){0,3}?\s+\S*[\d@#$%^&*_!\-]\S*)",
+    re.IGNORECASE,
+)
+_INLINE_COMMAND = re.compile(r"/(explore|qa|auto|run)\b[^\n]*", re.IGNORECASE)
+NO_SECRETS_IN_CHAT = (
+    "Please don't type passwords in the chat: chat text goes to the model and into "
+    "the chat history. I did not save that message."
+)
+_LOGIN_THING = _PASSWORD_WORD + r"|\blog ?in\b|\bcredentials?\b"
+_LOGIN_QUESTION = re.compile(
+    r"(" + _LOGIN_THING + r"|\baccount\b|\buser ?name\b)"
+    r".*\b(saved|stored|kept|set|there|remember(ed)?)\b"
+    r"|\b(saved|stored)\b.*(" + _LOGIN_THING + r")"
+    r"|^(did|have|has|is|are|does)\b.*(" + _LOGIN_THING + r")",
+    re.IGNORECASE,
+)
+_SITE_WORDS = (
+    (EnvClass.LOCAL, re.compile(r"\b(my pc|my computer|this pc|local(host)?|on my)\b", re.I)),
+    (EnvClass.PRODUCTION, re.compile(r"\b(live|prod(uction)?|real users)\b", re.I)),
+    (EnvClass.STAGING, re.compile(r"\b(test|testing|staging|stage|qa|dev|uat)\b", re.I)),
+)
+_EXPORT_FILE = re.compile(r"\b(excel|xlsx|xls|spreadsheet|sheet|csv|word|docx|doc)\b", re.I)
+_EXPORT_VERB = re.compile(r"\b(export|save|download|file|give|need|want|send|make|create)\b", re.I)
+
+
+def export_format(text: str) -> str:
+    """ "excel" or "word" when the person asks for the test cases as a file, else ""."""
+    kind = _EXPORT_FILE.search(text)
+    if not kind or not _EXPORT_VERB.search(text) or text.startswith("/"):
+        return ""
+    return "word" if kind.group(1).lower() in ("word", "docx", "doc") else "excel"
+
+
+_URL = re.compile(r"^(?:url\s*[:=]?\s*)?(https?://\S+)$", re.IGNORECASE)
+# A path to a test case file in a sentence: C:\QA\cases.xlsx, "D:\my cases.docx", ~/x.csv
+_CASE_FILE = re.compile(
+    r"""(?P<q>["'])?(?P<path>(?:[A-Za-z]:[\\/]|[~.]?/|\\\\)[^"'<>|\n]*?\.(?:xlsx|xlsm|csv|docx))(?P=q)?(?=\s|$|[.,;])""",
+    re.IGNORECASE,
+)
+_SLASH_COMMAND = re.compile(r"^/[A-Za-z-]+(?:\s|$)")  # "/import X", not "/home/me/x.csv"
+_EVERY = re.compile(r"\s*--every[ =]?(\d+)\b", re.IGNORECASE)
+_JSON = re.compile(r"\{.*\}", re.DOTALL)
+_LOCAL_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "::1")  # noqa: S104 - a name, not a bind
+
+
+def _is_local(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in _LOCAL_HOSTS or host.endswith(".local")
+
+
+class ChatOption(BaseModel):
+    label: str
+    command: str
+    recommended: bool = False
+
+
+class Intent(BaseModel):
+    type: Literal["answer", "task", "qa", "explore", "recheck", "command"]
+    text: str = ""
+    command: str = ""
+    instruction: str = ""
+    area: str = ""
+    finding: str = ""
+    why: str = ""
+    options: list[ChatOption] = []
+
+
+class ChatReply(BaseModel):
+    kind: Kind
+    text: str
+    task_id: str | None = None
+    report: str | None = None
+    ran: bool = False
+    options: list[ChatOption] = []
+    project: str = ""
+
+
+class ChatSession(BaseModel):
+    id: str
+    project: str
+    history: list[ChatMessage]
+    pending_site: str = ""  # a pasted URL waiting for its site type
+    pending_request: str = ""  # what the person asked for while that question was open
+    pending_file: str = ""  # a test case file given before a project was picked
+
+
+class ProjectInfo(BaseModel):
+    name: str
+    url: str
+    env: str
+
+
+class SetupNeed(BaseModel):
+    kind: Literal["key", "models"]
+    provider: str = ""
+    message: str
+
+
+class HomeStatus(BaseModel):
+    show_browser: bool = False
+    routes: dict[str, list[str]]
+    keys: list[str]  # providers with a saved key
+    projects: list[ProjectInfo]
+    needs: list[SetupNeed]
+
+
+LlmFactory = Callable[[ProgressSink], LLMClient]
+
+
+class _DenyAll:
+    """The first look is read-only: anything that would need approval is refused."""
+
+    def request(self, request: ApprovalRequest) -> ApprovalDecision:
+        return ApprovalDecision.DENY
+
+
+class ChatService:
+    def __init__(
+        self,
+        home: Path,
+        *,
+        llm: LlmFactory,
+        tasks: TaskService,
+        qa: QAService,
+        findings: FindingsService,
+        reports: ReportService,
+        routes: Callable[[], dict[str, list[str]]] = dict,
+        providers: ProviderService | None = None,
+        schedules: ScheduleService | None = None,
+        demo: DemoService | None = None,
+        logins: LoginStore | None = None,
+        auto: AutoService | None = None,
+    ) -> None:
+        self._projects = ProjectStore(home)
+        self._settings = SettingsStore(home)
+        self._llm = llm
+        self._tasks = tasks
+        self._qa = qa
+        self._findings = findings
+        self._reports = reports
+        self._routes = providers.routes if providers else routes
+        self._providers = providers
+        self._schedules = schedules
+        self._demo = demo
+        self._demo_server: DemoServer | None = None
+        self._logins = logins
+        self._auto = auto
+
+    # -- start screen ----------------------------------------------------------------
+    def home(self) -> HomeStatus:
+        """What the start screen shows, and what setup is still missing."""
+        routes = self._routes()
+        keys: list[str] = []
+        needs: list[SetupNeed] = []
+        if self._providers is not None:
+            status = {p.name: p for p in self._providers.status()}
+            keys = [n for n, p in status.items() if p.configured and p.key_env]
+            chain = routes.get("actor") or []
+            if chain:
+                provider = chain[0].split(":", 1)[0]  # the first choice must work
+                p = status.get(provider)
+                if p is not None and not p.configured:
+                    needs.append(
+                        SetupNeed(kind="key", provider=provider, message=f"No {p.label} key.")
+                    )
+            else:
+                if not keys:
+                    needs.append(
+                        SetupNeed(kind="key", provider="nim", message="No model key is saved.")
+                    )
+                needs.append(SetupNeed(kind="models", message="No model is chosen yet."))
+        return HomeStatus(
+            routes=routes,
+            keys=keys,
+            projects=self.projects(),
+            needs=needs,
+            show_browser=self._settings.load().show_browser,
+        )
+
+    def show_browser(self, on: bool | None = None) -> bool:
+        """Watch runs live in a browser window, or run it in the background. Saved, so it
+        lasts to the next start; the next run uses it."""
+        settings = self._settings.load()
+        if on is not None:
+            settings.show_browser = on
+            self._settings.save(settings)
+        return settings.show_browser
+
+    def find_models(self, provider: str, contains: str = "", limit: int = 15) -> list[str]:
+        """Models a provider offers whose ID contains ``contains`` (for first-run setup)."""
+        if self._providers is None:
+            return []
+        words = contains.lower().split()
+        found = [
+            m for m in self._providers.list_models(provider) if all(w in m.lower() for w in words)
+        ]
+        return found[:limit]
+
+    def set_models(self, provider: str, actor: str, planner: str) -> None:
+        if self._providers is None:
+            raise ConfigError("Model settings are not available here.")
+        self._providers.set_routes("actor", [f"{provider}:{actor}"])
+        self._providers.set_routes("planner", [f"{provider}:{planner}"])
+
+    def save_key(self, provider: str, value: str) -> None:
+        if self._providers is None:
+            raise ConfigError("Key settings are not available here.")
+        self._providers.set_key(provider, value)
+
+    def save_login(self, project_name: str, username: str, password: str) -> None:
+        """Keep a test-account login for a project in the OS keyring (rule 8)."""
+        if self._logins is None:
+            raise ConfigError("Saved logins are not available here.")
+        self._projects.get(project_name)
+        if not username.strip() or not password:
+            raise ConfigError("Both a user name and a password are needed.")
+        self._logins.set(project_name, username.strip(), password)
+
+    def forget_login(self, project_name: str) -> bool:
+        return bool(self._logins and project_name and self._logins.delete(project_name))
+
+    def login_line(self, project_name: str) -> str:
+        """What the screen says about the saved test login; never the password."""
+        saved = self._logins.get(project_name) if self._logins and project_name else None
+        if saved is None:
+            return "No saved login yet: type /login to save a test account."
+        return f"Saved login: {saved.username} (password saved, hidden). /login to change it."
+
+    def _has_secret(self, session: ChatSession, text: str) -> bool:
+        if _PASSWORD.search(text):
+            return True
+        saved = self._logins.get(session.project) if self._logins and session.project else None
+        return bool(saved and saved.password and len(saved.password) >= 4
+                    and saved.password in text)  # fmt: skip
+
+    def _login_status(self, session: ChatSession) -> ChatReply:
+        line = self.login_line(session.project)
+        options = [ChatOption(label="Save or change the login", command="/login",
+                              recommended=not self.has_login(session.project))]  # fmt: skip
+        if self.has_login(session.project):
+            options.insert(0, ChatOption(
+                label="Log in and map every module",
+                command="/explore every module in the main navigation",
+                recommended=True,
+            ))  # fmt: skip
+        return ChatReply(kind="answer", text=line, options=options)
+
+    def has_login(self, project_name: str) -> bool:
+        return bool(self._logins and project_name and self._logins.get(project_name))
+
+    def projects(self) -> list[ProjectInfo]:
+        out: list[ProjectInfo] = []
+        for p in self._projects.list():
+            t = p.targets[0] if p.targets else None
+            out.append(
+                ProjectInfo(name=p.name, url=t.url if t else "", env=t.env.value if t else "")
+            )
+        return out
+
+    # -- sessions ------------------------------------------------------------------
+    def start(self, project_name: str = "", *, resume: bool = False) -> ChatSession:
+        """A new session (on no project yet when none is named), or the last one."""
+        if not project_name:
+            return ChatSession(id=new_id("chat"), project="", history=[])
+        self._whole_site(project_name)
+
+        def open_(p: Project) -> ChatSession:
+            store = CaseStore(p.db)
+            sid = store.last_session() if resume else ""
+            history = store.messages(sid) if sid else []
+            return ChatSession(id=sid or new_id("chat"), project=p.profile.name, history=history)
+
+        return self._with(project_name, open_)
+
+    def welcome(self, session: ChatSession) -> ChatReply:
+        """The first options shown, before the person types anything."""
+        if session.project:
+            return ChatReply(
+                kind="command",
+                project=session.project,
+                text=f"Project {session.project}. {self.login_line(session.project)}\n"
+                "What should I do?",
+                options=[
+                    ChatOption(label="Suggest what to test", command="/suggest", recommended=True),
+                    ChatOption(label="Show recent runs", command="/status"),
+                    ChatOption(label="Show findings", command="/findings"),
+                ],
+            )
+        options = [
+            ChatOption(label=f"Open {p.name} ({p.url or 'no URL'})", command=f"/open {p.name}")
+            for p in self.projects()
+            if p.name != "demo-site"
+        ][:3]
+        options.append(ChatOption(label="Start the built-in demo site", command="/demo"))
+        options[0].recommended = True
+        return ChatReply(
+            kind="command", text="Paste a site URL to test, or pick one:", options=options
+        )
+
+    # -- one turn ------------------------------------------------------------------
+    def turn(
+        self,
+        session: ChatSession,
+        text: str,
+        *,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: Iterable[Permission] = (),
+        cancel: CancellationToken | None = None,
+    ) -> ChatReply:
+        text = text.strip()
+        if not text:
+            return ChatReply(kind="command", text="Type a question, a request or /help.")
+        secret = self._has_secret(session, text) and not text.startswith("/")
+        self._save(session, "user", "(message with a password, not saved)" if secret else text)
+        grants = list(grants)
+        try:
+            url = _URL.match(text)
+            if session.pending_site and not url and not text.startswith("/"):
+                reply = self._site_answer(session, text, sink, cancel)
+            elif secret:
+                reply = self._password_warning(session)
+            elif session.project and not text.startswith("/") and _LOGIN_QUESTION.search(text):
+                reply = self._login_status(session)
+            elif url:
+                reply = self._url(session, url.group(1), sink)
+            elif text.startswith("/") and (
+                _SLASH_COMMAND.match(text) or not _CASE_FILE.match(text)
+            ):
+                reply = self._command(session, text, approvals, sink, grants, cancel)
+            elif file := _CASE_FILE.search(text):
+                # A file path in a sentence, or "PATH /import": read and review first; it
+                # runs only after the person picks how.
+                path = file.group("path").strip()
+                reply = self._command(session, f"/import {path}", approvals, sink, grants, cancel)
+            elif not session.project:
+                reply = ChatReply(
+                    kind="command",
+                    text="First paste the URL of the site to test, or pick one:",
+                    options=self.welcome(session).options,
+                )
+            elif choice := browser_choice(text):
+                reply = self._command(
+                    session, f"/browser {choice}", approvals, sink, grants, cancel
+                )
+            elif fmt := export_format(text):
+                # Sentinel writes the file itself; never hand this to the agent.
+                reply = self._command(session, f"/export {fmt}", approvals, sink, grants, cancel)
+            else:
+                reply = self._ask(session, text, approvals, sink, grants, cancel)
+        except SentinelError as exc:
+            reply = ChatReply(kind="error", text=str(exc))
+        if session.pending_file and session.project and not session.pending_site:
+            reply = self._pending_import(session, reply, approvals, sink, grants, cancel)
+        reply.project = session.project
+        if reply.kind != "exit":
+            self._save(session, "sentinel", reply.text)
+        return reply
+
+    def _pending_import(
+        self,
+        session: ChatSession,
+        reply: ChatReply,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """A project is open now: import the file given before it was picked."""
+        path, session.pending_file = session.pending_file, ""
+        try:
+            got = self._command(session, f"/import {path}", approvals, sink, grants, cancel)
+        except SentinelError as exc:
+            got = ChatReply(kind="error", text=str(exc))
+        lead = f"{reply.text}\n\nNow your file:\n" if reply.text else ""
+        return ChatReply(kind=got.kind, text=lead + got.text, options=got.options)
+
+    def _model(
+        self, session: ChatSession, text: str, sink: ProgressSink, *, saved: bool
+    ) -> Intent | ChatReply:
+        history = self._with(session.project, lambda p: CaseStore(p.db).messages(session.id, 20))
+        if saved:
+            history = history[:-1]  # this turn's text, added below
+        messages = [Message(role="system", content=self.context(session.project))]
+        for m in history:
+            role: Literal["user", "assistant"] = "user" if m.role == "user" else "assistant"
+            messages.append(Message(role=role, content=m.text))
+        messages.append(Message(role="user", content=text))
+        try:
+            raw = self._llm(sink).complete(messages, []).message.content
+        except ProviderError as exc:
+            return ChatReply(kind="error", text=f"The model is not reachable: {exc}")
+        return parse_intent(raw)
+
+    def _ask(
+        self,
+        session: ChatSession,
+        text: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        intent = self._model(session, text, sink, saved=True)
+        if isinstance(intent, ChatReply):
+            return intent
+        if intent.type == "answer":
+            return ChatReply(
+                kind="answer", text=intent.text or "(no answer)", options=intent.options
+            )
+        if intent.type == "command":
+            return self._said_command(session, intent, approvals, sink, grants, cancel)
+        return self._act(session, intent, approvals, sink, grants, cancel)
+
+    def _said_command(
+        self,
+        session: ChatSession,
+        intent: Intent,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """A request in plain words that is one of the /commands: run that command. One
+        that starts work asks first, unless the command asks for its own yes."""
+        command = " ".join(intent.command.strip().split())
+        verb = command.split(" ", 1)[0].lstrip("/").lower()
+        if verb in ("login", "logout"):
+            return ChatReply(
+                kind="answer",
+                text="Type /login: the password is typed hidden and kept in your keyring.",
+                options=[ChatOption(label="Save the login", command="/login", recommended=True)],
+            )
+        if not command.startswith("/") or verb not in SAID_COMMANDS:
+            return ChatReply(kind="answer", text="I could not tell what to do. Try /help.")
+        if verb in SAID_NEEDS_YES:
+            answer = approvals.request(
+                ApprovalRequest(
+                    action=f"run {command}",
+                    target=session.project,
+                    permission="review",
+                    reason=intent.why or "asked in chat",
+                )
+            )
+            if answer is not ApprovalDecision.ALLOW:
+                return ChatReply(kind="command", text="OK, not running it.")
+        reply = self._command(session, command, approvals, sink, grants, cancel)
+        if reply.kind in ("command", "answer"):
+            reply.text = f"({command})\n{reply.text}"
+        return reply
+
+    def _act(
+        self,
+        session: ChatSession,
+        intent: Intent,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        what = {
+            "task": ("run this task", intent.instruction),
+            "qa": ("plan scenarios and write test cases for", intent.area),
+            "explore": ("explore and write down the workflows of", intent.area),
+            "recheck": ("re-check this finding without the model", intent.finding),
+        }[intent.type]
+        if not what[1].strip():
+            return ChatReply(kind="answer", text="I could not tell what to do. Try /help.")
+        answer = approvals.request(
+            ApprovalRequest(
+                action=what[0],
+                target=what[1],
+                permission="review",
+                reason=intent.why or "proposed in chat",
+            )
+        )
+        if answer is not ApprovalDecision.ALLOW:
+            return ChatReply(
+                kind=intent.type,
+                text="OK, not running it. Tell me what to change, or pick something else.",
+                options=intent.options,
+            )
+        if intent.type == "task":
+            return self._run_task(session, intent.instruction, approvals, sink, grants, cancel)
+        if intent.type == "qa":
+            return self._run_qa(session, intent.area, approvals, sink, grants, cancel)
+        if intent.type == "explore":
+            return self._explore(session, intent.area, approvals, sink, grants, cancel)
+        return self._recheck(session, intent.finding, approvals, sink, grants)
+
+    # -- sites ---------------------------------------------------------------------
+    def _password_warning(self, session: ChatSession) -> ChatReply:
+        lead = NO_SECRETS_IN_CHAT
+        if not session.project:
+            return ChatReply(kind="error", text=lead + " Paste the site URL first.")
+        return ChatReply(
+            kind="error",
+            text=lead + " Use /login: you type the password hidden, it goes into the OS "
+            "keyring, and I type it into the login form without ever seeing it.",
+            options=[ChatOption(label="Save the login safely", command="/login", recommended=True)],
+        )
+
+    def _site_answer(
+        self,
+        session: ChatSession,
+        text: str,
+        sink: ProgressSink,
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """The person answered "what kind of site is it?" in words, not with a number."""
+        url = session.pending_site
+        env = next((e for e, words in _SITE_WORDS if words.search(text)), None)
+        note = ""
+        if env is EnvClass.LOCAL and not _is_local(url):
+            # "open it on my PC" about a site on the internet: the browser runs on this
+            # PC either way, so treat the site itself as a test site.
+            env = EnvClass.STAGING
+            note = "That site is on the internet, so I set it up as a test or staging site."
+        secret = self._has_secret(session, text)
+        command = _INLINE_COMMAND.search(text)
+        if command:  # "log me in and /explore ALL": keep the command, never the password
+            session.pending_request = command.group(0).strip()
+        elif not secret and env is None:
+            session.pending_request = text
+        if env is None:
+            reply = self._site_question(url)
+            lead = "Which kind of site is it? Pick 1, 2 or 3."
+            if session.pending_request:
+                lead += f" Then I'll offer to do what you asked: {session.pending_request}"
+            reply.text = lead + "\n" + reply.text
+            if secret:
+                later = " Save it with /login once the site is set up.\n\n"
+                reply.text = NO_SECRETS_IN_CHAT + later + reply.text
+            return reply
+        session.pending_site = ""
+        reply = self._site(session, f"{env.value} {url}", sink, cancel)
+        if note:
+            reply.text = note + "\n" + reply.text
+        if secret:
+            warning = self._password_warning(session)
+            reply.text = warning.text + "\n\n" + reply.text
+            reply.options = [*warning.options, *reply.options][:4]
+        return reply
+
+    def _url(self, session: ChatSession, url: str, sink: ProgressSink) -> ChatReply:
+        existing = self.project_for_url(url)
+        if existing:
+            session.pending_site = ""
+            session.project = self._whole_site(existing)
+            return self._suggest(session, sink, f"This is project {existing}.")
+        session.pending_site = url
+        return self._site_question(url)
+
+    def _site_question(self, url: str) -> ChatReply:
+        return ChatReply(
+            kind="site",
+            text=f"New site: {url}\nWhat kind of site is it? This sets what I may do there.",
+            options=[
+                ChatOption(
+                    label="Test or staging site: I click and type only in runs you start",
+                    command=f"/site staging {url}",
+                    recommended=True,
+                ),
+                ChatOption(
+                    label="Live production site: look only, never change anything",
+                    command=f"/site production {url}",
+                ),
+                ChatOption(label="Running on my PC: I act freely", command=f"/site local {url}"),
+            ],
+        )
+
+    def project_for_url(self, url: str) -> str:
+        host = _host(url)
+        for p in self._projects.list():
+            if host and any(_host(t.url) == host for t in p.targets):
+                return p.name
+        return ""
+
+    def _whole_site(self, name: str) -> str:
+        """Projects made in the chat before targets could be site-wide covered only the
+        pasted path (a login page), so pages after the login were unclassified. Widen the
+        chat-made target to the whole site when the chat opens the project."""
+        profile = self._projects.get(name)
+        web = [t for t in profile.targets if t.url.startswith(("http://", "https://"))]
+        if len(web) == 1 and web[0].name == "default" and not web[0].site_wide:
+            web[0].site_wide = True
+            self._projects.update(profile)
+        return profile.name
+
+    def add_site(self, url: str, env: EnvClass) -> str:
+        """Create a project for a site, named after its host (www.shop.com -> shop).
+        The URL is kept only in the local profile (rule 9)."""
+        if not _host(url):
+            raise ConfigError(f"Not a web address: {url}")
+        existing = self.project_for_url(url)
+        if existing:
+            return existing
+        base = _name_for(url)
+        taken = {p.name for p in self._projects.list()}
+        name, n = base, 2
+        while name in taken:
+            name, n = f"{base}-{n}", n + 1
+        self._projects.create(
+            ProjectProfile(
+                name=name, targets=[Target(name="default", url=url, env=env, site_wide=True)]
+            )
+        )
+        return name
+
+    def _site(
+        self, session: ChatSession, arg: str, sink: ProgressSink, cancel: CancellationToken | None
+    ) -> ChatReply:
+        kind, _, url = arg.partition(" ")
+        url = url.strip()
+        try:
+            env = EnvClass(kind.lower())
+        except ValueError as exc:
+            raise ConfigError("Usage: /site staging|production|local URL") from exc
+        name = self.add_site(url, env)
+        session.project = name
+        session.pending_site = ""
+        look = self._tasks.run(
+            name,
+            SCOUT_PROMPT.format(url=url),
+            approvals=_DenyAll(),
+            sink=sink,
+            cancel=cancel,
+            max_steps=8,
+            report=False,
+        )
+        reply = self._suggest(session, sink, f"Project {name} is ready. {look.summary}".strip())
+        if session.pending_request:
+            asked = session.pending_request
+            session.pending_request = ""
+            for o in reply.options:
+                o.recommended = False
+            reply.options = [
+                ChatOption(label=f"What you asked: {asked}", command=asked, recommended=True),
+                *reply.options,
+            ][:4]
+        if not self.has_login(name):
+            reply.text += "\nIf the site needs a login, save a test account with /login first."
+        return reply
+
+    def _suggest(self, session: ChatSession, sink: ProgressSink, lead: str = "") -> ChatReply:
+        intent = self._model(session, SUGGEST_PROMPT, sink, saved=False)
+        if isinstance(intent, ChatReply):
+            intent.text = "\n".join(t for t in (lead, intent.text) if t)
+            return intent
+        text = intent.text if intent.type == "answer" else ""
+        options = intent.options or [
+            ChatOption(
+                label="Quick check: open every page and record errors",
+                command="/run Open every page linked from the home page and record any errors",
+                recommended=True,
+            ),
+            ChatOption(label="Full QA pass of the main flows", command="/qa main user flows"),
+        ]
+        return ChatReply(
+            kind="answer", text="\n".join(t for t in (lead, text) if t), options=options
+        )
+
+    def _next(self, session: ChatSession, sink: ProgressSink, reply: ChatReply) -> ChatReply:
+        """After a run, ask the model for the next options from what it found; the
+        fixed options stay as the fallback when the model has none."""
+        if not session.project:
+            return reply
+        intent = self._model(
+            session,
+            NEXT_PROMPT.format(
+                result=reply.text[:2000],
+                login="yes, browser_login uses it"
+                if self.has_login(session.project)
+                else "none yet (suggest /login if the site needs one)",
+            ),
+            sink,
+            saved=False,
+        )
+        if isinstance(intent, ChatReply) or not intent.options:
+            return reply
+        if intent.type == "answer" and intent.text and not intent.text.lstrip().startswith("{"):
+            reply.text += "\nNext: " + intent.text.strip()
+        reply.options = intent.options
+        return reply
+
+    def start_demo(self) -> str:
+        """Start the built-in demo site in the background, in this process."""
+        if self._demo is None:
+            raise ConfigError("The demo site is not available here.")
+        if self._demo_server is None:
+            try:
+                server = self._demo.server(8765)
+            except OSError:  # port taken, for example by another window
+                server = self._demo.server(0)
+            server.start()
+            self._demo_server = server
+        return self._demo_server.url
+
+    def stop_demo(self) -> None:
+        if self._demo_server is not None:
+            self._demo_server.stop()
+            self._demo_server = None
+
+    # -- actions -------------------------------------------------------------------
+    def _run_task(
+        self,
+        session: ChatSession,
+        instruction: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        r = self._tasks.run(
+            session.project,
+            instruction,
+            approvals=approvals,
+            sink=sink,
+            grants=self._qa.run_grants(session.project, grants),
+            cancel=cancel,
+            max_steps=self.TASK_STEPS,
+        )
+        verdict = {True: "passed", False: "failed", None: r.status.value}[r.passed]
+        found = self._findings.list(session.project, r.task_id)
+        options: list[ChatOption] = []
+        if found:
+            options += [
+                ChatOption(label=f"Show the {len(found)} finding(s)", command="/findings"),
+                ChatOption(
+                    label=f"Re-check {found[0].id} without the model",
+                    command=f"/recheck {found[0].id}",
+                ),
+            ]
+        options.append(ChatOption(label="Rebuild the report", command="/report"))
+        if self._schedules is not None:
+            options.append(
+                ChatOption(label="Run this every day", command=f"/schedule 1440 {instruction}")
+            )
+        options[0].recommended = True
+        reply = ChatReply(
+            kind="task",
+            ran=True,
+            task_id=r.task_id,
+            report=r.report,
+            options=options,
+            text=f"{r.task_id} {verdict}: {r.summary}\n{r.findings} finding(s)."
+            + (f"\nReport: {r.report}" if r.report else ""),
+        )
+        return self._next(session, sink, reply)
+
+    def _run_qa(
+        self,
+        session: ChatSession,
+        area: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """Plan scenarios and write cases; running them is a separate, single choice."""
+        design = self._qa.design(
+            session.project,
+            area,
+            approvals=approvals,
+            sink=sink,
+            grants=grants,
+            cancel=cancel,
+            max_steps=self.QA_STEPS,
+            max_cases=self.QA_CASES,
+        )
+        if not design.cases:
+            return ChatReply(
+                kind="qa",
+                ran=True,
+                task_id=design.task_id,
+                text=f"No test cases were written. {design.plan}".strip(),
+                options=[ChatOption(label="Try again", command=f"/qa {area}", recommended=True)],
+            )
+        groups: dict[str, list[str]] = {}
+        for c in design.cases:
+            groups.setdefault(c.scenario or "General", []).append(
+                f"  {c.id} [{c.priority.value}] {c.title}"
+            )
+        lines = [f"{len(design.cases)} test cases in {len(groups)} scenario(s):"]
+        for scenario, items in groups.items():
+            lines += [f"Scenario: {scenario}", *items]
+        return ChatReply(
+            kind="qa",
+            ran=True,
+            task_id=design.task_id,
+            text="\n".join(lines),
+            options=[
+                ChatOption(
+                    label=f"Run all {len(design.cases)} cases now (one yes for the whole run)",
+                    command="/runall",
+                    recommended=True,
+                ),
+                ChatOption(label="Save them as an Excel file", command="/export excel"),
+                ChatOption(label="Save them as a Word document", command="/export word"),
+                ChatOption(label="Show the steps of every case", command="/cases"),
+            ],
+        )
+
+    TASK_STEPS = 40  # a chat task; the CLI `run` keeps its own default
+    QA_STEPS = 80  # writing cases for a whole app takes many save_test_case calls
+    QA_CASES = 45
+    EXPLORE_ROUNDS = 6  # free exploration, only when the app shows no navigation
+    EXPLORE_STEPS = 40
+    EXPLORE_ITEMS = 60  # menu items per /explore; it resumes at the next one
+    ITEM_TRIES = 2  # an item not written down after this many runs is skipped
+
+    def _explore(
+        self,
+        session: ChatSession,
+        area: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """Explore in the app's own order (ADR-016): read the whole navigation into a
+        map first, then open one item per run, top to bottom with each module's
+        sub-menus right after it, ticking items off. The next /explore resumes at the
+        first item not ticked. ``/explore remap`` reads the menu again, ``/explore
+        restart`` explores everything again, any other words explore only the matching
+        items."""
+        word = area.strip().lower()
+        run_grants = self._qa.run_grants(session.project, grants)
+
+        def run(prompt: str, steps: int) -> TaskResult:
+            return self._tasks.run(
+                session.project,
+                prompt,
+                approvals=approvals,
+                sink=sink,
+                grants=run_grants,
+                cancel=cancel,
+                max_steps=steps,
+                report=False,
+            )
+
+        if word == "restart":
+            self._with(session.project, lambda p: KnowledgeStore(p.db).restart_navigation())
+        nav = self._with(session.project, lambda p: KnowledgeStore(p.db).navigation())
+        if not nav or word in ("remap", "map"):
+            sink.publish(ProgressEvent(kind="explore.map", message="Reading the navigation"))
+            run(MAP_PROMPT, self.EXPLORE_STEPS)
+            nav = self._with(session.project, lambda p: KnowledgeStore(p.db).navigation())
+            if not nav:  # no menu to read (or the model would not save it)
+                return self._explore_free(session, area, run)
+        words = [w for w in re.findall(r"\w{3,}", word) if w not in _EXPLORE_ALL]
+        words = words if any(m for m in nav if matches(m, words)) else []
+
+        tries: dict[int, int] = {}
+        explored, finished, last = 0, False, None
+        while explored < self.EXPLORE_ITEMS and not (cancel and cancel.cancelled):
+            item = self._with(session.project, lambda p: KnowledgeStore(p.db).next_item(words))
+            if item is None:
+                finished = True
+                break
+            total = self._with(session.project, lambda p: KnowledgeStore(p.db).progress()[1])
+            position = f"{item.seq} of {total}"
+            sink.publish(ProgressEvent(kind="explore.item", message=f"{position}: {item.path}"))
+            last = run(
+                ITEM_PROMPT.format(
+                    path=item.path,
+                    position=position,
+                    where=f"Its link goes to {item.url}.\n" if item.url else "",
+                    via=f" (open {item.parent} first)" if item.parent else "",
+                ),
+                self.EXPLORE_STEPS,
+            )
+            explored += 1
+            if last.status is TaskStatus.CANCELLED:
+                break
+            self._settle(session.project, item, last, tries)
+        return self._explore_reply(session.project, area, finished, explored, last)
+
+    def _settle(
+        self, project: str, item: NavItem, result: TaskResult, tries: dict[int, int]
+    ) -> None:
+        """An item still open after its run: ticked if the run saved a workflow under
+        another name, retried once, then skipped so the map keeps moving."""
+
+        def settle(p: Project) -> None:
+            store = KnowledgeStore(p.db)
+            now = next((i for i in store.navigation() if i.seq == item.seq), None)
+            if now is None or now.status != NavStatus.PENDING:
+                return
+            if any(f.task_id == result.task_id for f in store.workflows()):
+                store.tick(item.path, task_id=result.task_id)
+                return
+            tries[item.seq] = tries.get(item.seq, 0) + 1
+            if tries[item.seq] >= self.ITEM_TRIES:
+                reason = f"not written down after {tries[item.seq]} tries: {result.summary}"
+                store.tick(item.path, NavStatus.SKIPPED, reason[:200], result.task_id)
+
+        self._with(project, settle)
+
+    def _explore_reply(
+        self, project: str, area: str, finished: bool, explored: int, last: TaskResult | None
+    ) -> ChatReply:
+        done, total = self._with(project, lambda p: KnowledgeStore(p.db).progress())
+        nav = self._with(project, lambda p: KnowledgeStore(p.db).navigation_lines())
+        flows = self._with(project, lambda p: KnowledgeStore(p.db).workflows())
+        path = self._with(project, lambda p: p.root / "reports" / "workflows.md")
+        head = "Exploration finished." if finished else "Exploration stopped before the end."
+        lines = [
+            f"{head} {done} of {total} menu items explored ({explored} this time), "
+            f"{len(flows)} workflow(s) written down. In the app's order:",
+            *nav,
+        ]
+        if flows:
+            lines.append(f"Workflows file: {path}")
+        if last is not None and not finished:
+            lines.append(f"Last run: {last.summary}")
+        return ChatReply(
+            kind="explore",
+            ran=True,
+            text="\n".join(lines),
+            options=self._explore_options(area, finished and bool(flows)),
+        )
+
+    def _explore_options(self, area: str, finished: bool) -> list[ChatOption]:
+        scenarios = ChatOption(
+            label="Write positive and negative test cases for every documented page",
+            command="/qa positive and negative scenarios for each documented workflow, "
+            "one scenario group per module, in the navigation map's order",
+            recommended=finished,
+        )
+        go_on = ChatOption(
+            label="Continue exploring from the next menu item",
+            command=f"/explore {area}".rstrip(),
+            recommended=not finished,
+        )
+        options = [scenarios, go_on] if finished else [go_on, scenarios]
+        options.append(ChatOption(label="Show every workflow in full", command="/workflows"))
+        return options
+
+    def _explore_free(
+        self, session: ChatSession, area: str, run: Callable[[str, int], TaskResult]
+    ) -> ChatReply:
+        """No navigation to read: map the app in rounds, as long as they add workflows."""
+        area = area or "every module in the main navigation"
+
+        def count() -> int:
+            return self._with(session.project, lambda p: len(KnowledgeStore(p.db).workflows()))
+
+        finished, rounds, last = False, 0, None
+        while rounds < self.EXPLORE_ROUNDS:
+            rounds += 1
+            before = count()
+            last = run(EXPLORE_PROMPT.format(area=area), self.EXPLORE_STEPS)
+            if last.passed is not None:
+                finished = True
+                break
+            if count() == before or last.status is TaskStatus.CANCELLED:
+                break
+        flows = self._with(session.project, lambda p: KnowledgeStore(p.db).workflows())
+        path = self._with(session.project, lambda p: p.root / "reports" / "workflows.md")
+        lines = [
+            ("Exploration finished." if finished else "Exploration stopped before the end.")
+            + f" No menu to follow, so {len(flows)} module(s) documented in {rounds} run(s):"
+        ]
+        lines += [f"  {i}. {f.module}: {f.purpose or f.url}" for i, f in enumerate(flows, 1)]
+        if flows:
+            lines.append(f"Workflows file: {path}")
+        if last is not None and not finished:
+            lines.append(f"Last run: {last.summary}")
+        return ChatReply(
+            kind="explore",
+            ran=True,
+            text="\n".join(lines),
+            options=self._explore_options(area, finished and bool(flows)),
+        )
+
+    def _suite_command(
+        self,
+        session: ChatSession,
+        arg: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """/suite [list|save NAME|show NAME|run NAME [MODULES or CASE IDS]|export NAME
+        [excel|word]] (ADR-020)."""
+        project = session.project
+        verb, _, rest = arg.strip().partition(" ")
+        verb, rest = verb.lower(), rest.strip()
+        if verb not in ("", "list", "save", "show", "run", "export"):
+            verb, rest = "show", arg.strip()  # "/suite Release 1.4" shows it
+
+        def reply(text: str, options: list[ChatOption] | None = None) -> ChatReply:
+            return ChatReply(kind="command", text=text, options=options or [])
+
+        if verb in ("", "list"):
+            views = self._qa.suites(project)
+            if not views:
+                return reply(
+                    "No suites yet. Approve your test cases, then lock them with "
+                    '/suite save "NAME".',
+                    [ChatOption(label="Show test cases", command="/cases", recommended=True)],
+                )
+            lines = ["Suites (locked; each runs in its saved order):"]
+            for v in views:
+                last = (
+                    f"last run {v.last_passed} of {v.last_total} passed"
+                    + (f" ({v.last_scope})" if v.last_scope else "")
+                    if v.runs
+                    else "not run yet"
+                )
+                lines.append(
+                    f"  {v.suite.name}: {len(v.suite.cases)} cases, "
+                    f"{len(v.suite.modules())} modules, {last}"
+                )
+            newest = views[-1].suite.name
+            return reply(
+                "\n".join(lines),
+                [
+                    ChatOption(label=f"Run {newest} (all)", command=f'/suite run "{newest}"',
+                               recommended=True),
+                    ChatOption(label=f"Show the order of {newest}",
+                               command=f'/suite show "{newest}"'),
+                ],
+            )  # fmt: skip
+        if verb == "save":
+            suite = self._qa.save_suite(project, rest)
+            lines = [f"Suite {suite.name} locked: {len(suite.cases)} cases, in this order:"]
+            lines += _suite_lines(suite)
+            return reply(
+                "\n".join(lines),
+                [
+                    ChatOption(label="Run the whole suite (one yes)",
+                               command=f'/suite run "{suite.name}"', recommended=True),
+                    ChatOption(label="Save it as an Excel workbook",
+                               command=f'/suite export "{suite.name}" excel'),
+                ],
+            )  # fmt: skip
+        if verb == "show":
+            suite, _ = self._qa.suite(project, rest)
+            lines = [f"Suite {suite.name} ({len(suite.cases)} cases), run in this order:"]
+            lines += _suite_lines(suite)
+            options = [
+                ChatOption(label="Run the whole suite (one yes)",
+                           command=f'/suite run "{suite.name}"', recommended=True),
+            ] + [
+                ChatOption(label=f"Run only {m}", command=f'/suite run "{suite.name}" {m}')
+                for m in suite.modules()[:2]
+            ]  # fmt: skip
+            return reply("\n".join(lines), options)
+        if verb == "export":
+            return reply(f"Saved: {self._qa.export_suite(project, rest)}")
+        suite, scope = self._qa.suite(project, rest)
+        count = len(suite.select(scope))
+        answer = approvals.request(
+            ApprovalRequest(
+                action=f"run suite {suite.name}: {count} case(s) in its saved order"
+                + (f" (only {scope})" if scope else ""),
+                target=suite.name,
+                permission="review",
+                reason="one yes for the whole run; clicking and typing on test sites",
+            )
+        )
+        if answer is not ApprovalDecision.ALLOW:
+            return reply("OK, not running it.")
+        result = self._qa.run_suite(
+            project, rest, approvals=approvals, sink=sink, grants=grants, cancel=cancel
+        )
+        out = _qa_reply(result.run)
+        out.text = (
+            f"Suite {result.suite}" + (f" ({result.scope})" if result.scope else "") + ": "
+        ) + out.text
+        out.options = [
+            o for o in out.options if o.command not in ("/runcases", "/export word")
+        ] + [
+            ChatOption(label="Run the whole suite again", command=f'/suite run "{suite.name}"'),
+            ChatOption(label="Save the suite with results as Excel",
+                       command=f'/suite export "{suite.name}" excel'),
+        ]  # fmt: skip
+        return self._next(session, sink, out)
+
+    def _import_choices(self, project: str) -> ChatReply:
+        files = self._qa.case_files(project)
+        inbox = self._qa.inbox(project)
+        lines = [
+            "Give me your test case file (Excel .xlsx, CSV or Word .docx) in one of these ways:",
+            "  - drag the file into this window and press Enter (that pastes its path)",
+            "  - type /import and the path, e.g. /import C:\\QA\\login cases.xlsx",
+            f"  - put it in {inbox} (or Downloads) and type /import again",
+        ]
+        options = [
+            ChatOption(label=f"{f.name} ({f.parent.name})", command=f"/import {f}")
+            for f in files[:4]
+        ]
+        if options:
+            lines.append("Newest files I can see:")
+            options[0].recommended = True
+        return ChatReply(kind="command", text="\n".join(lines), options=options)
+
+    def _run_auto(
+        self,
+        session: ChatSession,
+        arg: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """Hands-off QA (ADR-018): one yes here, then no questions until it ends."""
+        if self._auto is None:
+            raise ConfigError("Autonomous mode is not available here.")
+        project = session.project
+        every = 0
+        if m := _EVERY.search(arg):
+            every, arg = int(m.group(1)), _EVERY.sub("", arg).strip()
+        resume = arg.lower() in ("resume", "continue")
+        features = [] if resume else split_features(arg)
+        if not resume and not features:
+            raise NotFoundError("Usage: /auto login, PIM, leave [--every 60]  or  /auto resume")
+        what = (
+            "continue the last autonomous run"
+            if resume
+            else ("test these features hands-off (learn, design, run, re-check, save)")
+        )
+        repeat = f", then repeat every {every} min until stopped" if every else ""
+        answer = approvals.request(
+            ApprovalRequest(
+                action=what + repeat,
+                target=", ".join(features) or project,
+                permission="review",
+                reason="one yes for the whole job: clicking, typing and test data on test "
+                "and local sites; live sites stay look-only. Esc stops it after the current step.",
+            )
+        )
+        if answer is not ApprovalDecision.ALLOW:
+            return ChatReply(kind="command", text="OK, not starting it.")
+        if resume:
+            job = self._auto.resume(project, sink=sink, cancel=cancel, grants=grants)
+        else:
+            job = self._auto.start(
+                project, features, sink=sink, cancel=cancel, grants=grants, every_minutes=every
+            )
+        options = [ChatOption(label="Show the findings", command="/findings")]
+        if job.status is not JobStatus.DONE:
+            label = (
+                "Try the blocked features again"
+                if job.status is JobStatus.PARTIAL
+                else "Continue where it stopped"
+            )
+            options.insert(0, ChatOption(label=label, command="/auto resume", recommended=True))
+        return ChatReply(kind="command", ran=True, text=summary(job), options=options)
+
+    def _recheck(
+        self,
+        session: ChatSession,
+        finding: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+    ) -> ChatReply:
+        rep = self._qa.recheck_finding(
+            session.project, finding, approvals=approvals, sink=sink, grants=grants
+        )
+        reply = ChatReply(
+            kind="recheck",
+            ran=True,
+            task_id=rep.replay_task,
+            text=f"{rep.result.verdict.value}: {rep.result.reason}\n"
+            f"{rep.finding.id} is now {rep.finding.status.value}.",
+            options=[
+                ChatOption(label="Show findings", command="/findings", recommended=True),
+                ChatOption(label="Rebuild the report", command="/report"),
+            ],
+        )
+        return self._next(session, sink, reply)
+
+    # -- slash commands --------------------------------------------------------------
+    def _command(
+        self,
+        session: ChatSession,
+        text: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        name, _, arg = text[1:].partition(" ")
+        name, arg = name.lower(), arg.strip()
+
+        def done(body: str, options: list[ChatOption] | None = None) -> ChatReply:
+            return ChatReply(kind="command", text=body, options=options or [])
+
+        def need(what: str) -> str:
+            if not arg:
+                raise NotFoundError(f"Usage: /{name} {what}")
+            return arg
+
+        # These work before a project is chosen.
+        match name:
+            case "exit" | "quit" | "q":
+                return ChatReply(kind="exit", text="Bye.")
+            case "help" | "?":
+                return done(HELP)
+            case "projects":
+                rows = [f"- {p.name}: {p.url} ({p.env})" for p in self.projects()]
+                return done("\n".join(rows) or "No projects yet. Paste a site URL.")
+            case "open":
+                session.project = self._whole_site(need("PROJECT"))
+                return self.welcome(session)
+            case "site":
+                return self._site(session, need("staging|production|local URL"), sink, cancel)
+            case "demo" if _URL.match(arg):
+                # "/demo URL": test that site, not the built-in demo
+                return self._url(session, arg, sink)
+            case "demo":
+                url = self.start_demo()
+                session.project = "demo-site"
+                return self._suggest(session, sink, f"Demo site running at {url}.")
+            case "browser":
+                choice = arg.lower()
+                if choice in ("show", "on", "live", "visible"):
+                    self.show_browser(True)
+                elif choice in ("hide", "off", "background", "headless"):
+                    self.show_browser(False)
+                elif choice:
+                    raise ConfigError("Usage: /browser show  or  /browser hide")
+                live = self.show_browser()
+                return done(
+                    "Browser: shown live. The next run opens a window you can watch "
+                    "(a little slower, so you can follow it)."
+                    if live
+                    else "Browser: hidden. Runs work in the background; results and "
+                    "screenshots are the same.",
+                    [ChatOption(label="Hide the browser" if live else "Show the browser live",
+                                command="/browser hide" if live else "/browser show")],
+                )  # fmt: skip
+            case "models":
+                routes = self._routes()
+                body = "\n".join(f"{r}: {' -> '.join(c) or '(not set)'}" for r, c in routes.items())
+                used = [
+                    f"  {m.route}: {line}"
+                    for m in (self._providers.rank() if self._providers else [])
+                    if (line := m.usage_line())
+                ]
+                if used:
+                    body += "\nToken use so far:\n" + "\n".join(used)
+                return done(body or "No model routes set.")
+            case _:
+                pass
+        if not session.project and name == "import" and arg:
+            session.pending_file = arg
+            return done(
+                f"Got it: {arg.strip().strip(chr(34))}. Which site is it for? Paste its URL or "
+                "pick a project, and I'll import the file right after.",
+                self.welcome(session).options,
+            )
+        if not session.project:
+            return done(
+                "Pick a project first: paste a site URL, or use /open NAME.",
+                self.welcome(session).options,
+            )
+        project = session.project
+        match name:
+            case "login":
+                return done(
+                    "Type /login in the terminal: it asks for the user name and a hidden "
+                    "password and saves them in the OS keyring."
+                )
+            case "suggest":
+                return self._suggest(session, sink)
+            case "status":
+                return done(self._with(project, _runs) or "No runs yet.")
+            case "findings":
+                return done(self._with(project, _findings) or "No findings yet.")
+            case "cases":
+                return done(self._with(project, _case_steps) or "No test cases yet. Try /qa AREA.")
+            case "verify" | "reject":
+                status = Verification.VERIFIED if name == "verify" else Verification.REJECTED
+                f = self._findings.set_status(
+                    project, need("FINDING_ID"), status, "set in chat by a person"
+                )
+                return done(f"{f.id} is now {f.status.value}: {f.title}")
+            case "approve":
+                changed = self._qa.set_status(project, need("IDS|all").split(), CaseStatus.APPROVED)
+                run_them = ChatOption(
+                    label="Run the approved cases", command="/runcases", recommended=True
+                )
+                return done(f"Approved: {', '.join(c.id for c in changed) or 'none'}", [run_them])
+            case "runall":
+                drafts = [c.id for c in self._qa.cases(project, CaseStatus.DRAFT)]
+                if drafts:
+                    self._qa.set_status(project, drafts, CaseStatus.APPROVED)
+                run = self._qa.run(
+                    project, approvals=approvals, sink=sink, grants=grants, cancel=cancel
+                )
+                return self._next(session, sink, _qa_reply(run))
+            case "export":
+                path = self._qa.export_cases(project, arg or "excel")
+                cases = self._qa.cases(project)
+                scenarios = {c.scenario or c.area or "General" for c in cases}
+                return done(
+                    f"Saved {len(scenarios)} test scenarios (TS) and {len(cases)} test cases "
+                    f"(TC): {path}",
+                    [
+                        ChatOption(label="Run all cases now", command="/runall", recommended=True),
+                        ChatOption(label="Save the other format", command="/export "
+                                   + ("excel" if path.endswith(".docx") else "word")),
+                    ],
+                )  # fmt: skip
+            case "runcases":
+                run = self._qa.run(
+                    project, approvals=approvals, sink=sink, grants=grants, cancel=cancel,
+                    case_ids=arg.replace(",", " ").split(),
+                )  # fmt: skip
+                return self._next(session, sink, _qa_reply(run))
+            case "suite" | "suites":
+                return self._suite_command(session, arg, approvals, sink, grants, cancel)
+            case "import":
+                if not arg:
+                    return self._import_choices(project)
+                got = self._qa.import_cases(project, arg, sink=sink)
+                review = self._qa.review_file(project, got.file, sink=sink)
+                return _import_reply(got, review)
+            case "runfile":
+                choice, _, rest = arg.partition(" ")
+                if choice.lower() not in ("fixed", "asis", "as-is"):
+                    choice, rest = "", arg
+                rest = rest.strip()
+                review = self._qa.saved_review(project, rest)
+                if not choice and review is not None and (review.fixes or review.additions):
+                    return done(
+                        "The review suggested changes. Run with them, or as you wrote them?",
+                        _run_choices(rest),
+                    )
+                answer = approvals.request(
+                    ApprovalRequest(
+                        action="run your imported test cases in file order"
+                        + (" with the review's fixes" if choice == "fixed" else ""),
+                        target=rest or self._qa.imported_file(project),
+                        permission="review",
+                        reason="one yes for the whole run; clicking and typing on test sites",
+                    )
+                )
+                if answer is not ApprovalDecision.ALLOW:
+                    return done("OK, not running them.")
+                changed = self._qa.apply_review(project, rest) if choice == "fixed" else []
+                result = self._qa.run_file(
+                    project, rest, approvals=approvals, sink=sink, grants=grants, cancel=cancel
+                )
+                reply = _qa_reply(result.run)
+                if changed:
+                    reply.text = (
+                        f"Applied the review: {len(changed)} cases improved or added.\n"
+                        + reply.text
+                    )
+                reply.text += f"\nResults in a copy of your file: {result.results}"
+                return self._next(session, sink, reply)
+            case "report":
+                task = arg or self._latest_task(project)
+                return done(f"Report: {self._reports.build(project, task).html}")
+            case "summary":
+                return done(f"Summary: {self._reports.summary(project).html}")
+            case "schedule":
+                minutes, _, what = need("MINUTES INSTRUCTION").partition(" ")
+                if self._schedules is None or not minutes.isdigit() or not what.strip():
+                    raise ConfigError("Usage: /schedule MINUTES INSTRUCTION")
+                s = self._schedules.add(
+                    project, what.strip(), every_minutes=int(minutes), grants=grants
+                )
+                return done(
+                    f"Scheduled {s.id}: every {s.every_minutes} min. "
+                    "It runs while `sentinel watch` is running."
+                )
+            case "run":
+                return self._run_task(session, need("INSTRUCTION"), approvals, sink, grants, cancel)
+            case "qa":
+                return self._run_qa(session, need("AREA"), approvals, sink, grants, cancel)
+            case "explore":
+                return self._explore(session, arg, approvals, sink, grants, cancel)
+            case "workflows":
+                flows = self._with(project, lambda p: KnowledgeStore(p.db).workflows())
+                if not flows:
+                    return done("No workflows yet. Try /explore.")
+                nav = self._with(project, lambda p: KnowledgeStore(p.db).navigation_lines())
+                head = ["Navigation map, in the app's order:", *nav, ""] if nav else []
+                return done("\n".join(head) + "\n\n".join(f.markdown() for f in flows))
+            case "recheck":
+                return self._recheck(session, need("FINDING_ID"), approvals, sink, grants)
+            case "auto":
+                return self._run_auto(session, need("FEATURES"), approvals, sink, grants, cancel)
+            case _:
+                return done(f"Unknown command /{name}. Type /help.")
+
+    # -- context from records ----------------------------------------------------------
+    def context(self, project_name: str) -> str:
+        def build(p: Project) -> str:
+            history = HistoryStore(p.db, p.log_dir)
+            recent = history.list(1)
+            steps = history.steps(recent[0].id)[-15:] if recent else []
+            return SYSTEM_PROMPT.format(
+                project=p.profile.name,
+                login="yes (the agent logs in with browser_login)"
+                if self.has_login(p.profile.name)
+                else "none (the person can add one with /login)",
+                targets="\n".join(f"- {t.name}: {t.url} ({t.env.value})" for t in p.profile.targets)
+                or "(none)",
+                runs=_runs(p) or "(none)",
+                findings=_findings(p) or "(none)",
+                cases=_cases(p) or "(none)",
+                suites=_suites(p) or "(none)",
+                qa=_qa_summary(p) or "(none)",
+                steps="\n".join(
+                    f"- {s.seq}. {s.tool} {'ok' if s.ok else 'FAILED'}: "
+                    f"{s.observation.splitlines()[0][:140] if s.observation else ''}"
+                    for s in steps
+                )
+                or "(none)",
+                knowledge=KnowledgeStore(p.db).prompt_context(),
+            )
+
+        return self._with(project_name, build)
+
+    def _latest_task(self, project_name: str) -> str:
+        def latest(p: Project) -> str:
+            tasks = HistoryStore(p.db, p.log_dir).list(1)
+            if not tasks:
+                raise NotFoundError("No runs yet.")
+            return tasks[0].id
+
+        return self._with(project_name, latest)
+
+    def _save(self, session: ChatSession, role: str, text: str) -> None:
+        if session.project:
+            self._with(
+                session.project, lambda p: CaseStore(p.db).add_message(session.id, role, text)
+            )
+
+    def _with[T](self, project_name: str, fn: Callable[[Project], T]) -> T:
+        project = self._projects.open(project_name)
+        try:
+            return fn(project)
+        finally:
+            project.close()
+
+
+def parse_intent(raw: str) -> Intent:
+    """The model's JSON reply; plain text (or broken JSON) is treated as an answer.
+    Options whose command is not allowed (or has no argument where one is needed) are
+    dropped, at most 4 are kept, and the one recommended is put first."""
+    intent = Intent(type="answer", text=(raw or "").strip())
+    match = _JSON.search(raw or "")
+    if match:
+        with contextlib.suppress(ValueError, ValidationError):
+            intent = Intent.model_validate(json.loads(match.group(0)))
+    bare_ok = (
+        "/findings",
+        "/cases",
+        "/status",
+        "/report",
+        "/summary",
+        "/runcases",
+        "/runfile",
+        "/runall",
+        "/explore",
+        "/workflows",
+        "/suite",
+    )
+    options = [
+        o
+        for o in intent.options
+        if o.label.strip()
+        and (o.command.strip() + " ").startswith(ALLOWED_OPTION_COMMANDS)
+        and (" " in o.command.strip() or o.command.strip() in bare_ok)
+    ][:4]
+    best = [o for o in options if o.recommended][:1]
+    rest = [o for o in options if o not in best]
+    for o in rest:
+        o.recommended = False
+    intent.options = best + rest
+    return intent
+
+
+def _suite_lines(suite: Suite) -> list[str]:
+    lines: list[str] = []
+    module = None
+    for i, case in enumerate(suite.cases, 1):
+        if case.area != module:
+            module = case.area
+            lines.append(f"  {module or 'Other'}")
+        scenario = f"[{case.scenario}] " if case.scenario else ""
+        lines.append(f"    {i}. {case.id} {scenario}{case.title}")
+    return lines[:120]
+
+
+def _run_choices(file: str = "") -> list[ChatOption]:
+    tail = f" {file}" if file else ""
+    return [
+        ChatOption(label="Run with the review's fixes (one yes)", command=f"/runfile fixed{tail}",
+                   recommended=True),
+        ChatOption(label="Run exactly as written (one yes)", command=f"/runfile asis{tail}"),
+        ChatOption(label="Show every step first", command="/cases"),
+    ]  # fmt: skip
+
+
+def _import_reply(got: ImportSummary, review: CaseReview) -> ChatReply:
+    lines = [
+        f"Read {len(got.cases)} test cases in {len(got.scenarios)} scenarios from {got.file}, "
+        "kept in your order:"
+    ]
+    if got.how == "model":
+        lines[0] += " (I read your headings with the model; check the steps below look right)"
+    elif got.how == "list":
+        lines[0] += " (no heading row, so I read the numbered lines under each title)"
+    lines += [f"  {c.id} [{c.scenario}] {c.title}" for c in got.cases[:30]]
+    if len(got.cases) > 30:
+        lines.append(f"  ... and {len(got.cases) - 30} more")
+    if got.replaced:
+        lines.append(f"(Replaced {got.replaced} cases from an earlier import of this file.)")
+    if review.clean:
+        lines.append("Senior QA review: no weak spots found. Ready to run in this order.")
+        options = [
+            ChatOption(label="Run them in this order (one yes)", command="/runfile asis",
+                       recommended=True),
+            ChatOption(label="Show every step first", command="/cases"),
+        ]  # fmt: skip
+        return ChatReply(kind="command", text="\n".join(lines), options=options)
+    lines.append(f"Senior QA review before running: {len(review.issues)} weak spots.")
+    lines += review.lines()
+    if review.fixes or review.additions:
+        return ChatReply(kind="command", text="\n".join(lines), options=_run_choices())
+    lines.append("No rewrites suggested; fix the file and /import it again, or run it as is.")
+    options = [
+        ChatOption(label="Run exactly as written (one yes)", command="/runfile asis",
+                   recommended=True),
+        ChatOption(label="Show every step first", command="/cases"),
+    ]  # fmt: skip
+    return ChatReply(kind="command", text="\n".join(lines), options=options)
+
+
+def _qa_reply(run: QaRunResult) -> ChatReply:
+    passed = sum(1 for v in run.runs if v.run.status.value == "passed")
+    failed = [v for v in run.runs if v.run.status.value != "passed"]
+    lines = [f"{passed} of {len(run.runs)} passed."]
+    for v in run.runs:
+        lines.append(f"  {v.case.id} {v.run.status.value}: {v.case.title}")
+    if failed:
+        lines.append("Why they did not pass:")
+    for v in failed:
+        cause = " ".join(v.run.actual.split())[:240] or "no details recorded"
+        lines.append(f"  {v.case.id}: {cause}")
+        if v.run.recheck.value:
+            note = {
+                "reproduced": "re-check repeated the same steps and saw it again: a real bug",
+                "not reproduced": "re-check could not repeat it: likely flaky or timing",
+                "could not replay": "re-check could not replay the steps: the page changed",
+            }.get(v.run.recheck.value, v.run.recheck.value)
+            lines.append(f"    re-check: {note}")
+    if run.report:
+        lines.append(f"Report: {run.report}\nExcel: {run.excel}")
+    options = [
+        ChatOption(label="Show findings", command="/findings", recommended=bool(failed)),
+        ChatOption(label="Show test cases", command="/cases", recommended=not failed),
+        ChatOption(label="Save the cases as a Word document", command="/export word"),
+        ChatOption(label="Run the cases again", command="/runcases"),
+    ]
+    options.sort(key=lambda o: not o.recommended)
+    return ChatReply(kind="qa", ran=True, report=run.report, options=options, text="\n".join(lines))
+
+
+def _host(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    return host.removeprefix("www.")
+
+
+_SHARED_HOSTS = {
+    "web.app", "firebaseapp.com", "vercel.app", "netlify.app", "github.io", "herokuapp.com",
+    "pages.dev", "azurewebsites.net", "onrender.com", "appspot.com", "cloudfront.net",
+    "amplifyapp.com", "fly.dev", "railway.app",
+}  # fmt: skip
+
+
+def _name_for(url: str) -> str:
+    """A project name from a URL's host: shop.example.com -> example, saucedemo.com ->
+    saucedemo, localhost -> localhost."""
+    parts = [p for p in _host(url).split(".") if p]
+    if len(parts) >= 3 and ".".join(parts[-2:]) in _SHARED_HOSTS:
+        word = parts[-3]  # my-app.web.app -> my-app, not "web"
+    elif len(parts) >= 3 and parts[-2] in ("co", "com", "org", "net", "gov", "ac"):
+        word = parts[-3]  # example.co.uk
+    elif len(parts) >= 2:
+        word = parts[-2]
+    else:
+        word = parts[0] if parts else "site"
+    return re.sub(r"[^a-z0-9-]+", "-", word).strip("-") or "site"
+
+
+def _runs(p: Project, limit: int = 8) -> str:
+    return "\n".join(
+        f"- {t.id} [{t.status.value}] {t.instruction.splitlines()[0][:80]}"
+        + (f" -> {t.summary[:120]}" if t.summary else "")
+        for t in HistoryStore(p.db, p.log_dir).list(limit)
+    )
+
+
+def _findings(p: Project, limit: int = 15) -> str:
+    return "\n".join(
+        f"- {f.id} [{f.severity.value}, {f.status.value}] {f.title} (run {f.task_id})"
+        for f in FindingStore(p.db).list()[-limit:]
+    )
+
+
+def _suites(p: Project) -> str:
+    store, cases = SuiteStore(p.db), CaseStore(p.db)
+    out: list[str] = []
+    for suite in store.list()[-10:]:
+        runs = store.runs(suite.name)
+        last = cases.runs(batch=runs[-1].batch) if runs else []
+        passed = sum(r.status.value == "passed" for r in last)
+        result = f"last run {passed} of {len(last)} passed" if runs else "not run yet"
+        out.append(
+            f"- {suite.name}: {len(suite.cases)} cases; modules {', '.join(suite.modules())};"
+            f" {result}"
+        )
+    return "\n".join(out)
+
+
+def _cases(p: Project, limit: int = 20) -> str:
+    return "\n".join(
+        f"- {c.id} [{c.priority.value}, {c.status.value}] {c.title}"
+        + (f" ({c.area}: {c.scenario})" if c.scenario else f" ({c.area})" if c.area else "")
+        for c in CaseStore(p.db).list()[-limit:]
+    )
+
+
+def _case_steps(p: Project, limit: int = 20) -> str:
+    out: list[str] = []
+    for c in CaseStore(p.db).list()[-limit:]:
+        out.append(f"{c.id} [{c.priority.value}, {c.status.value}] {c.title}")
+        out += [f"   {i}. {s}" for i, s in enumerate(c.steps, 1)]
+        out.append(f"   Expected: {c.expected}")
+    return "\n".join(out)
+
+
+def _qa_summary(p: Project) -> str:
+    store = CaseStore(p.db)
+    batches = store.batches()
+    if not batches:
+        return ""
+    runs = store.runs(batch=batches[-1])
+    counts: dict[str, int] = {}
+    for r in runs:
+        counts[r.status.value] = counts.get(r.status.value, 0) + 1
+    parts = ", ".join(f"{n} {s}" for s, n in sorted(counts.items()))
+    detail = "\n".join(
+        f"- {r.case_id} {r.status.value}"
+        + (f" (re-check: {r.recheck.value})" if r.recheck.value else "")
+        + (f": {r.actual[:100]}" if r.actual else "")
+        for r in runs
+    )
+    return f"{batches[-1]}: {parts}\n{detail}"

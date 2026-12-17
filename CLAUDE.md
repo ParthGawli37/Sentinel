@@ -4,8 +4,8 @@ Universal, locally run, terminal-first AI agent for computer use, QA automation,
 
 ## Status
 
-- Building the one-week demo slice (`docs/plan-week1.md`, ADR-006). Day 1 merged; day 2 (agent core) in review.
-- Accepted: ADR-001 to ADR-009. Decision 8 (TickBoxes staging as a live target) is still open: use the fixture app until Parth confirms.
+- Building the one-week demo slice (`docs/plan-week1.md`, ADR-006). Days 1 and 2 merged; day 3 (browser, findings, reports, demo site), step 4 (Android through ADB), step 5 (scheduled unattended runs) and days 4 and 5 (more browser actions, keyring, project summary) in review. Terminal chat and the QA workflow (`docs/plan-chat-and-qa-workflow.md`) built on branch qa-chat, in review. One-command launcher and guided chat (`docs/plan-one-command-chat.md`) on branch one-command-chat, in review.
+- Accepted: ADR-001 to ADR-024. Decision 8 (TickBoxes staging as a live target) is still open: use the fixture app until Parth confirms.
 - Do not start a new step or phase until Parth explicitly approves it.
 
 ## Source of truth

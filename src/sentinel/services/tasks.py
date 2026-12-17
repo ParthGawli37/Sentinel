@@ -5,25 +5,32 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
+from sentinel.core.errors import NotFoundError
 from sentinel.core.ids import new_id
 from sentinel.core.redact import Redactor
 from sentinel.evidence.store import EvidenceItem, EvidenceStore
 from sentinel.history.store import HistoryStore, StepRecord, TaskRecord, TaskStatus
 from sentinel.llm.client import LLMClient
 from sentinel.orchestrator.agent import Agent
+from sentinel.orchestrator.replay import Replayer
 from sentinel.policy.audit import AuditLog
 from sentinel.policy.engine import EnvClass, Permission, PolicyEngine
 from sentinel.ports.contracts import ApprovalPort, ProgressEvent, ProgressSink
+from sentinel.reporting.findings import Finding, FindingStore
 from sentinel.runtime.cancellation import CancellationToken
-from sentinel.tools.contract import ToolSpec
+from sentinel.tools.contract import Toolkit, ToolSpec
 from sentinel.tools.pipeline import ToolPipeline
 from sentinel.tools.registry import ToolRegistry
-from sentinel.workspace.profiles import Project, ProjectStore
+from sentinel.workspace.knowledge import KnowledgeStore
+from sentinel.workspace.profiles import Project, ProjectStore, same_app
 
-ToolsFactory = Callable[[], Iterable[ToolSpec]]
+ToolsFactory = Callable[[Project], Toolkit]
+ExtraTools = Callable[[Project], list[ToolSpec]]
+Reporter = Callable[[str, str], Path | None]
 
 
 class TaskResult(BaseModel):
@@ -32,12 +39,24 @@ class TaskResult(BaseModel):
     summary: str
     passed: bool | None
     steps: int
+    findings: int = 0
+    report: str | None = None
+
+
+class ReplayResult(BaseModel):
+    task_id: str
+    source_task: str
+    completed: bool
+    summary: str
+    original: list[StepRecord]
+    replayed: list[StepRecord]
 
 
 class TaskDetail(BaseModel):
     task: TaskRecord
     steps: list[StepRecord]
     evidence: list[EvidenceItem]
+    findings: list[Finding]
 
 
 class _Tee:
@@ -63,12 +82,25 @@ class TaskService:
         *,
         llm: Callable[[ProgressSink], LLMClient],
         tools: ToolsFactory,
+        planner: Callable[[ProgressSink], LLMClient] | None = None,
         secrets: Iterable[str] = (),
+        reporter: Reporter | None = None,
+        project_secrets: Callable[[str], Iterable[str]] | None = None,
     ) -> None:
+        """``project_secrets`` gives extra values to mask for one project, such as its
+        saved test-login password; it is read again at the start of every run."""
         self._projects = ProjectStore(home)
         self._llm = llm
+        self._planner = planner
         self._tools = tools
-        self._redact = Redactor(secrets)
+        self._secrets = list(secrets)
+        self._project_secrets = project_secrets
+        self._redact = Redactor(self._secrets)
+        self._reporter = reporter
+
+    def _mask_for(self, project: str) -> None:
+        extra = self._project_secrets(project) if self._project_secrets else ()
+        self._redact = Redactor([*self._secrets, *extra])
 
     def run(
         self,
@@ -80,26 +112,28 @@ class TaskService:
         cancel: CancellationToken | None = None,
         grants: Iterable[Permission] = (),
         max_steps: int = 20,
+        extra_tools: ExtraTools | None = None,
+        report: bool = True,
     ) -> TaskResult:
+        """Run one task with the agent. ``extra_tools`` adds tools for this task only
+        (the QA workflow uses it for ``save_test_case`` and ``case_result``)."""
         project = self._projects.open(project_name)
+        self._mask_for(project.profile.name)
+        toolkit: Toolkit | None = None
         try:
             history = HistoryStore(project.db, project.log_dir)
             tee = _Tee(sink, history, self._redact)
             llm = self._llm(tee)
+            planner = self._planner(tee) if self._planner else None
             task_id = new_id("task")
             history.create_task(task_id, instruction)
-            registry = ToolRegistry(self._tools())
-            pipeline = ToolPipeline(
-                registry=registry,
-                policy=PolicyEngine(grants),
-                approvals=approvals,
-                evidence=EvidenceStore(project.evidence_dir, project.db),
-                audit=AuditLog(project.db),
-                classify=_classifier(project),
-                redact=self._redact,
-            )
+            toolkit = self._tools(project)
+            extra = extra_tools(project) if extra_tools else []
+            registry = ToolRegistry([*toolkit.specs, *extra])
+            pipeline = self._pipeline(project, registry, approvals, grants)
             agent = Agent(
                 llm=llm,
+                planner=planner,
                 registry=registry,
                 pipeline=pipeline,
                 history=history,
@@ -112,10 +146,92 @@ class TaskService:
                 project=project.profile.name,
                 targets=[f"{t.name}: {t.url} ({t.env.value})" for t in project.profile.targets],
                 cancel=cancel or CancellationToken(),
+                knowledge=KnowledgeStore(project.db).prompt_context(),
             )
-            return TaskResult(task_id=task_id, **result.__dict__)
+            toolkit.close()
+            toolkit = None
+            findings = len(FindingStore(project.db).list(task_id))
         finally:
+            if toolkit is not None:
+                toolkit.close()
             project.close()
+        path = self._reporter(project_name, task_id) if self._reporter and report else None
+        return TaskResult(
+            task_id=task_id,
+            findings=findings,
+            report=str(path) if path else None,
+            **result.__dict__,
+        )
+
+    def replay(
+        self,
+        project_name: str,
+        source_task: str,
+        *,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: Iterable[Permission] = (),
+        upto_seq: int | None = None,
+    ) -> ReplayResult:
+        """Repeat a task's recorded actions without the model (a deterministic re-check).
+
+        Only actions on the system under test are repeated (see ``REPLAYABLE``), each
+        through the same tool pipeline, so policy, evidence and audit still apply.
+        """
+        project = self._projects.open(project_name)
+        self._mask_for(project.profile.name)
+        toolkit: Toolkit | None = None
+        try:
+            history = HistoryStore(project.db, project.log_dir)
+            tee = _Tee(sink, history, self._redact)
+            original = history.steps(source_task)
+            if not original:
+                raise NotFoundError(f"Task {source_task} has no recorded steps to replay.")
+            task_id = new_id("task")
+            history.create_task(task_id, f"Re-check of {source_task}: replay without the model")
+            history.update(task_id, status=TaskStatus.EXECUTING)
+            toolkit = self._tools(project)
+            registry = ToolRegistry(toolkit.specs)
+            pipeline = self._pipeline(project, registry, approvals, grants)
+            replayer = Replayer(pipeline=pipeline, history=history, sink=tee)
+            outcome = replayer.run(task_id, original, upto_seq=upto_seq)
+            history.update(
+                task_id,
+                status=TaskStatus.DONE if outcome.completed else TaskStatus.FAILED,
+                summary=outcome.summary,
+            )
+            toolkit.close()
+            toolkit = None
+            replayed = history.steps(task_id)
+        finally:
+            if toolkit is not None:
+                toolkit.close()
+            project.close()
+        return ReplayResult(
+            task_id=task_id,
+            source_task=source_task,
+            completed=outcome.completed,
+            summary=outcome.summary,
+            original=[s for s in original if upto_seq is None or s.seq <= upto_seq],
+            replayed=replayed,
+        )
+
+    def _pipeline(
+        self,
+        project: Project,
+        registry: ToolRegistry,
+        approvals: ApprovalPort,
+        grants: Iterable[Permission],
+    ) -> ToolPipeline:
+        return ToolPipeline(
+            registry=registry,
+            policy=PolicyEngine(grants),
+            approvals=approvals,
+            evidence=EvidenceStore(project.evidence_dir, project.db),
+            audit=AuditLog(project.db),
+            classify=_classifier(project),
+            redact=self._redact,
+        )
 
     def list(self, project_name: str, limit: int = 20) -> list[TaskRecord]:
         return self._with_history(project_name, lambda h, _p: h.list(limit))
@@ -126,6 +242,7 @@ class TaskService:
                 task=h.get(task_id),
                 steps=h.steps(task_id),
                 evidence=EvidenceStore(p.evidence_dir, p.db).for_task(task_id),
+                findings=FindingStore(p.db).list(task_id),
             )
 
         return self._with_history(project_name, read)
@@ -148,6 +265,21 @@ class TaskService:
 def _classifier(project: Project) -> Callable[[str], EnvClass]:
     def classify(target: str) -> EnvClass:
         if target.startswith(("http://", "https://")):
+            env = project.profile.env_for(target)
+            if env is EnvClass.UNCLASSIFIED:
+                # The app's own API on another host (seen in its pages' network calls)
+                # takes the class of the page that called it.
+                host = urlsplit(target).hostname or ""
+                page = KnowledgeStore(project.db).api_page(host)
+                if page and same_app(host, urlsplit(page).hostname or ""):
+                    return project.profile.env_for(page)
+            return env
+        if target == "android://device":
+            # Before an app is in the foreground, a device action takes the class of the
+            # project's first Android target (the device is attached for that app).
+            apps = [t for t in project.profile.targets if t.url.startswith("android://")]
+            return apps[0].env if apps else EnvClass.UNCLASSIFIED
+        if target.startswith("android://"):
             return project.profile.env_for(target)
         if target.startswith("sentinel:"):
             return EnvClass.LOCAL

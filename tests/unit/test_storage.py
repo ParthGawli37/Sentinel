@@ -68,8 +68,71 @@ def test_root_target_matches_every_path() -> None:
     assert t.matches("https://A.test/deep/path")
 
 
+def test_site_wide_target_covers_pages_after_login() -> None:
+    login = "https://a.test/web/index.php/auth/login"
+    narrow = Target(name="x", url=login, env=EnvClass.STAGING)
+    wide = Target(name="x", url=login, env=EnvClass.STAGING, site_wide=True)
+    after = "https://a.test/web/index.php/dashboard/index"
+    assert not narrow.matches(after) and wide.matches(after)
+    assert not wide.matches("https://other.test/web/index.php/dashboard/index")
+
+
+def test_plan_cleanup() -> None:
+    from sentinel.orchestrator.agent import NO_PLAN, clean_plan
+
+    tools = ["remember", "browser_open"]
+    assert clean_plan("Plan:\n1. Open it\n2. Check it", tools) == "1. Open it\n2. Check it"
+    assert clean_plan("remember\nKey facts:\n- url: x\nEvidence: none", tools) == NO_PLAN
+    as_json = (
+        '{"tool": "browser_open", "args": {"url": "https://a.test/login"}}\n'
+        '{"tool": "browser_read", "args": {}}\n'
+        '{"name": "browser_login", "arguments": {"username_element": "e1"}}\n'
+        '{"tool": "save_workflow", "args": {}}\n'
+        '{"tool": "custom_tool"}'
+    )
+    assert clean_plan(as_json, tools) == (
+        "1. Open https://a.test/login\n2. Read the page\n3. Log in with the saved test account"
+        "\n4. Save workflow\n5. Custom tool"
+    )
+    assert clean_plan("**remember**:\n- a\n", tools) == NO_PLAN
+    assert clean_plan("", tools) == NO_PLAN
+    assert clean_plan("Just open the page.", tools) == "Just open the page."
+
+
 def test_settings_round_trip(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / "home")
     assert store.load() == Settings()
     store.save(Settings(roles={"actor": ["nim:m"]}))
     assert store.load().roles == {"actor": ["nim:m"]}
+
+
+def test_navigation_map_keeps_the_app_order_and_its_ticks(tmp_path: Path) -> None:
+    from sentinel.tools.common import NavigationArgs
+    from sentinel.workspace.knowledge import KnowledgeStore, NavItem, NavStatus, Workflow
+
+    store = KnowledgeStore(Database(tmp_path / "p.db"))
+    lines = "1. Dashboard\n2. Admin > Users | /admin/users\n- Leave\n- Admin > Jobs\n- Sign out"
+    args = NavigationArgs.model_validate({"items": lines})
+    store.save_navigation([NavItem(**e.model_dump()) for e in args.items])
+    # Admin was never listed on its own: it is added, with its sub-menus right after it.
+    assert [i.path for i in store.navigation()] == [
+        "Dashboard", "Admin", "Admin > Users", "Admin > Jobs", "Leave", "Sign out",
+    ]  # fmt: skip
+    assert store.navigation()[2].url == "/admin/users"
+    assert store.navigation()[-1].status == NavStatus.SKIPPED
+    assert store.progress() == (1, 6)
+    item = store.next_item()
+    assert item is not None and item.label == "Dashboard"
+    store.save_workflow(Workflow(module="Leave"))
+    store.save_workflow(Workflow(module="Admin > Users"))
+    assert store.tick("users") is not None and store.tick("nowhere") is None
+    assert [f.module for f in store.workflows()] == ["Admin > Users", "Leave"]
+    found = store.next_item(["admin"])
+    assert found is not None and found.label == "Admin"
+    store.save_navigation([*store.navigation(), NavItem(label="Reports")])  # read again
+    assert store.navigation()[2].status == NavStatus.DONE and store.progress() == (2, 7)
+    assert "[x] 3. Users" in store.prompt_context()
+    store.restart_navigation()
+    assert store.progress() == (1, 7)
+    store.forget()
+    assert store.navigation() == []

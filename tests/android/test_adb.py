@@ -1,0 +1,118 @@
+from pathlib import Path
+
+import pytest
+
+from sentinel.adapters.android import AdbClient, AdbError, find_adb, parse_devices, parse_ui
+from sentinel.adapters.android.adb import _subprocess_runner, escape_input_text
+from tests.android.fake_adb import LOGIN_XML, PNG, FakeAdb
+
+
+def _client(fake: FakeAdb | None = None) -> tuple[AdbClient, FakeAdb]:
+    fake = fake or FakeAdb()
+    return AdbClient(adb="adb", run=fake), fake
+
+
+def test_parse_devices_and_pick_first_ready() -> None:
+    devices = parse_devices(FakeAdb().devices_out)
+    assert [(d.serial, d.state, d.model) for d in devices] == [
+        ("emulator-5554", "device", "Pixel_7"),
+        ("R58M123ABC", "unauthorized", ""),
+    ]
+    assert devices[0].emulator and not devices[1].emulator
+    client, _ = _client()
+    assert client.device() == "emulator-5554"
+
+
+def test_no_device_and_no_adb(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _ = _client(FakeAdb(devices="List of devices attached\n\n"))
+    with pytest.raises(AdbError, match="No Android device"):
+        client.screen()
+    monkeypatch.setattr("shutil.which", lambda _n: None)
+    for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT", "LOCALAPPDATA"):
+        monkeypatch.delenv(var, raising=False)  # CI runners ship an Android SDK
+    with pytest.raises(AdbError, match="ADB not found"):
+        AdbClient(run=FakeAdb()).devices()
+
+
+def test_find_adb_in_sdk_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("shutil.which", lambda _n: None)
+    assert find_adb({}) is None
+    tools = tmp_path / "platform-tools"
+    tools.mkdir()
+    (tools / "adb.exe").write_bytes(b"")
+    assert find_adb({"ANDROID_HOME": str(tmp_path)}) == str(tools / "adb.exe")
+    local = tmp_path / "local"
+    (local / "Android" / "Sdk" / "platform-tools").mkdir(parents=True)
+    (local / "Android" / "Sdk" / "platform-tools" / "adb").write_bytes(b"")
+    assert find_adb({"LOCALAPPDATA": str(local)}).endswith("adb")  # type: ignore[union-attr]
+    monkeypatch.setattr("shutil.which", lambda _n: "/usr/bin/adb")
+    assert find_adb({}) == "/usr/bin/adb"
+
+
+def test_parse_ui_keeps_useful_enabled_nodes() -> None:
+    els = parse_ui("noise before " + LOGIN_XML + " noise after")
+    assert [e.id for e in els] == ["a1", "a2", "a3", "a4"]
+    assert els[0].describe() == "a1: TextView 'Sign in'"
+    assert els[1].editable and "email" in els[1].describe()
+    assert els[2].describe().endswith("[tap input]")
+    assert els[3].centre == (540, 820)
+    with pytest.raises(AdbError, match="no XML"):
+        parse_ui("ERROR: null root node")
+
+
+def test_screen_tap_type_keys_and_crash_detection() -> None:
+    client, fake = _client()
+    s = client.screen()
+    assert s.package == "com.example.notes" and not s.crashed
+    assert "a4: Button 'LOG IN' [tap]" in s.summary()
+    client.type_text("a2", 'qa user\'s "pw"')
+    assert ["shell", "input", "text", 'qa%suser\\\'s%s\\"pw\\"'] in fake.calls
+    client.tap("a4")
+    s = client.screen()
+    assert s.crashed and "APP CRASHED" in s.summary() and s.errors
+    client.key("back")
+    client.swipe("up")
+    with pytest.raises(AdbError, match="Unknown key"):
+        client.key("volume")
+    with pytest.raises(AdbError, match="up or down"):
+        client.swipe("left")
+    with pytest.raises(AdbError, match="Unknown element"):
+        client.tap("a99")
+    assert client.screenshot() == PNG
+
+
+def test_install_launch_stop_and_errors(tmp_path: Path) -> None:
+    client, fake = _client()
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"PK")
+    assert client.install(apk).endswith("Success")
+    with pytest.raises(AdbError, match="APK not found"):
+        client.install(tmp_path / "missing.apk")
+    client.launch("com.example.notes")
+    client.stop("com.example.notes")
+    assert any(c[:2] == ["shell", "monkey"] for c in fake.calls)
+    bad = AdbClient(adb="adb", serial="x", run=lambda _c: (1, b"device offline"))
+    with pytest.raises(AdbError, match="device offline"):
+        bad.foreground()
+    png_bad = AdbClient(adb="adb", serial="x", run=lambda _c: (0, b"not png"))
+    with pytest.raises(AdbError, match="PNG"):
+        png_bad.screenshot()
+
+
+def test_empty_screen_and_unknown_focus() -> None:
+    xml = "<?xml version='1.0'?><hierarchy rotation='0'></hierarchy>"
+
+    def run(cmd: object) -> tuple[int, bytes]:
+        args = list(cmd)[3:]  # type: ignore[call-overload]
+        if args[:2] == ["exec-out", "cat"]:
+            return 0, xml.encode()
+        return 0, b""
+
+    s = AdbClient(adb="adb", serial="x", run=run).screen()
+    assert s.package == "" and "(none)" in s.summary() and "unknown" in s.summary()
+
+
+def test_escape_and_real_runner() -> None:
+    assert escape_input_text("a b&c") == "a%sb\\&c"
+    code, out = _subprocess_runner(["python3", "-c", "print('hi')"])
+    assert code == 0 and b"hi" in out

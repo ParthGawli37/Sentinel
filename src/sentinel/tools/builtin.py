@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field, HttpUrl
 
 from sentinel.adapters.api.http import HttpAdapter
 from sentinel.policy.engine import Permission
+from sentinel.policy.risk import assess_url
 from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
 
 FINISH = "finish"
@@ -54,6 +55,7 @@ def http_get_tool(adapter: HttpAdapter) -> ToolSpec:
         permission=Permission.READ,
         target=lambda a: str(a.url),
         handler=handle,
+        risk=lambda a: assess_url(str(a.url)),
     )
 
 
