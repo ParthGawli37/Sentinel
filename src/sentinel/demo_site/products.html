@@ -1,0 +1,19 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Bluebird Shop - Products</title><link rel="stylesheet" href="style.css"></head>
+<body><header><b>Bluebird Shop (demo)</b><a href="index.html">Home</a><a href="products.html">Products</a><a href="pricing.html">Pricing</a><a href="about.html">About</a><a href="login.html">Log in</a></header><main>
+<h1>Products</h1>
+<label>Search <input id="q" placeholder="Search products" aria-label="Search products"></label>
+<button id="go">Search</button>
+<p id="count"></p>
+<div id="list"></div>
+<script>
+const items=[{name:"Blue mug",price:12},{name:"Bird feeder",price:30},{name:"Notebook",price:5}];
+function show(list){document.getElementById("list").innerHTML=list.map(i=>'<div class="card">'+i.name+' - $'+i.price+'</div>').join("");
+  document.getElementById("count").textContent=list.length+" products";}
+show(items);
+document.getElementById("go").onclick=function(){
+  const q=document.getElementById("q").value.toLowerCase();
+  // Planted bug: uses a misspelled property, so search throws and shows nothing.
+  show(items.filter(i=>i.nmae.toLowerCase().includes(q)));
+};
+</script>
+</main></body></html>

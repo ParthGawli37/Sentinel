@@ -1,0 +1,372 @@
+"""Browser, finding and memory tools for web testing."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, Field, HttpUrl
+
+from sentinel.adapters.browser.playwright_adapter import BrowserSession, PageState
+from sentinel.policy.engine import Permission
+from sentinel.policy.risk import assess, assess_click, assess_url
+from sentinel.tools.common import ScreenTracker
+from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
+from sentinel.workspace.knowledge import KnowledgeStore
+from sentinel.workspace.logins import SiteLogin
+
+
+class OpenArgs(BaseModel):
+    url: HttpUrl = Field(description="Absolute URL to open in the browser.")
+
+
+class ElementArgs(BaseModel):
+    element: str = Field(description="Element ID from the last page state, e.g. e4.")
+
+
+class FillArgs(BaseModel):
+    element: str = Field(description="Element ID of an input, e.g. e2.")
+    text: str = Field(description="Text to type. Use only test data, never real personal data.")
+
+
+class KeyArgs(BaseModel):
+    key: str = Field(description="Key to press, e.g. Enter or Tab.")
+
+
+class NoArgs(BaseModel):
+    pass
+
+
+class SelectArgs(BaseModel):
+    element: str = Field(description="Element ID of a <select> dropdown.")
+    option: str = Field(description="The option's visible label (or its value).")
+
+
+class DragArgs(BaseModel):
+    element: str = Field(description="Element ID to drag.")
+    target: str | None = Field(default=None, description="Element ID to drop onto.")
+    dx: int = Field(default=0, description="Without a target: pixels to move right (- left).")
+    dy: int = Field(default=0, description="Without a target: pixels to move down (- up).")
+
+
+class ScrollArgs(BaseModel):
+    element: str | None = Field(default=None, description="Element ID to scroll into view.")
+    dy: int = Field(default=600, description="Without an element: pixels to scroll down.")
+
+
+class UploadArgs(BaseModel):
+    element: str = Field(description="Element ID of a file input.")
+    files: list[str] = Field(description="File names from the project's uploads folder.")
+
+
+class LoginArgs(BaseModel):
+    username_element: str = Field(description="Element ID of the user name / email / phone box.")
+    password_element: str = Field(description="Element ID of the password box.")
+    submit_element: str | None = Field(
+        default=None, description="Element ID of the log-in button to click afterwards."
+    )
+
+
+class DialogArgs(BaseModel):
+    action: Literal["accept", "dismiss"] = Field(
+        description="What to do with alert, confirm and prompt dialogs from now on."
+    )
+    prompt_text: str = Field(default="", description="Text to enter in prompt dialogs.")
+
+
+def browser_tools(
+    session: BrowserSession,
+    knowledge: KnowledgeStore,
+    screen: ScreenTracker,
+    uploads: Path | None = None,
+    login: Callable[[], SiteLogin | None] | None = None,
+) -> list[ToolSpec]:
+    """``login`` returns the project's saved test login (or None): ``browser_login``
+    types it without the model ever seeing the password."""
+
+    def risky_element(element_id: str) -> tuple[Permission, str] | None:
+        """A click that deletes, pays or sends needs more than Execute (ADR-024). Judged
+        from what the model saw and from the live element (classes, icons, the dialog
+        it confirms), so an icon-only or relabelled button is caught too."""
+        state = session.last_state
+        el = state.element(element_id) if state is not None else None
+        if el is None:
+            return None  # unknown ID: the click refuses it
+        words, dialog = session.element_words(element_id)
+        return assess_click(el.label, [el.hint, el.href.split("?", 1)[0], *words], dialog)
+
+    def risky(a: ElementArgs) -> tuple[Permission, str] | None:
+        return risky_element(a.element)
+
+    def risky_select(a: SelectArgs) -> tuple[Permission, str] | None:
+        """Picking "Delete selected" in an actions dropdown is a delete too. Judged by the
+        option picked, not the dropdown (which lists every option)."""
+        return assess(a.option)
+
+    def risky_login(a: LoginArgs) -> tuple[Permission, str] | None:
+        return risky_element(a.submit_element) if a.submit_element else None
+
+    def allowing_risk[T](risk: tuple[Permission, str] | None, act: Callable[[], T]) -> T:
+        """The pipeline only runs a risky action once it is allowed: let its own
+        "Are you sure?" confirm through, and only while it runs."""
+        session.risky_allowed = risk is not None
+        try:
+            return act()
+        finally:
+            session.risky_allowed = False
+
+    def capture() -> tuple[str, bytes]:
+        return session.current_url, session.screenshot()
+
+    def page_output(state: PageState, ctx: ToolContext, note: str) -> ToolOutput:
+        screen.capture = capture
+        knowledge.record_page(
+            url=state.url,
+            title=state.title,
+            task_id=ctx.task_id,
+            elements=[e.describe() for e in state.elements],
+        )
+        hosts = {urlsplit(c.split(" ", 2)[-1]).hostname or "" for c in state.api_calls}
+        knowledge.record_api_hosts(state.url, sorted(h for h in hosts if h))
+        shot = session.screenshot()
+        # Page health (ADR-022): script errors, a failed page load, or a vital request
+        # (document, script, API call) that got a 5xx or no answer at all.
+        problems = (
+            bool(state.console_errors)
+            or (state.status or 200) >= 400
+            or bool(state.broken_requests)
+        )
+        summary = state.summary()
+        if session.reopened:
+            session.reopened = False
+            summary = (
+                "Note: the browser window had been closed, so Sentinel opened it again on the "
+                "last page. Read the page and carry on.\n" + summary
+            )
+        return ToolOutput(
+            observation=summary,
+            ok=not problems,
+            artifacts=[
+                Artifact("screenshot", "image/png", shot, f"{note}: {state.url}"),
+                Artifact(
+                    "page_state",
+                    "application/json",
+                    state.model_dump_json(indent=2).encode(),
+                    f"page state: {state.url}",
+                ),
+            ],
+        )
+
+    def open_(a: OpenArgs, ctx: ToolContext) -> ToolOutput:
+        return page_output(session.goto(str(a.url)), ctx, "opened")
+
+    def click(a: ElementArgs, ctx: ToolContext) -> ToolOutput:
+        state = allowing_risk(risky(a), lambda: session.click(a.element))
+        return page_output(state, ctx, f"clicked {a.element}")
+
+    def fill(a: FillArgs, ctx: ToolContext) -> ToolOutput:
+        return page_output(session.fill(a.element, a.text), ctx, f"typed into {a.element}")
+
+    def press(a: KeyArgs, ctx: ToolContext) -> ToolOutput:
+        return page_output(session.press(a.key), ctx, f"pressed {a.key}")
+
+    def read(_a: NoArgs, ctx: ToolContext) -> ToolOutput:
+        return page_output(session.read(), ctx, "read")
+
+    def dblclick(a: ElementArgs, ctx: ToolContext) -> ToolOutput:
+        state = allowing_risk(risky(a), lambda: session.double_click(a.element))
+        return page_output(state, ctx, f"double-clicked {a.element}")
+
+    def hover(a: ElementArgs, ctx: ToolContext) -> ToolOutput:
+        return page_output(session.hover(a.element), ctx, f"hovered {a.element}")
+
+    def select(a: SelectArgs, ctx: ToolContext) -> ToolOutput:
+        state = allowing_risk(risky_select(a), lambda: session.select(a.element, a.option))
+        return page_output(state, ctx, f"selected in {a.element}")
+
+    def drag(a: DragArgs, ctx: ToolContext) -> ToolOutput:
+        state = session.drag(a.element, a.target, a.dx, a.dy)
+        return page_output(state, ctx, f"dragged {a.element}")
+
+    def scroll(a: ScrollArgs, ctx: ToolContext) -> ToolOutput:
+        return page_output(session.scroll(a.element, a.dy), ctx, "scrolled")
+
+    def upload(a: UploadArgs, ctx: ToolContext) -> ToolOutput:
+        if uploads is None or not uploads.is_dir():
+            return ToolOutput(observation="No uploads folder is set up for this project.", ok=False)
+        available = sorted(f.name for f in uploads.iterdir() if f.is_file())
+        chosen: list[Path] = []
+        for name in a.files:
+            if name not in available:  # only plain names from the folder; no paths
+                return ToolOutput(
+                    observation=f"'{name}' is not in the uploads folder. Available: "
+                    + (", ".join(available) or "(empty)"),
+                    ok=False,
+                )
+            chosen.append(uploads / name)
+        return page_output(session.upload(a.element, chosen), ctx, f"uploaded to {a.element}")
+
+    def dialogs(a: DialogArgs, _ctx: ToolContext) -> ToolOutput:
+        session.dialog_action = a.action
+        session.prompt_text = a.prompt_text
+        return ToolOutput(observation=f"Dialogs will be {a.action}ed from now on.")
+
+    def log_in(a: LoginArgs, ctx: ToolContext) -> ToolOutput:
+        saved = login() if login else None
+        if saved is None:
+            return ToolOutput(
+                observation="No saved login for this project. If the page shows a demo "
+                "account, type it with browser_type; otherwise finish and ask the person to "
+                "type /login in the chat.",
+                ok=False,
+            )
+        session.fill(a.username_element, saved.username, shown_as="the saved user name")
+        state = session.fill(a.password_element, saved.password, shown_as="the saved password")
+        note = "typed the saved user name and the saved password"
+        signed_in = True
+        if a.submit_element:
+            before = session.current_url
+            session.click(a.submit_element)
+            state = session.wait_for_change(before)
+            signed_in = state.url != before
+            note += f", then clicked {a.submit_element}"
+            if state.url == before:
+                note += (
+                    ". Still on the same page after waiting: read the page text above for a "
+                    "message. 'Wrong password' or 'unknown account' means the saved login is "
+                    "wrong (finish and tell the person to check it with /login): that is not "
+                    "a bug in the site, so do not record a finding for it"
+                )
+            else:
+                note += f". Signed in: now on {state.url}"
+        out = page_output(state, ctx, note)
+        if signed_in and not out.ok:
+            note += " (the page after login shows errors: see below; the login itself worked)"
+        out.ok = signed_in  # page errors after login are findings, not a failed login
+        out.observation = f"Login: {note}.\n{out.observation}"
+        return out
+
+    def here(_a: object) -> str:
+        return session.current_url or "sentinel:browser"
+
+    specs = [
+        ToolSpec(
+            "browser_open",
+            "Open a URL in the browser. Returns title, status, errors, elements (e1, e2...) "
+            "and visible text. A screenshot is saved as evidence.",
+            OpenArgs,
+            Permission.READ,
+            lambda a: str(a.url),
+            open_,
+            risk=lambda a: assess_url(str(a.url)),
+        ),
+        ToolSpec(
+            "browser_click",
+            "Click an element by its ID from the latest page state.",
+            ElementArgs,
+            Permission.EXECUTE,
+            here,
+            click,
+            risk=risky,
+        ),
+        ToolSpec(
+            "browser_type",
+            "Type text into an input element by its ID.",
+            FillArgs,
+            Permission.EXECUTE,
+            here,
+            fill,
+        ),
+        ToolSpec(
+            "browser_press",
+            "Press a keyboard key on the current page.",
+            KeyArgs,
+            Permission.EXECUTE,
+            here,
+            press,
+        ),
+        ToolSpec(
+            "browser_double_click",
+            "Double-click an element by its ID.",
+            ElementArgs,
+            Permission.EXECUTE,
+            here,
+            dblclick,
+            risk=risky,
+        ),
+        ToolSpec(
+            "browser_hover",
+            "Move the mouse over an element (shows hover menus and tooltips).",
+            ElementArgs,
+            Permission.EXECUTE,
+            here,
+            hover,
+        ),
+        ToolSpec(
+            "browser_select",
+            "Choose an option in a <select> dropdown.",
+            SelectArgs,
+            Permission.EXECUTE,
+            here,
+            select,
+            risk=risky_select,
+        ),
+        ToolSpec(
+            "browser_drag",
+            "Drag an element onto another element, or by dx/dy pixels (sliders).",
+            DragArgs,
+            Permission.EXECUTE,
+            here,
+            drag,
+        ),
+        ToolSpec(
+            "browser_scroll",
+            "Scroll an element into view, or scroll the page down by dy pixels.",
+            ScrollArgs,
+            Permission.READ,
+            here,
+            scroll,
+        ),
+        ToolSpec(
+            "browser_upload",
+            "Choose files for a file input. Only files from the project's uploads folder.",
+            UploadArgs,
+            Permission.WRITE,
+            here,
+            upload,
+        ),
+        ToolSpec(
+            "browser_dialogs",
+            "Set how alert/confirm/prompt dialogs are answered (default: accept). "
+            "Dialog messages appear in the next page state.",
+            DialogArgs,
+            Permission.EXECUTE,
+            here,
+            dialogs,
+        ),
+        ToolSpec(
+            "browser_login",
+            "Log in with the project's saved test account: types the saved user name and "
+            "password into the boxes you name (you never see the password), then clicks the "
+            "log-in button if given. Use this whenever a login form appears.",
+            LoginArgs,
+            Permission.EXECUTE,
+            here,
+            log_in,
+            risk=risky_login,
+        ),
+        ToolSpec(
+            "browser_read",
+            "Re-read the current page state without acting.",
+            NoArgs,
+            Permission.READ,
+            here,
+            read,
+        ),
+    ]
+    if login is None or login() is None:
+        # Offered only when a login is saved, so the model never reaches for it in vain.
+        specs = [spec for spec in specs if spec.name != "browser_login"]
+    return specs

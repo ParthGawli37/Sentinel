@@ -2,44 +2,138 @@
 
 from __future__ import annotations
 
+import re
+import sys
 import threading
+from collections.abc import Callable, Iterator
+from datetime import datetime
+from html import escape
 from typing import Annotated
 
 import typer
+from prompt_toolkit import PromptSession
+from prompt_toolkit import prompt as pt_prompt
+from prompt_toolkit.completion import CompleteEvent, Completer, Completion
+from prompt_toolkit.document import Document
+from prompt_toolkit.formatted_text import HTML
 from rich.console import Console
+from rich.markdown import Markdown
+from rich.panel import Panel
 from rich.table import Table
 
 from sentinel import __version__
 from sentinel.core.errors import SentinelError
-from sentinel.interfaces.cli.ports import ConsoleApprovalPort, ConsoleProgressSink
+from sentinel.history.cases import CaseStatus, TestCase
+from sentinel.history.suites import Suite
+from sentinel.interfaces.cli.ports import ASKING, ConsoleApprovalPort, ConsoleProgressSink
 from sentinel.policy import EnvClass, Permission
+from sentinel.reporting import Verification
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services import CheckStatus, DoctorService, Services, TaskResult, build_services
+from sentinel.services.auto import summary as auto_summary
+from sentinel.services.chat import SKILLS, ChatOption, ChatReply, command_hints
+from sentinel.services.qa import QaRunResult
 
 app = typer.Typer(
     name="sentinel",
     help="Sentinel: a local, terminal-first QA agent.",
-    no_args_is_help=True,
     add_completion=False,
     pretty_exceptions_enable=False,
 )
 project_app = typer.Typer(help="Create and inspect projects (one per app under test).")
 models_app = typer.Typer(help="Find models and choose which ones Sentinel uses.")
+keys_app = typer.Typer(help="Store API keys in the OS keyring (Windows Credential Manager).")
+findings_app = typer.Typer(help="Review findings: list, verify or reject.")
+knowledge_app = typer.Typer(help="What Sentinel has learned about an app.")
+schedule_app = typer.Typer(help="Recurring tasks that `sentinel watch` runs unattended.")
+qa_app = typer.Typer(help="QA workflow: design test cases, run them, re-check failures, report.")
+cases_app = typer.Typer(help="Review test cases: list, show, approve, retire, edit, export.")
+suite_app = typer.Typer(help="Test suites: lock approved cases in order, run all or part.")
 app.add_typer(project_app, name="project")
 app.add_typer(models_app, name="models")
-console = Console()
+app.add_typer(keys_app, name="keys")
+app.add_typer(findings_app, name="findings")
+app.add_typer(knowledge_app, name="knowledge")
+app.add_typer(schedule_app, name="schedule")
+app.add_typer(qa_app, name="qa")
+app.add_typer(cases_app, name="cases")
+app.add_typer(suite_app, name="suite")
+console = Console(emoji=False)  # model names like "nim:a:b" are not emoji codes
 
 _STYLE = {CheckStatus.OK: "green", CheckStatus.WARN: "yellow", CheckStatus.MISSING: "red"}
 ProjectOpt = Annotated[str, typer.Option("--project", "-p", help="Project name.")]
 
 
-def _services() -> Services:
-    return build_services()
+def _services(headless: bool | None = None) -> Services:
+    """``headless`` None follows the saved /browser setting."""
+    return build_services(headless=headless)
 
 
 def _fail(exc: SentinelError) -> typer.Exit:
     console.print(f"[red]Error:[/] {exc}")
     return typer.Exit(code=2)
+
+
+AllowOpt = Annotated[
+    list[Permission] | None,
+    typer.Option(help="Grant a permission for this run (repeatable)."),
+]
+HeadedOpt = Annotated[bool, typer.Option(help="Show the browser window.")]
+
+
+ESC = "\x1b"
+
+
+def _esc_pressed() -> bool:
+    """Windows: was Esc pressed during a run? Keys typed while nothing is being asked are
+    read and dropped; while an approval question is on screen the keys are left alone."""
+    if sys.platform != "win32" or ASKING.is_set():
+        return False
+    import msvcrt
+
+    hit = False
+    while msvcrt.kbhit():
+        hit = msvcrt.getwch() == ESC or hit
+    return hit
+
+
+def _background[T](work: Callable[[CancellationToken], T]) -> T:
+    """Run ``work`` in a thread. Esc (Windows) or Ctrl+C stops it after the current step.
+
+    Esc is the gentle stop: only Sentinel sees it. Ctrl+C reaches every program in the
+    window (the browser driver and the launcher too), so on Windows it is the "quit now"
+    key; Esc keeps the browser and the chat alive."""
+    cancel = CancellationToken()
+    outcome: list[T | SentinelError] = []
+
+    def target() -> None:
+        try:
+            outcome.append(work(cancel))
+        except SentinelError as exc:
+            outcome.append(exc)
+        except Exception as exc:  # never lose the chat to an unexpected error in a run
+            outcome.append(SentinelError(f"{type(exc).__name__}: {exc}"))
+
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    if sys.platform == "win32":
+        console.print("[dim]Esc: stop after this step.[/]")
+    try:
+        while worker.is_alive():
+            worker.join(0.2)
+            if not cancel.cancelled and _esc_pressed():
+                console.print("[yellow]Stopping after the current step...[/]")
+                cancel.cancel("stopped by a person (Esc)")
+    except KeyboardInterrupt:
+        console.print("[yellow]Cancelling after the current step... (Ctrl+C again to quit)[/]")
+        cancel.cancel()
+        worker.join()
+    if not outcome:
+        raise typer.Exit(code=2)
+    result = outcome[0]
+    if isinstance(result, SentinelError):
+        raise _fail(result)
+    return result
 
 
 @app.command()
@@ -86,10 +180,11 @@ def project_target(
     name: str,
     url: str,
     env: Annotated[EnvClass, typer.Option(help="Environment class.")] = EnvClass.STAGING,
+    apk: Annotated[str | None, typer.Option(help="APK file for an android:// target.")] = None,
 ) -> None:
-    """Add or replace a target URL on a project."""
+    """Add or replace a target: a web URL, or android://<package> with --apk."""
     try:
-        _services().projects.add_target(project, name=name, url=url, env=env)
+        _services().projects.add_target(project, name=name, url=url, env=env, apk=apk)
     except SentinelError as exc:
         raise _fail(exc) from exc
     console.print(f"Target [bold]{name}[/] -> {url} ({env.value})")
@@ -110,9 +205,45 @@ def providers() -> None:
     """Show model providers and whether their API key is set."""
     table = Table("Provider", "Key", "Endpoint")
     for p in _services().providers.status():
-        key = "[green]set[/]" if p.configured else f"[red]missing[/] ({p.key_env})"
+        key = (
+            f"[green]set[/] ({p.key_source})"
+            if p.configured
+            else f"[red]missing[/] (sentinel keys set {p.name})"
+        )
         table.add_row(p.label, key if p.key_env else "[dim]not needed[/]", p.base_url)
     console.print(table)
+
+
+@keys_app.command("set")
+def keys_set(
+    provider: Annotated[str, typer.Argument(help="nim, groq or openrouter.")],
+) -> None:
+    """Save a provider's API key in the Windows Credential Manager (OS keyring)."""
+    value = typer.prompt(f"Paste the {provider} API key (hidden)", hide_input=True)
+    try:
+        _services().providers.set_key(provider, value)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"Saved the {provider} key in the OS keyring.")
+
+
+@keys_app.command("list")
+def keys_list() -> None:
+    """Show where each provider's key comes from. Never shows the key itself."""
+    table = Table("Provider", "Key from")
+    for p in _services().providers.status():
+        table.add_row(p.name, p.key_source or "[red]missing[/]")
+    console.print(table)
+
+
+@keys_app.command("remove")
+def keys_remove(provider: str) -> None:
+    """Delete a provider's key from the OS keyring."""
+    try:
+        removed = _services().providers.remove_key(provider)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print("Removed." if removed else "No key was stored in the keyring for it.")
 
 
 @models_app.command("list")
@@ -132,22 +263,109 @@ def models_list(
 
 @models_app.command("use")
 def models_use(
-    role: Annotated[str, typer.Argument(help="planner or actor.")],
-    routes: Annotated[list[str], typer.Argument(help="provider:model, in fallback order.")],
+    role: Annotated[str, typer.Argument(help="planner, actor or backup.")],
+    routes: Annotated[
+        list[str],
+        typer.Argument(help="One or more provider:model, in order, separated by spaces."),
+    ],
+    add: Annotated[
+        bool, typer.Option("--add", help="Add to the role's models instead of replacing them.")
+    ] = False,
 ) -> None:
-    """Set the model chain for a role, e.g. `models use actor nim:<id> groq:<id>`."""
+    """Set a role's models, in order. This replaces the role's list, so give every model in
+    one go (e.g. `models use backup nim:ID1 nim:ID2 groq:ID3`), or use --add."""
     try:
-        saved = _services().providers.set_routes(role, routes)
+        providers = _services().providers
+        saved = providers.set_routes(role, routes, add=add)
     except SentinelError as exc:
         raise _fail(exc) from exc
     console.print(f"{role}: " + " -> ".join(saved))
+    for route in providers.unknown_models(saved):
+        provider = route.split(":", 1)[0]
+        console.print(
+            f"[yellow]Warning: {route} is not in the {provider} model list. "
+            f"Check the ID with `sentinel models list {provider}`.[/yellow]"
+        )
+
+
+@models_app.command("tier")
+def models_tier(
+    route: Annotated[str, typer.Argument(help="provider:model")],
+    tier: Annotated[int, typer.Argument(help="1 = best ... 9; 0 removes the rating.")],
+) -> None:
+    """Override a model's measured tier (1 = best); 0 goes back to the measured one."""
+    try:
+        saved = _services().providers.set_tier(route, tier)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"{saved}: " + (f"tier {tier} (set by you)" if tier else "measured tier"))
+
+
+@models_app.command("rank")
+def models_rank() -> None:
+    """Your models by skill tier (measured), with their score, speed and failure rate."""
+    table = Table("Tier", "Score", "Model", "Roles", "Start", "Slow", "Calls", "Fails")
+    table.columns[2].overflow = "fold"  # show the whole model name, over two lines if needed
+    secs = lambda v: f"{v:.1f} s" if v is not None else "-"  # noqa: E731
+    ranked = _services().providers.rank()
+    for m in ranked:
+        tier = (
+            (f"{m.tier} (yours)" if m.tier_source == "set by you" else str(m.tier))
+            if m.tier
+            else "-"
+        )
+        score = f"{m.score:.0f}" if m.score is not None else "-"
+        table.add_row(
+            tier, score, m.route, ", ".join(m.roles) or "-", secs(m.p50), secs(m.p90),
+            str(m.samples), f"{m.fail_rate:.0%}",
+        )  # fmt: skip
+    console.print(table)
+    used = [f"  {m.route}: {line}" for m in ranked if (line := m.usage_line())]
+    if used:
+        console.print("Token use (answers not used count as wasted; ~ = partly estimated):")
+        for line in used:
+            console.print(line, markup=False)
+    console.print(
+        "[dim]Tier 1 = best. Sentinel ranks models itself: a short skills test "
+        "(`sentinel models test`), then how usable their answers are in real runs. "
+        "Start / Slow = usual and slow seconds until a model begins to answer. "
+        "- = not tested yet.[/]"
+    )
+
+
+@models_app.command("test")
+def models_test(
+    routes: Annotated[
+        list[str] | None, typer.Argument(help="provider:model (default: all yours).")
+    ] = None,
+) -> None:
+    """Give models Sentinel's skills test (tool use, dropdowns, no made-up URLs, plans,
+    chat format) and rank them by the score."""
+    console.print("Testing... (7 short questions per model)")
+    try:
+        results = _services().providers.test_models(routes or None)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    for r in sorted(results, key=lambda r: -r.score):
+        if not r.answered:
+            console.print(f"  {r.route}: [red]could not be reached[/] ({r.error[:120]})")
+            continue
+        missed = [q for q, pts in r.answers.items() if pts < 1]
+        note = f"  missed: {', '.join(missed)}" if missed else ""
+        console.print(
+            f"  {r.route}: [bold]{r.score:.0f}[/]/100, {r.seconds:.1f} s per answer{note}"
+        )
+    console.print("See the ranking with `sentinel models rank`.")
 
 
 @models_app.command("show")
 def models_show() -> None:
     """Show the configured model chains."""
-    for role, chain in _services().providers.routes().items():
+    providers = _services().providers
+    for role, chain in providers.routes().items():
         console.print(f"{role}: " + (" -> ".join(chain) or "[dim](not set)[/]"))
+    for role in ("planner", "actor"):
+        console.print(f"[dim]{role} tries, in order: " + " -> ".join(providers.chain(role)) + "[/]")
 
 
 @app.command()
@@ -159,10 +377,11 @@ def run(
         typer.Option(help="Grant a permission for this task (repeatable)."),
     ] = None,
     no_input: Annotated[bool, typer.Option(help="Deny every approval prompt.")] = False,
-    max_steps: Annotated[int, typer.Option(min=1, max=200)] = 20,
+    max_steps: Annotated[int, typer.Option(min=1, max=200)] = 25,
+    headed: Annotated[bool, typer.Option(help="Show the browser window.")] = False,
 ) -> None:
     """Run a QA task: plan, act through tools, collect evidence, report."""
-    services = _services()
+    services = _services(headless=False if headed else None)
     cancel = CancellationToken()
     outcome: list[TaskResult | SentinelError] = []
 
@@ -200,8 +419,11 @@ def run(
     verdict = "" if result.passed is None else (" PASSED" if result.passed else " FOUND ISSUES")
     console.print(
         f"\n[bold {colour}]{result.status.value.upper()}{verdict}[/] "
-        f"({result.steps} steps, task {result.task_id})\n{result.summary}"
+        f"({result.steps} steps, {result.findings} findings, task {result.task_id})\n"
+        f"{result.summary}"
     )
+    if result.report:
+        console.print(f"\nReport: [link=file:///{result.report}]{result.report}[/link]")
     if result.status.value != "done":
         raise typer.Exit(code=1)
 
@@ -263,5 +485,1039 @@ def recover(project: ProjectOpt) -> None:
     console.print(f"Marked {len(ids)} task(s) interrupted." if ids else "Nothing to recover.")
 
 
+@app.command()
+def report(
+    task_id: str,
+    project: ProjectOpt,
+    pdf: Annotated[bool, typer.Option(help="Also print a PDF.")] = False,
+) -> None:
+    """Rebuild a task's HTML report (and optionally a PDF) from stored records."""
+    try:
+        files = _services().reports.build(project, task_id, pdf=pdf)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"HTML: {files.html}")
+    if files.pdf:
+        console.print(f"PDF:  {files.pdf}")
+
+
+@app.command()
+def summary(
+    project: ProjectOpt,
+    pdf: Annotated[bool, typer.Option(help="Also print a PDF.")] = False,
+) -> None:
+    """One report across all runs of a project: trends and which issues are new or open."""
+    try:
+        files = _services().reports.summary(project, pdf=pdf)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"HTML: {files.html}")
+    if files.pdf:
+        console.print(f"PDF:  {files.pdf}")
+
+
+@findings_app.command("list")
+def findings_list(
+    project: ProjectOpt,
+    task: Annotated[str | None, typer.Option(help="Only this task.")] = None,
+) -> None:
+    """List findings with severity and verification status."""
+    try:
+        items = _services().findings.list(project, task)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    table = Table("Finding", "Severity", "Status", "Title", "Evidence")
+    for f in items:
+        table.add_row(f.id, f.severity.value, f.status.value, f.title, str(len(f.evidence_ids)))
+    console.print(table)
+
+
+def _set_status(project: str, finding_id: str, status: Verification, note: str) -> None:
+    try:
+        f = _services().findings.set_status(project, finding_id, status, note)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"{f.id}: {f.status.value}")
+
+
+@findings_app.command("verify")
+def findings_verify(finding_id: str, project: ProjectOpt, note: str = "") -> None:
+    """Confirm a finding is real (only a person does this)."""
+    _set_status(project, finding_id, Verification.VERIFIED, note)
+
+
+@findings_app.command("reject")
+def findings_reject(finding_id: str, project: ProjectOpt, note: str = "") -> None:
+    """Mark a finding as not a real problem."""
+    _set_status(project, finding_id, Verification.REJECTED, note)
+
+
+@knowledge_app.command("show")
+def knowledge_show(project: ProjectOpt) -> None:
+    """Pages and notes Sentinel remembers for this app."""
+    try:
+        k = _services().knowledge.show(project)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    pages = Table("Page", "Title", "Visits", "Last seen")
+    for p in k.pages:
+        pages.add_row(p.url, p.title, str(p.visits), p.last_seen[:19])
+    console.print(pages)
+    for n in k.notes:
+        console.print(f"- {n.text} [dim]({n.source})[/]")
+
+
+@knowledge_app.command("note")
+def knowledge_note(text: str, project: ProjectOpt) -> None:
+    """Add a note Sentinel will read on every future run (test accounts, quirks...)."""
+    try:
+        _services().knowledge.add_note(project, text)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print("Noted.")
+
+
+@knowledge_app.command("forget")
+def knowledge_forget(project: ProjectOpt) -> None:
+    """Delete everything Sentinel learned about this app."""
+    try:
+        _services().knowledge.forget(project)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print("Forgotten.")
+
+
+@app.command()
+def devices() -> None:
+    """List Android devices and emulators that ADB can see."""
+    try:
+        found = _services().devices.list()
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    if not found:
+        console.print("No devices. Start an emulator in Android Studio (Device Manager).")
+    table = Table("Serial", "State", "Model", "Emulator")
+    for d in found:
+        table.add_row(d.serial, d.state, d.model, "yes" if d.emulator else "no")
+    console.print(table)
+
+
+@schedule_app.command("add")
+def schedule_add(
+    instruction: str,
+    project: ProjectOpt,
+    every: Annotated[int, typer.Option(help="Minutes between runs (at least 5).")] = 60,
+    allow: Annotated[
+        list[Permission] | None,
+        typer.Option(help="Permission granted to every run (repeatable)."),
+    ] = None,
+    max_steps: Annotated[int, typer.Option(min=1, max=200)] = 25,
+) -> None:
+    """Run a task every N minutes while `sentinel watch` is running."""
+    try:
+        s = _services().schedules.add(
+            project, instruction, every_minutes=every, grants=allow or [], max_steps=max_steps
+        )
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"Scheduled {s.id}: every {s.every_minutes} min. Start it with: sentinel watch")
+
+
+@schedule_app.command("list")
+def schedule_list(
+    project: Annotated[str | None, typer.Option("--project", "-p")] = None,
+) -> None:
+    """List schedules, their next run and last result."""
+    try:
+        by_project = _services().schedules.list(project)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    table = Table("Project", "Schedule", "Every", "Next run (UTC)", "Last", "State", "Task")
+    for name, items in by_project.items():
+        for s in items:
+            state = "on" if s.enabled else ("paused after failures" if s.failures else "paused")
+            table.add_row(
+                name,
+                s.id,
+                f"{s.every_minutes} min",
+                s.next_run.isoformat()[:16].replace("T", " "),
+                s.last_status or "-",
+                state,
+                s.instruction[:50],
+            )
+    console.print(table)
+
+
+def _toggle(project: str, sid: str, enabled: bool) -> None:
+    try:
+        s = _services().schedules.set_enabled(project, sid, enabled)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"{s.id}: {'on' if s.enabled else 'paused'}")
+
+
+@schedule_app.command("pause")
+def schedule_pause(schedule_id: str, project: ProjectOpt) -> None:
+    """Stop a schedule from running."""
+    _toggle(project, schedule_id, False)
+
+
+@schedule_app.command("resume")
+def schedule_resume(schedule_id: str, project: ProjectOpt) -> None:
+    """Turn a schedule back on (also clears its failure count)."""
+    _toggle(project, schedule_id, True)
+
+
+@schedule_app.command("remove")
+def schedule_remove(schedule_id: str, project: ProjectOpt) -> None:
+    """Delete a schedule."""
+    try:
+        _services().schedules.remove(project, schedule_id)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"Removed {schedule_id}.")
+
+
+@app.command()
+def watch(
+    poll: Annotated[float, typer.Option(help="Seconds between checks for due tasks.")] = 30.0,
+) -> None:
+    """Run scheduled tasks unattended until Ctrl+C. Approval prompts are denied."""
+    services = _services()
+    stop = threading.Event()
+    cancel = CancellationToken()
+    console.print(
+        f"[bold]Sentinel watch[/] started {datetime.now():%Y-%m-%d %H:%M}. "
+        "Unattended: anything needing approval is denied. Ctrl+C to stop."
+    )
+    sink = ConsoleProgressSink(console)
+    worker = threading.Thread(
+        target=lambda: services.schedules.watch(sink, stop, poll_seconds=poll, cancel=cancel),
+        daemon=True,
+    )
+    worker.start()
+    try:
+        while worker.is_alive():
+            worker.join(0.5)
+    except KeyboardInterrupt:
+        console.print("[yellow]Stopping after the current step...[/]")
+        cancel.cancel("watch stopped")
+        stop.set()
+        worker.join()
+
+
+@app.command("demo-site")
+def demo_site(port: int = 8765) -> None:
+    """Serve the built-in practice site (with planted bugs) and create its project."""
+    server = _services().demo.server(port)
+    console.print(
+        f"Demo site running at [bold]{server.url}[/] (project [bold]demo-site[/]).\n"
+        "In another terminal, try:\n"
+        '  sentinel run "Explore the demo site, try the search and the login, '
+        'and record any bugs" -p demo-site\n'
+        "Press Ctrl+C to stop."
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.stop()
+
+
 def main() -> None:
     app()
+
+
+# -- QA workflow -----------------------------------------------------------------
+
+
+def _print_cases(cases: list[TestCase]) -> None:
+    if not cases:
+        console.print("No test cases yet. Write some with `sentinel qa design AREA`.")
+        return
+    table = Table("Case", "Priority", "Status", "Area", "Title")
+    for c in cases:
+        table.add_row(c.id, c.priority.value, c.status.value, c.area[:24], c.title)
+    console.print(table)
+
+
+def _print_qa_run(result: QaRunResult) -> None:
+    table = Table("Case", "Result", "Re-check", "Actual")
+    colours = {"passed": "green", "failed": "red", "blocked": "yellow", "error": "yellow"}
+    for v in result.runs:
+        st = v.run.status.value
+        table.add_row(
+            v.case.id, f"[{colours[st]}]{st}[/]", v.run.recheck.value or "-", v.run.actual[:80]
+        )
+    console.print(table)
+    passed = sum(1 for v in result.runs if v.run.status.value == "passed")
+    console.print(f"[bold]{passed} of {len(result.runs)} passed[/] (run {result.batch})")
+    if result.report:
+        console.print(f"Report: [link=file:///{result.report}]{result.report}[/link]")
+    if result.excel:
+        console.print(f"Excel:  {result.excel}")
+
+
+@qa_app.command("design")
+def qa_design(
+    area: Annotated[str, typer.Argument(help="What to test, e.g. 'login and sign-up'.")],
+    project: ProjectOpt,
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+    max_cases: Annotated[int, typer.Option(min=1, max=30)] = 8,
+) -> None:
+    """Stages 1-2: explore the area and write draft test cases for you to review."""
+    services = _services(headless=False if headed else None)
+    result = _background(
+        lambda cancel: services.qa.design(
+            project,
+            area,
+            approvals=ConsoleApprovalPort(console),
+            sink=ConsoleProgressSink(console),
+            grants=allow or [],
+            cancel=cancel,
+            max_cases=max_cases,
+        )
+    )
+    _print_cases(result.cases)
+    console.print(
+        f"{len(result.cases)} draft case(s). "
+        f"Review: [bold]sentinel cases show TC-01 -p {project}[/]"
+        f"  Approve: [bold]sentinel cases approve all -p {project}[/]"
+        f"  Run: [bold]sentinel qa run -p {project}[/]"
+    )
+
+
+@qa_app.command("runfile")
+def qa_runfile(
+    project: ProjectOpt,
+    file: Annotated[str, typer.Argument(help="Imported file (default: the latest).")] = "",
+    fixed: Annotated[
+        bool, typer.Option(help="Apply the review's rewrites and new cases first.")
+    ] = False,
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+) -> None:
+    """Run your imported test cases in file order; results go into a copy of the file."""
+    services = _services(headless=False if headed else None)
+    if fixed:
+        try:
+            changed = services.qa.apply_review(project, file)
+        except SentinelError as exc:
+            raise _fail(exc) from exc
+        console.print(f"Applied the review: {len(changed)} cases improved or added.")
+    result = _background(
+        lambda cancel: services.qa.run_file(
+            project,
+            file,
+            approvals=ConsoleApprovalPort(console),
+            sink=ConsoleProgressSink(console),
+            grants=allow or [],
+            cancel=cancel,
+        )
+    )
+    _print_qa_run(result.run)
+    console.print(f"Results in a copy of your file: {result.results}")
+
+
+@cases_app.command("import")
+def cases_import(
+    file: Annotated[str, typer.Argument(help="Excel (.xlsx), CSV or Word (.docx) file.")],
+    project: ProjectOpt,
+) -> None:
+    """Import test cases you already wrote, keeping their order (approved, ready to run)."""
+    services = _services()
+    try:
+        sink = ConsoleProgressSink(console)
+        got = services.qa.import_cases(project, file, sink=sink)
+        review = services.qa.review_file(project, got.file, sink=sink)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    _print_cases(got.cases)
+    console.print(f"Imported {len(got.cases)} cases in {len(got.scenarios)} scenarios.")
+    if review.clean:
+        console.print("Senior QA review: no weak spots found.")
+    else:
+        console.print(f"Senior QA review: {len(review.issues)} weak spots.")
+        for line in review.lines():
+            console.print(line, highlight=False)
+    console.print(
+        f"Run them in order: sentinel qa runfile -p {project}"
+        + ("  (add --fixed to apply the suggested fixes first)" if review.fixes or
+           review.additions else "")
+    )  # fmt: skip
+
+
+@qa_app.command("run")
+def qa_run(
+    project: ProjectOpt,
+    case: Annotated[
+        list[str] | None, typer.Option("--case", "-c", help="Only these cases.")
+    ] = None,
+    area: Annotated[str, typer.Option(help="Only approved cases in this area.")] = "",
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+    recheck: Annotated[bool, typer.Option(help="Replay failures without the model.")] = True,
+    no_input: Annotated[bool, typer.Option(help="Deny every approval prompt.")] = False,
+) -> None:
+    """Stages 3-5: run approved cases, re-check failures, write the QA report and Excel."""
+    services = _services(headless=False if headed else None)
+    result = _background(
+        lambda cancel: services.qa.run(
+            project,
+            approvals=ConsoleApprovalPort(console, assume_no=no_input),
+            sink=ConsoleProgressSink(console),
+            case_ids=case or [],
+            area=area,
+            grants=allow or [],
+            cancel=cancel,
+            recheck=recheck,
+        )
+    )
+    _print_qa_run(result)
+
+
+@suite_app.command("save")
+def suite_save(
+    name: Annotated[str, typer.Argument(help='Suite name, e.g. "Release 1.4".')],
+    project: ProjectOpt,
+) -> None:
+    """Lock the approved test cases as a suite, in the app's order."""
+    try:
+        suite = _services().qa.save_suite(project, name)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"Suite [bold]{suite.name}[/] locked: {len(suite.cases)} cases.")
+    _print_suite(suite)
+
+
+@suite_app.command("list")
+def suite_list(project: ProjectOpt) -> None:
+    """Every suite with its size and last result."""
+    table = Table("Suite", "Cases", "Modules", "Runs", "Last result")
+    for v in _services().qa.suites(project):
+        last = f"{v.last_passed}/{v.last_total} passed" if v.runs else "-"
+        table.add_row(
+            v.suite.name, str(len(v.suite.cases)), str(len(v.suite.modules())), str(v.runs), last
+        )
+    console.print(table)
+
+
+@suite_app.command("show")
+def suite_show(
+    name: Annotated[str, typer.Argument(help="Suite name.")], project: ProjectOpt
+) -> None:
+    """The order a suite runs in."""
+    try:
+        suite, _ = _services().qa.suite(project, f'"{name}"')
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    _print_suite(suite)
+
+
+@suite_app.command("run")
+def suite_run(
+    name: Annotated[str, typer.Argument(help="Suite name.")],
+    project: ProjectOpt,
+    module: Annotated[
+        list[str] | None, typer.Option("--module", "-m", help="Only these modules.")
+    ] = None,
+    case: Annotated[
+        list[str] | None, typer.Option("--case", "-c", help="Only these cases.")
+    ] = None,
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+    no_input: Annotated[bool, typer.Option(help="Deny every approval prompt.")] = False,
+) -> None:
+    """Run a suite in its saved order: all of it, some modules or some cases."""
+    services = _services(headless=False if headed else None)
+    scope = ", ".join([*(module or []), *(case or [])])
+    try:
+        result = _background(
+            lambda cancel: services.qa.run_suite(
+                project,
+                f'"{name}" {scope}',
+                approvals=ConsoleApprovalPort(console, assume_no=no_input),
+                sink=ConsoleProgressSink(console),
+                grants=allow or [],
+                cancel=cancel,
+            )
+        )
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    _print_qa_run(result.run)
+
+
+@suite_app.command("export")
+def suite_export(
+    name: Annotated[str, typer.Argument(help="Suite name.")],
+    project: ProjectOpt,
+    fmt: Annotated[str, typer.Option("--format", "-f", help="excel or word")] = "excel",
+) -> None:
+    """The suite with its results as the QA workbook or document."""
+    try:
+        path = _services().qa.export_suite(project, f'"{name}" {fmt}')
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"Saved: {path}")
+
+
+def _print_suite(suite: Suite) -> None:
+    table = Table("#", "Module", "Scenario", "Case", "Title")
+    for i, c in enumerate(suite.cases, 1):
+        table.add_row(str(i), c.area, c.scenario, c.id, c.title)
+    console.print(table)
+
+
+@qa_app.command("full")
+def qa_full(
+    area: Annotated[str, typer.Argument(help="What to test, e.g. 'login and sign-up'.")],
+    project: ProjectOpt,
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+    auto: Annotated[bool, typer.Option(help="Approve the new cases without asking.")] = False,
+) -> None:
+    """All five stages: design, (you approve), run, re-check, report."""
+    services = _services(headless=False if headed else None)
+    design, run = _background(
+        lambda cancel: services.qa.full(
+            project,
+            area,
+            approvals=ConsoleApprovalPort(console),
+            sink=ConsoleProgressSink(console),
+            grants=allow or [],
+            cancel=cancel,
+            auto=auto,
+        )
+    )
+    if run is None:
+        _print_cases(design.cases)
+        console.print("Stopped after design. Approve and run later with `sentinel qa run`.")
+        return
+    _print_qa_run(run)
+
+
+@qa_app.command("report")
+def qa_report(
+    project: ProjectOpt,
+    run: Annotated[str, typer.Argument(help="QA run ID (default: the latest).")] = "",
+) -> None:
+    """Rebuild a QA run's HTML report and Excel file."""
+    try:
+        html, excel = _services().qa.report(project, run)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"HTML:  {html}\nExcel: {excel}")
+
+
+@qa_app.command("recheck")
+def qa_recheck(finding_id: str, project: ProjectOpt, allow: AllowOpt = None) -> None:
+    """Replay the run that found a finding, without the model, and compare."""
+    services = _services()
+    rep = _background(
+        lambda _cancel: services.qa.recheck_finding(
+            project,
+            finding_id,
+            approvals=ConsoleApprovalPort(console),
+            sink=ConsoleProgressSink(console),
+            grants=allow or [],
+        )
+    )
+    colour = {"reproduced": "red", "not reproduced": "green"}.get(
+        rep.result.verdict.value, "yellow"
+    )
+    console.print(
+        f"[bold {colour}]{rep.result.verdict.value}[/]: {rep.result.reason}\n"
+        f"{rep.finding.id} is now [bold]{rep.finding.status.value}[/] (replay {rep.replay_task})"
+    )
+
+
+@cases_app.command("list")
+def cases_list(
+    project: ProjectOpt,
+    status: Annotated[CaseStatus | None, typer.Option(help="Only this status.")] = None,
+    area: str = "",
+) -> None:
+    """List test cases."""
+    try:
+        _print_cases(_services().qa.cases(project, status, area))
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+
+
+@cases_app.command("show")
+def cases_show(case_id: str, project: ProjectOpt) -> None:
+    """Show one test case in full."""
+    try:
+        c = _services().qa.case(project, case_id)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(
+        f"[bold]{c.id}[/] {c.title}  [dim]{c.priority.value} · {c.status.value} · {c.area}[/]"
+    )
+    if c.preconditions:
+        console.print(f"Preconditions: {c.preconditions}")
+    for i, step in enumerate(c.steps, 1):
+        console.print(f"  {i}. {step}")
+    console.print(f"Expected: {c.expected}")
+    if c.data:
+        console.print(f"Data: {c.data}")
+
+
+def _set_cases(project: str, ids: list[str], status: CaseStatus) -> None:
+    try:
+        changed = _services().qa.set_status(project, ids, status)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"{len(changed)} case(s) {status.value}: " + ", ".join(c.id for c in changed))
+
+
+@cases_app.command("approve")
+def cases_approve(
+    ids: Annotated[list[str], typer.Argument(help="Case IDs, or 'all' for every draft.")],
+    project: ProjectOpt,
+) -> None:
+    """Approve draft cases so `sentinel qa run` runs them."""
+    _set_cases(project, ids, CaseStatus.APPROVED)
+
+
+@cases_app.command("retire")
+def cases_retire(
+    ids: Annotated[list[str], typer.Argument(help="Case IDs.")], project: ProjectOpt
+) -> None:
+    """Stop running these cases (they stay in history)."""
+    _set_cases(project, ids, CaseStatus.RETIRED)
+
+
+@cases_app.command("edit")
+def cases_edit(
+    case_id: str,
+    project: ProjectOpt,
+    title: str | None = None,
+    priority: Annotated[str | None, typer.Option(help="high, medium or low.")] = None,
+    expected: str | None = None,
+    step: Annotated[list[str] | None, typer.Option(help="Replace all steps (repeat).")] = None,
+    data: str | None = None,
+) -> None:
+    """Edit a case's title, priority, steps, expected result or data."""
+    fields: dict[str, object] = {
+        k: v
+        for k, v in {
+            "title": title, "priority": priority, "expected": expected, "steps": step, "data": data,
+        }.items()
+        if v
+    }  # fmt: skip
+    try:
+        c = _services().qa.edit(project, case_id, **fields)
+    except (SentinelError, ValueError) as exc:
+        raise _fail(SentinelError(str(exc))) from exc
+    console.print(f"Updated {c.id}: {c.title}")
+
+
+@cases_app.command("export")
+def cases_export(project: ProjectOpt) -> None:
+    """Write all test cases to an Excel file."""
+    try:
+        console.print(f"Excel: {_services().qa.export_cases(project)}")
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+
+
+# -- chat --------------------------------------------------------------------------
+
+LOGO = r"""
+ ███████ ███████ ███    ██ ████████ ██ ███    ██ ███████ ██
+ ██      ██      ████   ██    ██    ██ ████   ██ ██      ██
+ ███████ █████   ██ ██  ██    ██    ██ ██ ██  ██ █████   ██
+      ██ ██      ██  ██ ██    ██    ██ ██  ██ ██ ██      ██
+ ███████ ███████ ██   ████    ██    ██ ██   ████ ███████ ███████"""
+
+# Sentinel's own guardian face (an original drawing): an armored faceplate with a
+# heavy brow, two glowing slit eyes ({eye} marks them) and a grille for a mouth.
+FACE = r"""
+     ▄▄▄█████████▄▄▄
+   ▄██▀▀▀▀▀▀▀▀▀▀▀▀▀██▄
+  ██  ▄▄▄▄▄▄▄▄▄▄▄▄▄  ██
+██  ██▀▀▀▄▄▄▄▄▄▄▀▀▀██  ██
+██  ██ {eye}▀▀▀{eye} ██  ██
+██  ██      █      ██  ██
+██  ▀█▄    ▐█▌    ▄█▀  ██
+ ██   █▄ ▐▌▌▌▌▌▌ ▄█   ██
+  ▀█▄  ▀▀▄▄▄▄▄▄▄▀▀  ▄█▀
+     ▀▀▀▄▄▄▄▄▄▄▄▄▀▀▀"""
+EYE = "▄▄▄▄"
+
+GUIDE = (
+    "[bold]Paste a site URL[/], type a [cyan]number[/] to pick "
+    "([yellow]★[/] = recommended), use a [cyan]/skill[/] below, or just type in plain words.\n"
+    "[cyan]/help[/] every command · [cyan]/exit[/] leave · "
+    "Nothing runs until you pick it or say yes. Esc stops a run (Ctrl+C quits)."
+)
+
+
+class SkillCompleter(Completer):
+    """Type ``/`` to see every skill, ``/a`` to see the ones starting with a."""
+
+    def __init__(self) -> None:
+        self._hints = command_hints()
+
+    def get_completions(
+        self, document: Document, complete_event: CompleteEvent
+    ) -> Iterator[Completion]:
+        text = document.text_before_cursor.lstrip()
+        if not text.startswith("/") or " " in text:
+            return
+        for usage, what in self._hints:
+            word, _, args = usage.partition(" ")
+            if not word.startswith(text.lower()):
+                continue
+            literal = bool(args) and args.isalpha() and args.islower()  # "/auto resume"
+            yield Completion(
+                usage if literal else word + (" " if args else ""),
+                start_position=-len(text),
+                display=usage,
+                display_meta=what,
+            )
+
+
+def _read_line(prompt: str, session: PromptSession[str] | None) -> str:
+    """One line from the person: with skill suggestions in a real terminal, plain
+    input otherwise (pipes, tests)."""
+    if session is None:
+        return console.input(f"[bold cyan]{prompt}>[/] ")
+    return session.prompt(HTML(f"<ansicyan><b>{escape(prompt)}&gt;</b></ansicyan> "))
+
+
+def _prompt_session() -> PromptSession[str] | None:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    try:
+        return PromptSession(
+            completer=SkillCompleter(), complete_while_typing=True, reserve_space_for_menu=8
+        )
+    except Exception:  # an odd terminal: fall back to plain input
+        return None
+
+
+def _skills_panel() -> Panel:
+    """The /commands ("skills") grouped by job, two groups side by side."""
+    grid = Table.grid(padding=(0, 3))
+    grid.add_column()
+    grid.add_column()
+    blocks: list[str] = []
+    for n, (title, rows) in enumerate(SKILLS):
+        same_column = SKILLS[n % 2 :: 2]  # line up the descriptions in each column
+        width = max(len(c) for _, group in same_column for c, _ in group)
+        body = "\n".join(f"[cyan]{c.ljust(width)}[/]  {what}" for c, what in rows)
+        blocks.append(f"[bold green]{title}[/]\n{body}")
+    for i in range(0, len(blocks), 2):
+        grid.add_row(*blocks[i : i + 2], *([""] if i + 1 >= len(blocks) else []))
+    return Panel(grid, title="Skills: type one instead of a long message", expand=False,
+                 border_style="green")  # fmt: skip
+
+
+def _logo() -> None:
+    """The guardian face beside the word SENTINEL; above it in a narrow window."""
+    eye = f"[bold #e6ffb3]{EYE}[/][#00c853]"
+    face = [f"[#00c853]{f.replace('{eye}', eye)}[/]" for f in FACE.strip("\n").splitlines()]
+    colours = ["#87ff5f", "#5fff5f", "#00e676", "#00c853", "#00a844"]
+    word = [
+        f"[bold {c}]{line}[/]"
+        for line, c in zip(LOGO.strip("\n").splitlines(), colours, strict=False)
+    ]
+    plain = FACE.strip("\n").replace("{eye}", EYE).splitlines()
+    width = max(len(p) for p in plain) + 2
+    if console.width >= width + 4 + max(len(w) for w in LOGO.strip("\n").splitlines()):
+        top = (len(face) - len(word)) // 2
+        for i, line in enumerate(face):
+            pad = " " * (width - len(plain[i]))
+            j = i - top
+            right = word[j] if 0 <= j < len(word) else ""
+            console.print(f"{line}{pad}  {right}", highlight=False)
+        return
+    for line in face:
+        console.print(" " * 20 + line, highlight=False)
+    for line in word:
+        console.print(line, highlight=False)
+
+
+def _home_screen(services: Services) -> None:
+    home = services.chat.home()
+    routes = home.routes
+    actor = " -> ".join(routes.get("actor") or []) or "[red]not set[/]"
+    planner = " -> ".join(routes.get("planner") or []) or "same as actor"
+    backup = " -> ".join(routes.get("backup") or []) or "the other role's models"
+    keys = ", ".join(home.keys) or "[red]none[/]"
+    browser = "[green]shown live[/]" if home.show_browser else "hidden (background)"
+    _logo()
+    console.print(
+        f"[dim]v{__version__} · QA agent for web and Android · everything stays on this PC[/]\n"
+        f"  models  actor {actor}  ·  planner {planner}  ·  backup {backup}\n"
+        f"  keys    {keys}\n"
+        f"  browser {browser}  ·  /browser show or /browser hide to switch"
+    )
+    console.print(Panel(GUIDE, expand=False, border_style="green"))
+    console.print(_skills_panel())
+    if sys.stdin.isatty():  # a person at the keyboard: rank new models while they type
+        todo = services.providers.test_in_background()
+        if todo:
+            console.print(f"[dim]Ranking {len(todo)} new model(s) in the background.[/]")
+
+
+def _setup(services: Services) -> Services:
+    """Ask for whatever is missing (key, models) right here. Returns fresh services so
+    a new key is also known to the secret filter."""
+    needs = services.chat.home().needs
+    changed = False
+    for need in needs:
+        console.print(f"[yellow]Setup:[/] {need.message}")
+        if need.kind == "key":
+            provider = need.provider
+            if provider == "nim" and not services.chat.home().routes.get("actor"):
+                choice = typer.prompt(
+                    "  Which provider? 1) NVIDIA NIM  2) Groq  3) OpenRouter", default="1"
+                )
+                provider = {"2": "groq", "3": "openrouter"}.get(choice.strip(), "nim")
+            value = typer.prompt(
+                f"  Paste your {provider} API key (hidden)", hide_input=True, default=""
+            )
+            if not value.strip():
+                console.print("  Skipped. Add it later with [bold]sentinel keys set[/].")
+                continue
+            try:
+                services.chat.save_key(provider, value.strip())
+            except SentinelError as exc:
+                console.print(f"  [red]{exc}[/]")
+                continue
+            console.print("  Saved in the OS keyring.")
+            changed = True
+            services = _services()
+        elif need.kind == "models":
+            home = services.chat.home()
+            if not home.keys:
+                console.print("  Add a key first: [bold]sentinel keys set nim[/], then restart.")
+                continue
+            provider = home.keys[0]
+            hint = "nemotron" if provider == "nim" else ""
+            search = typer.prompt(
+                f"  Search {provider} models (part of a name; empty = all)", default=hint
+            )
+            try:
+                models = services.chat.find_models(provider, search)
+            except SentinelError as exc:
+                console.print(f"  [red]{exc}[/]  Set models later with `sentinel models use`.")
+                continue
+            if not models:
+                console.print("  No models match. Set them later with `sentinel models use`.")
+                continue
+            for i, m in enumerate(models, 1):
+                console.print(f"   {i:>2}) {m}")
+            console.print("  Pick a model that supports tool calling (see its model card).")
+            actor = models[_pick(len(models), "  Model for actions (number)") - 1]
+            planner = models[
+                _pick(
+                    len(models),
+                    "  Model for planning (number)",
+                    default=models.index(actor) + 1,
+                )
+                - 1
+            ]
+            services.chat.set_models(provider, actor, planner)
+            console.print(
+                f"  Using {provider}:{actor} (actions) and {provider}:{planner} (planning)."
+            )
+            changed = True
+    return _services() if changed else services
+
+
+def _pick(count: int, question: str, default: int = 1) -> int:
+    while True:
+        raw = typer.prompt(question, default=str(default))
+        if raw.strip().isdigit() and 1 <= int(raw) <= count:
+            return int(raw)
+        console.print(f"  Type a number from 1 to {count}.")
+
+
+def _show_reply(reply: ChatReply) -> list[ChatOption]:
+    style = "red" if reply.kind == "error" else "green"
+    console.print(f"[bold {style}]sentinel>[/]")
+    if reply.kind == "answer":
+        console.print(Markdown(reply.text))
+    else:
+        console.print(reply.text, markup=False, highlight=False)
+    for i, o in enumerate(reply.options, 1):
+        star = " [yellow]★ recommended[/]" if o.recommended else ""
+        console.print(f"  [bold cyan]{i})[/] {o.label}{star}", highlight=False)
+    if reply.options:
+        console.print("  [dim]Type a number, or type your own idea.[/]")
+    return reply.options
+
+
+_PICKS = re.compile(r"^\d+(?:\s*(?:,|;|&|\+|then|and|\s)\s*\d+)*$", re.IGNORECASE)
+
+
+def _picks(text: str, count: int) -> list[int]:
+    """Option numbers typed as "2", "2 then 1", "1, 3" or "2 and 1", in order. Empty
+    when the text is something else or a number is not on the list."""
+    if not _PICKS.match(text.strip()):
+        return []
+    numbers = [int(n) for n in re.findall(r"\d+", text)]
+    return numbers if all(1 <= n <= count for n in numbers) else []
+
+
+def _ask_line(label: str, *, secret: bool = False) -> str:
+    """One answer typed here. A password shows a * for each character typed, so you can
+    see it is being taken, but never the characters themselves."""
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        return pt_prompt(f"{label}: ", is_password=secret)
+    return typer.prompt(label, hide_input=secret)
+
+
+def _login(services: Services, project: str, *, forget: bool) -> None:
+    """Ask for a test login here, so the password never goes through the chat."""
+    if not project:
+        console.print("Paste the site's URL first, then type /login.")
+        return
+    if forget:
+        done = services.chat.forget_login(project)
+        console.print("Saved login removed." if done else "No saved login for this site.")
+        return
+    console.print(
+        f"[dim]Test account for {project}. It is kept in your OS keyring and only typed "
+        "into the site's login form.[/]"
+    )
+    try:
+        username = _ask_line("User name (email or mobile number)").strip()
+        password = _ask_line("Password (shown as *)", secret=True)
+        services.chat.save_login(project, username, password)
+    except (typer.Abort, EOFError, KeyboardInterrupt):
+        console.print("\nNot saved.")
+        return
+    except SentinelError as exc:
+        console.print(f"[red]{exc}[/]")
+        return
+    console.print(f"[green]Login saved.[/] {services.chat.login_line(project)}")
+    console.print(f"[dim]Password: {'*' * len(password)} ({len(password)} characters)[/]")
+    console.print("Ask me to log in and test, e.g. 'log in and explore'.")
+
+
+def _chat_loop(
+    project: str, *, resume: bool, allow: list[Permission], headed: bool, start: bool
+) -> None:
+    services = _services(headless=False if headed else None)
+    if start:
+        _home_screen(services)
+        services = _setup(services)
+        if headed:
+            services = _services(headless=False)
+    try:
+        session = services.chat.start(project, resume=resume)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    if not start:
+        console.print(Panel(GUIDE, title=f"Sentinel chat · {session.project}", expand=False))
+        console.print(_skills_panel())
+    for m in session.history[-6:]:
+        who = "[bold cyan]you[/]" if m.role == "user" else "[bold green]sentinel[/]"
+        console.print(f"[dim]{who}: {m.text[:200]}[/]")
+    approvals = ConsoleApprovalPort(console)
+    sink = ConsoleProgressSink(console)
+    options = _show_reply(services.chat.welcome(session))
+    typing = _prompt_session()
+    if typing is not None:
+        console.print("[dim]Tip: type / to see the skills, /a for those starting with a.[/]")
+    try:
+        while True:
+            where = f" ({session.project})" if session.project else ""
+            try:
+                console.print()
+                text = _read_line(f"you{where}", typing).strip()
+            except (EOFError, KeyboardInterrupt):
+                console.print("\nBye.")
+                return
+            if not text:
+                continue
+            picks = _picks(text, len(options))
+            commands = [options[n - 1].command for n in picks] if picks else [text]
+            for n in picks:
+                console.print(f"[dim]-> {options[n - 1].label}[/]")
+            for command in commands:
+                if command.lower() in ("/login", "/logout"):
+                    _login(services, session.project, forget=command.lower() == "/logout")
+                    continue
+                try:
+                    reply = _background(
+                        lambda cancel, text=command: services.chat.turn(
+                            session, text, approvals=approvals, sink=sink, grants=allow,
+                            cancel=cancel,
+                        )
+                    )  # fmt: skip
+                except typer.Exit:  # the error is printed; the chat goes on
+                    console.print(
+                        "[yellow]That stopped early. You are still in the chat: "
+                        "/auto resume continues an autonomous run.[/]"
+                    )
+                    break
+                if reply.kind == "exit":
+                    console.print(reply.text)
+                    return
+                options = _show_reply(reply)
+    finally:
+        services.chat.stop_demo()
+
+
+@app.callback(invoke_without_command=True)
+def start(
+    ctx: typer.Context,
+    project: Annotated[str, typer.Option("--project", "-p", help="Open this project.")] = "",
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+    no_update: Annotated[
+        bool, typer.Option("--no-update", help="Skip the update check (launcher only).")
+    ] = False,
+) -> None:
+    """Sentinel: a local, terminal-first QA agent. Run with no command to start the chat."""
+    if ctx.invoked_subcommand is None:
+        _chat_loop(project, resume=False, allow=allow or [], headed=headed, start=True)
+
+
+@app.command("auto")
+def auto_run(
+    project: ProjectOpt,
+    features: Annotated[str, typer.Argument(help="What to test, e.g. 'login, PIM, leave'.")] = "",
+    resume: Annotated[bool, typer.Option(help="Continue the last stopped job.")] = False,
+    every: Annotated[
+        int, typer.Option(min=0, help="Then rerun the cases every N minutes until stopped.")
+    ] = 0,
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+) -> None:
+    """Hands-off QA: learn, design, run, re-check and save each feature. Esc stops it."""
+    services = _services(headless=False if headed else None)
+    sink = ConsoleProgressSink(console)
+    if resume:
+        job = _background(
+            lambda cancel: services.auto.resume(
+                project, sink=sink, cancel=cancel, grants=allow or []
+            )
+        )
+    else:
+        job = _background(
+            lambda cancel: services.auto.start(
+                project, features, sink=sink, cancel=cancel, grants=allow or [],
+                every_minutes=every,
+            )
+        )  # fmt: skip
+    console.print(auto_summary(job))
+    if job.status.value != "done":
+        console.print(f"Continue with: sentinel auto --resume -p {project}")
+
+
+@app.command()
+def chat(
+    project: Annotated[str, typer.Option("--project", "-p", help="Project name.")] = "",
+    resume: Annotated[bool, typer.Option(help="Continue the last chat.")] = False,
+    allow: AllowOpt = None,
+    headed: HeadedOpt = False,
+) -> None:
+    """Chat with Sentinel. Ask questions, paste a site URL, or ask it to test something."""
+    _chat_loop(project, resume=resume, allow=allow or [], headed=headed, start=False)

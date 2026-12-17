@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sentinel QA run · {{ q.project }} · {{ q.batch }}</title>
+<style>
+{% include '_style.css.j2' %}
+  .state { display:inline-block; font-size:12px; font-weight:600; border-radius:4px; padding:1px 8px; }
+  .rc-reproduced { background:#fde8e8; color:var(--bad-text); }
+  .rc-not-reproduced { background:#e3f6e6; color:var(--ok-text); }
+  .rc-could-not-replay { background:#fff4d6; color:var(--warn-text); }
+  .grid3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:14px; }
+  .steps { margin:0; padding-left:18px; }
+  @media (max-width:900px) { .grid3 { grid-template-columns:1fr; } }
+  @media print { .grid3 { grid-template-columns:1fr 1fr 1fr; } }
+</style>
+</head>
+<body>
+{% set c = q.counts %}
+<header class="hero">
+  <div class="wrap">
+    <div class="brand">Sentinel · QA run</div>
+    <h1>{{ q.project }}: {{ q.rows | length }} test case{{ '' if q.rows | length == 1 else 's' }}</h1>
+    <div>
+      {% set bad = c.failed + c.blocked + c.error %}
+      <span class="pill pill-{{ 'ok' if q.rows and not bad else 'bad' }}">{{ '✔' if q.rows and not bad else '✖' }} {{ q.verdict }}</span>
+      <span class="meta">Run <b>{{ q.batch }}</b> · generated {{ q.generated_at[:16].replace('T',' ') }} UTC</span>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="kpis">
+    <div class="kpi"><div class="v">{{ '%.0f' % (q.pass_rate * 100) }}%</div><div class="l">pass rate (passed / executed)</div></div>
+    <div class="kpi"><div class="v" style="color:var(--ok-text)">{{ c.passed }}</div><div class="l">passed</div></div>
+    <div class="kpi{{ ' alert' if c.failed else '' }}"><div class="v">{{ c.failed }}</div><div class="l">failed</div></div>
+    <div class="kpi"><div class="v">{{ c.blocked + c.error }}</div><div class="l">blocked or errored</div></div>
+    <div class="kpi{{ ' alert' if q.rechecks['reproduced'] else '' }}"><div class="v">{{ q.rechecks['reproduced'] }}</div><div class="l">failures confirmed by re-check</div></div>
+  </div>
+
+  <section class="grid3">
+    <div class="card chart">
+      <h3>Results</h3>
+      <div class="sub">Share of {{ q.rows | length }} cases</div>
+      <div class="stack">{% for b in q.bars if b.value %}<span style="flex:{{ b.value }};background:{{ b.color }}" title="{{ b.status }}: {{ b.value }}"></span>{% endfor %}</div>
+      <div class="legend">
+        {% for b in q.bars %}<div><span class="sw" style="background:{{ b.color }}"></span><span style="text-transform:capitalize">{{ b.status }}</span><b>{{ b.value }} <span class="muted small">({{ '%.0f' % (b.share * 100) }}%)</span></b></div>{% endfor %}
+      </div>
+    </div>
+    <div class="card chart">
+      <h3>Results by priority</h3>
+      <div class="sub">Cases per priority and result</div>
+      <table>
+        <thead><tr><th>Priority</th><th>Passed</th><th>Failed</th><th>Blocked</th><th>Error</th></tr></thead>
+        <tbody>
+        {% for p, row in q.by_priority.items() %}
+        <tr><td style="text-transform:capitalize">{{ p }}</td>
+          <td class="num">{{ row.passed }}</td><td class="num {{ 'res-problem' if row.failed else '' }}">{{ row.failed }}</td>
+          <td class="num">{{ row.blocked }}</td><td class="num">{{ row.error }}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="card chart">
+      <h3>Re-check of failures</h3>
+      <div class="sub">Failed cases replayed without the model</div>
+      <div class="legend">
+        <div><span class="sw" style="background:#dc3c3d"></span><span>Reproduced (verified)</span><b>{{ q.rechecks['reproduced'] }}</b></div>
+        <div><span class="sw" style="background:#0aac23"></span><span>Not reproduced (flaky?)</span><b>{{ q.rechecks['not reproduced'] }}</b></div>
+        <div><span class="sw" style="background:#fbb315"></span><span>Could not replay</span><b>{{ q.rechecks['could not replay'] }}</b></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Test cases <span class="count">({{ q.rows | length }})</span></h2>
+    <table>
+      <thead><tr><th>Case</th><th>Priority</th><th>Title and steps</th><th>Expected</th><th>Result</th><th>Actual</th><th>Re-check</th></tr></thead>
+      <tbody>
+      {% for r in q.rows %}{% set s = r.run.status.value %}
+      <tr>
+        <td><b>{{ r.case.id }}</b><div class="muted small">{{ r.case.area }}</div></td>
+        <td><span class="sev sev-{{ 'high' if r.case.priority.value == 'high' else ('medium' if r.case.priority.value == 'medium' else 'low') }}">{{ r.case.priority.value }}</span></td>
+        <td><a href="../{{ r.run.task_id }}/index.html">{{ r.case.title }}</a>
+          <details><summary>{{ r.case.steps | length }} steps</summary><ol class="steps">{% for st in r.case.steps %}<li>{{ st }}</li>{% endfor %}</ol>{% if r.case.data %}<div class="muted small">Data: {{ r.case.data }}</div>{% endif %}</details></td>
+        <td class="small">{{ r.case.expected }}</td>
+        <td><span class="res res-{{ {'passed':'ok','failed':'problem','blocked':'denied','error':'denied'}[s] }}">{{ {'passed':'✔ passed','failed':'✖ failed','blocked':'! blocked','error':'! error'}[s] }}</span></td>
+        <td class="small">{{ r.run.actual }}{% for f in r.findings %}<div><span class="sev sev-{{ f.severity.value }}">{{ f.severity.value }}</span> <span class="status status-{{ f.status.value }}">{{ f.status.value }}</span> {{ f.id }}</div>{% endfor %}</td>
+        <td>{% if r.run.recheck.value %}<span class="state rc-{{ r.run.recheck.value.replace(' ','-') }}">{{ r.run.recheck.value }}</span>{% if r.run.recheck_task %}<div class="small"><a href="../{{ r.run.recheck_task }}/index.html">replay</a></div>{% endif %}{% else %}<span class="muted">-</span>{% endif %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <p class="muted small" style="margin-bottom:0">Each case links to its own run report with steps, screenshots and evidence. A failure that the replay reproduced is marked verified by a deterministic re-check; anything else stays unverified until a person reviews it.</p>
+  </section>
+
+  <footer>Built from stored case, run and finding records. Excel: <a href="cases.xlsx">cases.xlsx</a></footer>
+</main>
+</body>
+</html>

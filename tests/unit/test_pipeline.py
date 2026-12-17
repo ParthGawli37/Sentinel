@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from pydantic import BaseModel
 
 from sentinel.adapters.api.http import HttpAdapter
@@ -125,7 +126,8 @@ def test_adapter_failure_is_recorded(tmp_path: Path, http: HttpAdapter) -> None:
 def test_observation_truncated_and_redacted(tmp_path: Path, http: HttpAdapter) -> None:
     pipe, *_ = _pipeline(tmp_path, http, EnvClass.LOCAL)
     obs = pipe.invoke("big", {"n": 1}, CTX)
-    assert obs.text.endswith("stored as evidence]") and len(obs.text) < 4200
+    assert "stored as evidence]" in obs.text and "SECRET" not in obs.text
+    assert len(obs.text) < 4200 and "\nEvidence: ev_" in obs.text
 
 
 def test_registry_rejects_duplicates(http: HttpAdapter) -> None:
@@ -136,3 +138,76 @@ def test_registry_rejects_duplicates(http: HttpAdapter) -> None:
         assert "already registered" in str(exc)
     assert reg.names() == ["finish"]
     assert reg.schemas()[0].parameters["properties"]["passed"]
+
+
+def test_browser_login_is_offered_only_with_a_saved_login(tmp_path: Path) -> None:
+    from sentinel.adapters.browser import BrowserSession
+    from sentinel.adapters.browser.playwright_adapter import _navigating
+    from sentinel.tools import ScreenTracker
+    from sentinel.tools.browser import browser_tools
+    from sentinel.workspace.knowledge import KnowledgeStore
+    from sentinel.workspace.logins import SiteLogin
+
+    session = BrowserSession()  # not started: building the tools opens no browser
+    knowledge = KnowledgeStore(Database(tmp_path / "k.db"))
+
+    def names(login: object) -> list[str]:
+        specs = browser_tools(session, knowledge, ScreenTracker(), login=login)  # type: ignore[arg-type]
+        return [s.name for s in specs]
+
+    assert "browser_login" not in names(None)
+    assert "browser_login" not in names(lambda: None)
+    assert "browser_login" in names(lambda: SiteLogin(username="u", password="p"))  # noqa: S106
+    assert _navigating(Exception("Execution context was destroyed, most likely navigation"))
+    assert not _navigating(Exception("Timeout 10000ms exceeded"))
+
+
+def test_tool_arguments_sent_as_one_string_are_accepted() -> None:
+    from sentinel.tools.common import FindingArgs, WorkflowArgs
+
+    f = FindingArgs.model_validate(
+        {
+            "title": "t",
+            "severity": "high",
+            "description": "d",
+            "expected": "e",
+            "actual": "a",
+            "evidence_ids": '["ev_0bf392b41a04", ev_3fa2981182a5]',
+        }
+    )
+    assert f.evidence_ids == ["ev_0bf392b41a04", "ev_3fa2981182a5"]
+    w = WorkflowArgs.model_validate(
+        {"module": "PIM", "steps": "1. Open PIM\n2. Search", "tabs": "List, Add", "fields": '["A"]'}
+    )
+    assert w.steps == ["Open PIM", "Search"] and w.tabs == ["List", "Add"] and w.fields == ["A"]
+    assert WorkflowArgs.model_validate({"module": "X", "actions": "[broken"}).actions == ["[broken"]
+
+
+def test_runs_follow_the_saved_browser_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sentinel.adapters.browser import playwright_adapter
+    from sentinel.services import ProjectService, build_services
+    from sentinel.workspace import ProjectStore
+    from sentinel.workspace.keys import MemoryKeyStore
+    from sentinel.workspace.settings import SettingsStore
+
+    made: list[bool] = []
+    real = playwright_adapter.BrowserSession.__init__
+
+    def spy(self: object, **kw: object) -> None:
+        made.append(bool(kw.get("headless", True)))
+        real(self, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(playwright_adapter.BrowserSession, "__init__", spy)
+    ProjectService(tmp_path).create("shop", url="https://shop.test")
+    services = build_services(tmp_path, {}, keys=MemoryKeyStore())
+    project = ProjectStore(tmp_path).open("shop")
+    try:
+        services.tasks._tools(project)  # type: ignore[attr-defined]
+        services.chat.show_browser(True)
+        assert SettingsStore(tmp_path).load().show_browser
+        services.tasks._tools(project)  # type: ignore[attr-defined]
+    finally:
+        project.close()
+    assert made == [True, False]  # hidden, then shown live without a restart
