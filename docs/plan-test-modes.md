@@ -87,6 +87,26 @@ Steps run in order, switching sessions. Evidence and reports show the role on ev
 step. Design mode writes multi-role cases when a workflow needs two people (approve,
 chat, assign, share), and role-permission cases ("employee cannot open Admin").
 
+**Apps where modules change by role** (Parth's app, 17 Dec: 12 roles, chosen from a
+role dropdown: Accounts, Admin, Company Manager, Developer, Facility Manager,
+GateKeeper, Managing Committee, Society Manager, Society Member, Society
+Redevelopment, Super Admin, Tenant; some roles use only the mobile app):
+
+- A saved login can carry the role to pick at sign-in: `/login "Society Manager"`
+  asks for user name, password (hidden) and which role to choose in the dropdown.
+  The role is a name, not a secret. One account with several roles = several saved
+  logins with the same user name.
+- Each role says where it lives: `web`, `mobile` or both (`/login GateKeeper --mobile`).
+- `/explore` maps the menu **per role**: one navigation map and workflow list for each
+  role, so Sentinel knows what Society Manager sees vs Tenant.
+- **Role access matrix**: after exploring, a sheet of module × role (sees / does not
+  see / sees but read-only), added to the Excel workbook and `/roles` in chat.
+- Design writes **role cases** from the matrix: "Tenant cannot open Accounts" (also by
+  typing the page URL directly), "GateKeeper sees only Visitors on mobile". These are
+  negative cases and need no test data.
+- `regression --roles all` runs the same suite once per role that has the module and
+  shows results per role. A change in the matrix since the last run is a finding.
+
 **Not in scope:** many users firing at the same instant (load testing). That is a
 different tool; can be planned later if needed.
 
@@ -132,5 +152,5 @@ fixture app, fake ADB for Android); all gates as usual.
 ## Open questions
 
 1. Order OK (A+B, then D, then E, then C)?
-2. Role names you use on TickBoxes (e.g. admin, staff, client)? Only names, not passwords.
+2. Which of the 12 roles are mobile-only, and which use both web and mobile?
 3. Two phones at once needed now, or is one phone + web enough for the first build?
