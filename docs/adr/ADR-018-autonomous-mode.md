@@ -26,7 +26,8 @@ other things: no prompts, restarts after trouble, and it stops only when done or
 - It stops when every feature is done (Parth's answer 1: stop, do not loop by itself),
   when a person presses Ctrl+C, or when nothing can go on (a configuration error such as
   a missing model key). `/auto resume` or `sentinel auto --resume` continues; a try cut
-  short by Ctrl+C is not counted.
+  short by Ctrl+C is not counted. (End states PARTIAL/FAILED, resume of blocked stages and
+  interrupted runs: see ADR-022.)
 - `--every N` (asked for explicitly) reruns the job's cases every N minutes until stopped
   and records only what changed (new failures, fixed cases).
 

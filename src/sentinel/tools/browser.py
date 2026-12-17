@@ -99,7 +99,13 @@ def browser_tools(
         hosts = {urlsplit(c.split(" ", 2)[-1]).hostname or "" for c in state.api_calls}
         knowledge.record_api_hosts(state.url, sorted(h for h in hosts if h))
         shot = session.screenshot()
-        problems = bool(state.console_errors) or (state.status or 200) >= 400
+        # Page health (ADR-022): script errors, a failed page load, or a vital request
+        # (document, script, API call) that got a 5xx or no answer at all.
+        problems = (
+            bool(state.console_errors)
+            or (state.status or 200) >= 400
+            or bool(state.broken_requests)
+        )
         summary = state.summary()
         if session.reopened:
             session.reopened = False

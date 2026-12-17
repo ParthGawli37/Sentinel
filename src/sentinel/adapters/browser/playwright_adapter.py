@@ -11,6 +11,7 @@ import contextlib
 import sys
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 from playwright.sync_api import (
     Browser,
@@ -19,6 +20,7 @@ from playwright.sync_api import (
     Dialog,
     Page,
     Playwright,
+    Request,
     Response,
     sync_playwright,
 )
@@ -136,10 +138,56 @@ class PageLoadError(Exception):
     """An address did not load (an HTTP error with no page, or a network error)."""
 
 
+# Analytics, ads, tag and monitoring hosts: a failure there (often an ad blocker or a
+# test network) says nothing about the app under test.
+NOISE_HOSTS = (
+    "google-analytics.com",
+    "googletagmanager.com",
+    "googleadservices.com",
+    "googlesyndication.com",
+    "doubleclick.net",
+    "connect.facebook.net",
+    "hotjar.com",
+    "hotjar.io",
+    "clarity.ms",
+    "segment.com",
+    "segment.io",
+    "mixpanel.com",
+    "amplitude.com",
+    "nr-data.net",
+    "browser-intake-datadoghq.com",
+    "sentry.io",
+    "fullstory.com",
+    "intercom.io",
+)
+# Requests the page cannot work without; a 5xx or a network failure on these is a
+# problem. Images, fonts and styles are only reported.
+VITAL_TYPES = ("document", "script", "xhr", "fetch")
+
+
 def is_noise(url: str) -> bool:
-    """Requests whose failure says nothing about the app (browsers ask for these)."""
+    """Requests whose failure says nothing about the app (browsers ask for these, or they
+    go to analytics, ads or monitoring services)."""
     path = url.split("?", 1)[0].lower()
-    return path.endswith("/favicon.ico") or path.endswith("/apple-touch-icon.png")
+    if path.endswith("/favicon.ico") or path.endswith("/apple-touch-icon.png"):
+        return True
+    host = urlsplit(url).hostname or ""
+    return any(host == h or host.endswith("." + h) for h in NOISE_HOSTS)
+
+
+def breaks_page(url: str, resource_type: str, status: int | None, failure: str = "") -> bool:
+    """True when a failed request means the app itself is broken (ADR-022).
+
+    Network failures and 5xx answers on documents, scripts and API calls count. A 4xx on
+    an API call does not: negative tests expect 400/401/422 answers, so those are shown
+    to the model but do not fail the step. Requests the browser itself abandons
+    (``net::ERR_ABORTED``, e.g. when a new page opens) and noise hosts never count.
+    """
+    if is_noise(url) or resource_type not in VITAL_TYPES:
+        return False
+    if failure:
+        return "ERR_ABORTED" not in failure
+    return status is not None and status >= 500
 
 
 def is_browser_notice(text: str) -> bool:
@@ -155,6 +203,7 @@ class PageState(BaseModel):
     elements: list[Element] = Field(default_factory=list[Element])
     console_errors: list[str] = Field(default_factory=list[str])
     failed_requests: list[str] = Field(default_factory=list[str])
+    broken_requests: list[str] = Field(default_factory=list[str])  # breaks_page() ones
     api_calls: list[str] = Field(default_factory=list[str])  # the page's fetch/XHR calls
     dialogs: list[str] = Field(default_factory=list[str])
     action: str = ""
@@ -244,6 +293,7 @@ class BrowserSession:
         self._page: Page | None = None
         self._console: list[str] = []
         self._failed: list[str] = []
+        self._broken: list[str] = []
         self._api: list[str] = []
         self._dialogs: list[str] = []
         self.dialog_action = "accept"
@@ -294,6 +344,7 @@ class BrowserSession:
         page.on("console", self._on_console)
         page.on("pageerror", lambda e: self._console.append(str(e)))
         page.on("response", self._on_response)
+        page.on("requestfailed", self._on_request_failed)
         page.on("dialog", self._on_dialog)
         return page
 
@@ -306,11 +357,27 @@ class BrowserSession:
             self._console.append(msg.text)
 
     def _on_response(self, resp: Response) -> None:
+        kind = ""
+        with contextlib.suppress(PlaywrightError):
+            kind = resp.request.resource_type
         if resp.status >= 400 and not is_noise(resp.url):
             self._failed.append(f"{resp.status} {resp.url}")
+            if breaks_page(resp.url, kind, resp.status):
+                self._broken.append(f"{resp.status} {resp.url}")
         with contextlib.suppress(PlaywrightError):
             if resp.request.resource_type in ("xhr", "fetch") and len(self._api) < 40:
                 self._api.append(f"{resp.request.method} {resp.status} {resp.url[:160]}")
+
+    def _on_request_failed(self, request: Request) -> None:
+        """No answer at all: connection refused, DNS, CORS, timeout."""
+        with contextlib.suppress(PlaywrightError):
+            failure = request.failure or "failed"
+            url, kind = request.url, request.resource_type
+            if is_noise(url) or "ERR_ABORTED" in failure:
+                return
+            self._failed.append(f"{failure} {url}")
+            if breaks_page(url, kind, None, failure):
+                self._broken.append(f"{failure} {url}")
 
     def _on_dialog(self, dialog: Dialog) -> None:
         self._dialogs.append(f"{dialog.type}: '{dialog.message}' ({self.dialog_action}ed)")
@@ -333,12 +400,14 @@ class BrowserSession:
             elements=[Element.model_validate(e) for e in raw],
             console_errors=list(self._console),
             failed_requests=list(self._failed),
+            broken_requests=list(self._broken),
             api_calls=list(self._api),
             dialogs=list(self._dialogs),
             action=action,
         )
         self._console.clear()
         self._failed.clear()
+        self._broken.clear()
         self._api.clear()
         self._dialogs.clear()
         self._last = state

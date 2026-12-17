@@ -155,7 +155,7 @@ def test_failed_stage_is_retried_then_blocked_and_the_job_moves_on(shop: Path) -
     qa = _Qa({"design:login": [trouble, trouble], "design:cart": [trouble] * 3})
     job = _auto(shop, qa).start("shop", "login, cart, orders", sink=RecordingProgressSink())
 
-    assert job.status is JobStatus.DONE
+    assert job.status is JobStatus.PARTIAL and job.reason == "blocked: cart"
     assert job.stage("login", "design").tries == 3
     assert job.stage("login", "run").status is StageStatus.DONE
     cart = job.stage("cart", "design")
@@ -212,3 +212,116 @@ def test_every_repeats_and_reports_only_changes(shop: Path) -> None:
     assert second.fixed == [] and second.new_failures == []
     assert "Repeats: 2. Last: 1 passed, 1 failed" in summary(job)
     assert [e.kind for e in sink.events].count("auto.round") == 2
+
+
+class _BadLearner(_Tasks):
+    """Learning runs that document nothing and end with the given result."""
+
+    def __init__(self, home: Path, passed: bool | None, status: TaskStatus) -> None:
+        super().__init__(home)
+        self.passed, self.status = passed, status
+
+    def run(self, project_name: str, instruction: str, **_: Any) -> TaskResult:
+        self.learned.append(instruction)
+        return TaskResult(
+            task_id="t", status=self.status, summary="no luck", passed=self.passed, steps=3
+        )
+
+
+@pytest.mark.parametrize(
+    ("passed", "status", "note"),
+    [
+        (False, TaskStatus.DONE, "failed: no luck"),  # finish(passed=false)
+        (None, TaskStatus.FAILED, "incomplete: no luck"),  # ran out of steps
+    ],
+)
+def test_failed_or_incomplete_learning_is_not_success(
+    shop: Path, passed: bool | None, status: TaskStatus, note: str
+) -> None:
+    tasks = _BadLearner(shop, passed, status)
+    job = _auto(shop, _Qa(), tasks).start("shop", "PIM", sink=RecordingProgressSink())
+
+    learn = job.stage("PIM", "learn")
+    assert learn.status is StageStatus.BLOCKED and learn.tries == 3 and learn.note == note
+    assert len(tasks.learned) == 3
+    # learning is optional: the feature is still designed, run and saved
+    assert job.stage("PIM", "save").status is StageStatus.DONE
+    assert job.status is JobStatus.DONE
+    assert "- PIM: 2 passed, 0 failed; blocked at learn" in summary(job)
+
+
+def test_every_feature_blocked_means_failed(shop: Path) -> None:
+    trouble = ProviderError("model timed out")
+    qa = _Qa({"design:login": [trouble] * 3, "design:cart": [trouble] * 3})
+    job = _auto(shop, qa).start("shop", "login, cart", sink=RecordingProgressSink())
+    assert job.status is JobStatus.FAILED and job.reason == "every feature is blocked"
+
+
+def test_resume_a_partial_job_retries_only_the_blocked_feature(shop: Path) -> None:
+    trouble = ProviderError("model timed out")
+    qa = _Qa({"design:cart": [trouble] * 3})
+    auto = _auto(shop, qa)
+    job = auto.start("shop", "login, cart", sink=RecordingProgressSink())
+    assert job.status is JobStatus.PARTIAL and qa.runs == 1
+
+    job = auto.resume("shop", sink=RecordingProgressSink())
+    assert job.status is JobStatus.DONE
+    assert job.stage("cart", "design").tries == 1
+    assert qa.runs == 2  # login was not run again
+
+
+class _CutQa(_Qa):
+    """The person stops the job in the middle of a stage."""
+
+    def __init__(self, cancel: CancellationToken, where: str) -> None:
+        super().__init__()
+        self.stop, self.where = cancel, where
+
+    def design(self, project_name: str, area: str, **kw: Any) -> DesignResult:
+        result = super().design(project_name, area, **kw)
+        if self.where == "design":
+            self.where = ""
+            self.stop.cancel("stopped in test")
+            return result.model_copy(
+                update={"status": TaskStatus.CANCELLED, "cases": result.cases[:1]}
+            )
+        return result
+
+    def run(self, project_name: str, *, case_ids: list[str], **kw: Any) -> QaRunResult:
+        result = super().run(project_name, case_ids=case_ids, **kw)
+        if self.where == "run":
+            self.where = ""
+            self.stop.cancel("stopped in test")
+            return result.model_copy(update={"runs": result.runs[:1]})  # 1 of 2 cases ran
+        return result
+
+
+def test_a_run_cut_off_halfway_is_not_saved_as_done(shop: Path) -> None:
+    cancel = CancellationToken()
+    qa = _CutQa(cancel, "run")
+    auto = _auto(shop, qa)
+    job = auto.start("shop", "login", sink=RecordingProgressSink(), cancel=cancel)
+
+    run = job.stage("login", "run")
+    assert job.status is JobStatus.STOPPED
+    assert run.status is StageStatus.PENDING and run.tries == 0
+    assert run.note == "interrupted after 1 of 2 case(s)"
+
+    job = auto.resume("shop", sink=RecordingProgressSink())
+    assert job.status is JobStatus.DONE and qa.runs == 2  # the run was done again
+    assert job.stage("login", "run").passed == 2
+
+
+def test_a_design_cut_off_halfway_keeps_its_cases_and_designs_again(shop: Path) -> None:
+    cancel = CancellationToken()
+    qa = _CutQa(cancel, "design")
+    auto = _auto(shop, qa)
+    job = auto.start("shop", "login", sink=RecordingProgressSink(), cancel=cancel)
+
+    design = job.stage("login", "design")
+    assert job.status is JobStatus.STOPPED and design.status is StageStatus.PENDING
+    assert design.cases == ["TC-01"] and qa.runs == 0
+
+    job = auto.resume("shop", sink=RecordingProgressSink())
+    assert job.status is JobStatus.DONE
+    assert job.stage("login", "design").cases == ["TC-01", "TC-03", "TC-04"]
