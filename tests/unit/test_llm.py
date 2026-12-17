@@ -245,7 +245,11 @@ class _Streams:
     """Starts streaming at once, but takes a while to finish (a big model thinking)."""
 
     def complete_streaming(
-        self, messages: list[Message], tools: list[ToolSchema], on_first: object
+        self,
+        messages: list[Message],
+        tools: list[ToolSchema],
+        on_first: object,
+        stop: object = None,
     ) -> object:
         import time
 
@@ -295,7 +299,11 @@ class _LateStream:
         self.start, self.finish, self.text = start, finish, text
 
     def complete_streaming(
-        self, messages: list[Message], tools: list[ToolSchema], on_first: object
+        self,
+        messages: list[Message],
+        tools: list[ToolSchema],
+        on_first: object,
+        stop: object = None,
     ) -> object:
         import time
 
@@ -387,3 +395,164 @@ def test_exam_partial_credit() -> None:
     half = run_exam("fake:m", FakeLLM([*["x"] * 5, "1. only step", '{"type": "other"}']))
     assert half.answers["write a plan"] == 0.5
     assert half.answers["answer in the chat format"] == 0.3
+
+
+# -- ADR-023: stop unused requests, count every token ----------------------------------
+
+
+def _sse(*chunks: dict[str, object]) -> bytes:
+    return b"".join(b"data: " + json.dumps(c).encode() + b"\n\n" for c in chunks) + (
+        b"data: [DONE]\n\n"
+    )
+
+
+def _chunk(content: str | None = None, usage: dict[str, int] | None = None) -> dict[str, object]:
+    choices = [] if content is None else [{"index": 0, "delta": {"content": content}}]
+    out: dict[str, object] = {
+        "id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
+        "choices": choices,
+    }  # fmt: skip
+    if usage is not None:
+        out["usage"] = usage
+    return out
+
+
+def _stream_response(body: bytes) -> httpx2.Response:
+    return httpx2.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+
+def test_streamed_answers_ask_for_and_report_token_usage() -> None:
+    seen: list[dict[str, object]] = []
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        seen.append(json.loads(req.content))
+        usage = {"prompt_tokens": 30, "completion_tokens": 4, "total_tokens": 34}
+        return _stream_response(_sse(_chunk("hel"), _chunk("lo"), _chunk(usage=usage)))
+
+    out = _client(handler).complete_streaming(
+        [Message(role="user", content="hi")], [], lambda: None
+    )
+    assert out.message.content == "hello"
+    assert seen[0]["stream_options"] == {"include_usage": True}
+    assert (out.usage.input_tokens, out.usage.output_tokens, out.usage.estimated) == (30, 4, False)
+
+
+def test_a_provider_that_refuses_stream_options_is_asked_again_without_it() -> None:
+    seen: list[dict[str, object]] = []
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        body = json.loads(req.content)
+        seen.append(body)
+        if "stream_options" in body:
+            return httpx2.Response(400, json={"error": {"message": "unknown field stream_options"}})
+        return _stream_response(_sse(_chunk("x" * 40)))
+
+    client = _client(handler)
+    out = client.complete_streaming([Message(role="user", content="hi")], [], lambda: None)
+    assert out.usage.estimated and out.usage.output_tokens == 10
+    client.complete_streaming([Message(role="user", content="hi")], [], lambda: None)
+    assert ["stream_options" in s for s in seen] == [True, False, False]  # not asked again
+
+
+def test_a_stopped_stream_ends_with_its_estimated_cost() -> None:
+    from sentinel.llm.client import AbandonedError, StopSignal
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        return _stream_response(_sse(_chunk("a" * 8), _chunk("b" * 400)))
+
+    stop = StopSignal()
+    with pytest.raises(AbandonedError) as err:
+        _client(handler).complete_streaming(
+            [Message(role="user", content="x" * 40)], [], stop.set, stop
+        )
+    usage = err.value.usage
+    assert usage.estimated and usage.input_tokens == 10 and usage.output_tokens == 2
+
+
+class _HangsUntilStopped:
+    """Never starts answering; ends only when the router stops it."""
+
+    def __init__(self) -> None:
+        self.stopped = False
+
+    def complete_streaming(
+        self, messages: list[Message], tools: list[ToolSchema], on_first: object, stop: object
+    ) -> object:
+        import time
+
+        from sentinel.llm.client import AbandonedError, StopSignal
+        from sentinel.llm.types import Usage
+
+        assert isinstance(stop, StopSignal)
+        for _ in range(200):
+            if stop.is_set():
+                self.stopped = True
+                raise AbandonedError("nim:slow", Usage(input_tokens=50, estimated=True))
+            time.sleep(0.01)
+        raise AssertionError("never stopped")
+
+
+class _Paid:
+    """Answers with the given token usage after ``delay`` seconds (cannot be stopped)."""
+
+    def __init__(self, text: str, tokens: int, delay: float = 0.0) -> None:
+        self.text, self.tokens, self.delay = text, tokens, delay
+
+    def complete(self, messages: list[Message], tools: list[ToolSchema]) -> object:
+        import time
+
+        from sentinel.llm.types import Usage
+
+        time.sleep(self.delay)
+        out = FakeLLM([self.text]).complete(messages, tools)
+        return out.model_copy(update={"usage": Usage(input_tokens=self.tokens, output_tokens=1)})
+
+
+def _wait_for(check: object) -> None:
+    import time
+
+    for _ in range(100):
+        if check():  # type: ignore[operator]
+            return
+        time.sleep(0.01)
+
+
+def test_the_losing_request_is_stopped_and_its_tokens_counted_as_wasted() -> None:
+    slow = _HangsUntilStopped()
+    health = RouteHealth()
+    router = Router(
+        [("nim:slow", slow), ("nim:fast", _Paid("fast", 20))],  # type: ignore[list-item]
+        health=health,
+        hedge_after=0.05,
+    )
+    assert router.complete([], []).message.content == "fast"
+    _wait_for(lambda: slow.stopped)
+    assert slow.stopped
+    stats = health.stats
+    _wait_for(lambda: stats.speed("nim:slow").wasted_calls == 1)
+    lost, won = stats.speed("nim:slow"), stats.speed("nim:fast")
+    assert (lost.wasted_calls, lost.wasted_in, lost.tokens_in, lost.estimated) == (1, 50, 50, True)
+    assert (won.tokens_in, won.tokens_out, won.wasted_calls) == (20, 1, 0)
+
+
+def test_an_answer_that_arrives_after_the_race_is_counted_as_wasted() -> None:
+    health = RouteHealth()
+    router = Router(
+        [("nim:late", _Paid("late", 70, delay=0.2)), ("nim:fast", _Paid("fast", 20))],  # type: ignore[list-item]
+        health=health,
+        hedge_after=0.05,
+    )
+    assert router.complete([], []).message.content == "fast"
+    stats = health.stats
+    _wait_for(lambda: stats.speed("nim:late").wasted_calls == 1)
+    assert stats.speed("nim:late").wasted_in == 70
+    assert stats.speed("nim:fast").wasted_calls == 0
+
+
+def test_model_rank_shows_token_use() -> None:
+    from sentinel.services.providers import ModelRank
+
+    m = ModelRank(route="nim:a", roles=[], tokens_in=11000, tokens_out=1300,
+                  wasted_calls=2, wasted_tokens=900, estimated=True)  # fmt: skip
+    assert m.usage_line() == "12.3k tokens (900 wasted on 2 unused answers) ~"
+    assert ModelRank(route="nim:b", roles=[]).usage_line() == ""

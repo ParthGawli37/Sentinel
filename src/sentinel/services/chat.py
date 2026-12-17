@@ -1566,6 +1566,13 @@ class ChatService:
             case "models":
                 routes = self._routes()
                 body = "\n".join(f"{r}: {' -> '.join(c) or '(not set)'}" for r, c in routes.items())
+                used = [
+                    f"  {m.route}: {line}"
+                    for m in (self._providers.rank() if self._providers else [])
+                    if (line := m.usage_line())
+                ]
+                if used:
+                    body += "\nToken use so far:\n" + "\n".join(used)
                 return done(body or "No model routes set.")
             case _:
                 pass

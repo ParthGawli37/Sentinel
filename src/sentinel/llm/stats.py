@@ -29,6 +29,14 @@ class ModelSpeed(BaseModel):
     exam_at: str = ""
     good: int = 0  # answers in real runs that were usable (valid tool calls)
     bad: int = 0  # answers that were not (unknown tool, broken JSON, no tool call)
+    # Token use (ADR-023). "Wasted" = answers paid for but not used: requests stopped
+    # because another model answered first, and finished answers that lost the race.
+    tokens_in: int = 0
+    tokens_out: int = 0
+    wasted_calls: int = 0
+    wasted_in: int = 0
+    wasted_out: int = 0
+    estimated: bool = False  # some counts come from text length, not the provider
 
     def score(self) -> float | None:
         """Skill score 0-100: the skills test, adjusted by how usable its answers in
@@ -103,6 +111,22 @@ class ModelStats:
                 s.good += 1
             else:
                 s.bad += 1
+            self._save()
+
+    def record_usage(
+        self, route: str, input_tokens: int, output_tokens: int, *, wasted: bool,
+        estimated: bool = False,
+    ) -> None:  # fmt: skip
+        """Count the tokens one request used; ``wasted`` when its answer was not used."""
+        with self._lock:
+            s = self._data.setdefault(route, ModelSpeed())
+            s.tokens_in += input_tokens
+            s.tokens_out += output_tokens
+            if wasted:
+                s.wasted_calls += 1
+                s.wasted_in += input_tokens
+                s.wasted_out += output_tokens
+            s.estimated = s.estimated or estimated
             self._save()
 
     def wait_for(self, route: str, default: float) -> float:
