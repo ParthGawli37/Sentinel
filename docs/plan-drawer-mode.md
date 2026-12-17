@@ -42,6 +42,12 @@ drive, picked once with `sentinel drawer data FOLDER`.
 
 ## Real limits
 
+- **Automatic, yes. Seconds, no.** Parth wants it to stay one word (`sentinel`) with
+  setup done in seconds. The drawer is fully automatic, but downloading about 450 MB
+  cannot take seconds. Starts stay fast only if the downloaded parts are kept
+  somewhere: on a USB drive (the USB option), or in a cache on the PC (which is what
+  today's install already is).
+
 - **Slower start.** Every start downloads about 450 MB: about 1 to 3 minutes on a good
   connection, longer on a slow one. Today's start takes seconds.
 - **Internet needed at every start.**
