@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from sentinel.adapters.android.adb import AdbClient, AdbError, ScreenState
 from sentinel.policy.engine import Permission
+from sentinel.policy.risk import assess
 from sentinel.tools.common import ScreenTracker
 from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
 from sentinel.workspace.knowledge import KnowledgeStore
@@ -124,6 +125,14 @@ def android_tools(
     def read(_a: NoArgs, ctx: ToolContext) -> ToolOutput:
         return screen_output(adb.screen(), ctx, "screen")
 
+    def risky(a: TapArgs) -> tuple[Permission, str] | None:
+        """A tap that deletes, pays or sends needs more than Execute (ADR-024)."""
+        try:
+            el = adb.element(a.element)
+        except AdbError:
+            return None  # unknown ID: the tap itself reports it
+        return assess(el.text, el.desc, el.resource_id.rsplit("/", 1)[-1])
+
     def tap(a: TapArgs, ctx: ToolContext) -> ToolOutput:
         adb.tap(a.element)
         return after(ctx, f"tapped {a.element}")
@@ -172,6 +181,7 @@ def android_tools(
             Permission.EXECUTE,
             here,
             tap,
+            risk=risky,
         ),
         ToolSpec(
             "android_type",

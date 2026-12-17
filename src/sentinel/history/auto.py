@@ -24,7 +24,8 @@ class StageStatus(StrEnum):
 
 class JobStatus(StrEnum):
     RUNNING = "running"
-    DONE = "done"
+    DONE = "done"  # every feature went through design, run and save
+    PARTIAL = "partial"  # some features finished, others are blocked; resume retries them
     STOPPED = "stopped"  # stopped by a person; resumable
     FAILED = "failed"  # nothing could go on (e.g. no model key); resumable once fixed
 

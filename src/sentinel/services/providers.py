@@ -32,6 +32,25 @@ class ModelRank(BaseModel):
     p90: float | None = None  # seconds to the first token, slow end
     samples: int = 0
     fail_rate: float = 0.0
+    tokens_in: int = 0  # every request, used or not (ADR-023)
+    tokens_out: int = 0
+    wasted_calls: int = 0  # answers paid for but not used (stopped, or lost the race)
+    wasted_tokens: int = 0
+    estimated: bool = False  # some counts estimated from text length
+
+    def usage_line(self) -> str:
+        """``12.3k tokens (1.2k wasted on 3 unused answers)``, or "" before any use."""
+        total = self.tokens_in + self.tokens_out
+        if not total:
+            return ""
+        line = f"{_k(total)} tokens"
+        if self.wasted_calls:
+            line += f" ({_k(self.wasted_tokens)} wasted on {self.wasted_calls} unused answers)"
+        return line + (" ~" if self.estimated else "")
+
+
+def _k(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
 
 
 class ProviderStatus(BaseModel):
@@ -305,6 +324,11 @@ class ProviderService:
                     p90=speed.percentile(0.9),
                     samples=len(speed.seconds),
                     fail_rate=speed.fail_rate,
+                    tokens_in=speed.tokens_in,
+                    tokens_out=speed.tokens_out,
+                    wasted_calls=speed.wasted_calls,
+                    wasted_tokens=speed.wasted_in + speed.wasted_out,
+                    estimated=speed.estimated,
                 )
             )
         return sorted(
@@ -315,6 +339,10 @@ class ProviderService:
     def secrets(self) -> list[str]:
         """Configured key values, so they can be redacted everywhere."""
         return [k for p in PROVIDERS.values() if p.key_env and (k := self._env.get(p.key_env))]
+
+    def client(self, spec: str) -> OpenAICompatClient:
+        """One model's client with its saved key (diagnostics, e.g. the stream-stop check)."""
+        return self._client(ModelRoute.parse(spec))
 
     def _client(self, route: ModelRoute, last: bool = True) -> OpenAICompatClient:
         provider = get_provider(route.provider)

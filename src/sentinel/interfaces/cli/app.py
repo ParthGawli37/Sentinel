@@ -280,7 +280,8 @@ def models_rank() -> None:
     table = Table("Tier", "Score", "Model", "Roles", "Start", "Slow", "Calls", "Fails")
     table.columns[2].overflow = "fold"  # show the whole model name, over two lines if needed
     secs = lambda v: f"{v:.1f} s" if v is not None else "-"  # noqa: E731
-    for m in _services().providers.rank():
+    ranked = _services().providers.rank()
+    for m in ranked:
         tier = (
             (f"{m.tier} (yours)" if m.tier_source == "set by you" else str(m.tier))
             if m.tier
@@ -292,6 +293,11 @@ def models_rank() -> None:
             str(m.samples), f"{m.fail_rate:.0%}",
         )  # fmt: skip
     console.print(table)
+    used = [f"  {m.route}: {line}" for m in ranked if (line := m.usage_line())]
+    if used:
+        console.print("Token use (answers not used count as wasted; ~ = partly estimated):")
+        for line in used:
+            console.print(line, markup=False)
     console.print(
         "[dim]Tier 1 = best. Sentinel ranks models itself: a short skills test "
         "(`sentinel models test`), then how usable their answers are in real runs. "

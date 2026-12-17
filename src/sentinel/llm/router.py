@@ -11,6 +11,9 @@ Switching is meant to go unnoticed:
   straight to a working model.
 - Health probe: while a route is skipped, a tiny request checks it now and then in the
   background; as soon as it answers, it is first again.
+- No paying for unused answers (ADR-023): once an answer is chosen, every other request
+  still running is stopped (its stream is closed), and the tokens each request used are
+  counted per model, with the ones whose answer was not used counted as wasted.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any, cast
 
 from sentinel.core.errors import ProviderError
-from sentinel.llm.client import LLMClient
+from sentinel.llm.client import AbandonedError, LLMClient, StopSignal
 from sentinel.llm.exam import usable
 from sentinel.llm.stats import ModelStats
 from sentinel.llm.types import Completion, Message, ToolSchema
@@ -126,9 +129,10 @@ class Router:
         order = up + [r for r in self._chain if r not in up]
         errors: list[str] = []
         pool = ThreadPoolExecutor(max_workers=len(order))
-        running: dict[Future[Completion], tuple[str, LLMClient, threading.Event]] = {}
+        running: dict[Future[Completion], _Request] = {}
         nxt = 0
-        held: tuple[str, Completion] | None = None  # a weaker model's answer, kept in reserve
+        held: tuple[_Request, Completion] | None = None  # a weaker answer, kept in reserve
+        stats = self._health.stats
 
         def better(a: str, b: str) -> bool:
             ta, tb = self._tier(a), self._tier(b)
@@ -138,16 +142,18 @@ class Router:
             nonlocal nxt
             label, client = order[nxt]
             nxt += 1
-            first = threading.Event()
+            req = _Request(label, client, stats)
             began = time.monotonic()
-            stats = self._health.stats
 
             def on_first() -> None:
-                if not first.is_set():
+                if not req.first.is_set():
                     stats.record(label, time.monotonic() - began)
-                first.set()
+                req.first.set()
 
-            running[pool.submit(_call, client, messages, tools, on_first)] = (label, client, first)
+            running[pool.submit(req.call, messages, tools, on_first)] = req
+
+        def drop(fut: Future[Completion]) -> None:
+            running.pop(fut).abandon()
 
         try:
             start()
@@ -155,49 +161,55 @@ class Router:
                 newest = list(running.values())[-1]
                 # With an answer in reserve, only a better model that is already answering
                 # is still running: wait for it (quality first), ask nobody new.
-                hedge = held is None and nxt < len(order) and not newest[2].is_set()
+                hedge = held is None and nxt < len(order) and not newest.first.is_set()
                 # Wait about as long as this model usually takes to start answering.
-                patience = self._health.stats.wait_for(newest[0], self._hedge_after)
+                patience = stats.wait_for(newest.label, self._hedge_after)
                 done, _ = wait(
                     list(running),
                     timeout=patience if hedge else None,
                     return_when=FIRST_COMPLETED,
                 )
                 if not done:
-                    if newest[2].is_set():
+                    if newest.first.is_set():
                         continue  # it started answering meanwhile: let it finish
                     # Silent for too long: skip it for a while and ask the next one too.
-                    self._health.mark_down(newest[0], newest[1])
-                    self._fallback(newest[0], order[nxt][0])
+                    self._health.mark_down(newest.label, newest.client)
+                    self._fallback(newest.label, order[nxt][0])
                     start()
                     continue
                 for fut in done:
-                    label, client, _first = running.pop(fut)
+                    req = running.pop(fut)
                     try:
                         result = fut.result()
                     except ProviderError as exc:
                         errors.append(str(exc))
-                        self._health.mark_down(label, client)
+                        self._health.mark_down(req.label, req.client)
                         if not running and held is None and nxt < len(order):
-                            self._fallback(label, order[nxt][0])
+                            self._fallback(req.label, order[nxt][0])
                             start()
                         continue
-                    self._health.mark_up(label)
+                    self._health.mark_up(req.label)
                     alive_better = [
                         other
-                        for other, (olabel, _c, first) in running.items()
-                        if first.is_set() and better(olabel, label)
+                        for other, o in running.items()
+                        if o.first.is_set() and better(o.label, req.label)
                     ]
                     if alive_better and held is None:
-                        held = (label, result)  # a better model is mid-answer: prefer it
+                        held = (req, result)  # a better model is mid-answer: prefer it
                         for other in list(running):
                             if other not in alive_better:
-                                running.pop(other)
+                                drop(other)
                         break
-                    return self._won(label, result, tools)
+                    if held is not None:
+                        held[0].settle(used=False)  # the better model's answer is used
+                    req.settle(used=True)
+                    return self._won(req.label, result, tools)
             if held is not None:
-                return self._won(*held, tools)
+                held[0].settle(used=True)
+                return self._won(held[0].label, held[1], tools)
         finally:
+            for fut in list(running):
+                drop(fut)  # nobody needs these answers any more: stop paying for them
             pool.shutdown(wait=False, cancel_futures=True)
         raise ProviderError("every model route failed: " + " | ".join(errors))
 
@@ -219,15 +231,69 @@ def _no_tier(_label: str) -> int | None:
     return None
 
 
+class _Request:
+    """One request to one route. Its tokens are counted exactly once: as used when the
+    router picks its answer, as wasted when it was stopped or its answer was not used
+    (ADR-023). The lock makes "answer arrived" and "no longer needed" race-free."""
+
+    def __init__(self, label: str, client: LLMClient, stats: ModelStats) -> None:
+        self.label, self.client, self._stats = label, client, stats
+        self.first = threading.Event()
+        self.stop = StopSignal()
+        self._lock = threading.Lock()
+        self._result: Completion | None = None
+        self._counted = False
+
+    def call(
+        self, messages: list[Message], tools: list[ToolSchema], on_first: Callable[[], None]
+    ) -> Completion:
+        try:
+            result = _call(self.client, messages, tools, on_first, self.stop)
+        except AbandonedError as exc:
+            with self._lock:
+                self._count(exc.usage.input_tokens, exc.usage.output_tokens, True,
+                            exc.usage.estimated)  # fmt: skip
+            raise
+        with self._lock:
+            self._result = result
+            if self.stop.is_set():  # finished after it was no longer needed
+                self._count_result(wasted=True)
+        return result
+
+    def abandon(self) -> None:
+        self.stop.set()  # closes its stream, if it is still open
+        with self._lock:
+            if self._result is not None:
+                self._count_result(wasted=True)
+
+    def settle(self, *, used: bool) -> None:
+        with self._lock:
+            self._count_result(wasted=not used)
+
+    def _count_result(self, *, wasted: bool) -> None:
+        if self._result is not None:
+            u = self._result.usage
+            self._count(u.input_tokens, u.output_tokens, wasted, u.estimated)
+
+    def _count(self, tokens_in: int, tokens_out: int, wasted: bool, estimated: bool) -> None:
+        if self._counted:
+            return
+        self._counted = True
+        self._stats.record_usage(
+            self.label, tokens_in, tokens_out, wasted=wasted, estimated=estimated
+        )
+
+
 def _call(
     client: LLMClient,
     messages: list[Message],
     tools: list[ToolSchema],
     on_first: Callable[[], None],
+    stop: StopSignal,
 ) -> Completion:
     stream: Any = getattr(client, "complete_streaming", None)
     if callable(stream):
-        return cast(Completion, stream(messages, tools, on_first))
-    result = client.complete(messages, tools)
+        return cast(Completion, stream(messages, tools, on_first, stop))
+    result = client.complete(messages, tools)  # cannot be stopped; counted when it ends
     on_first()
     return result

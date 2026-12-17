@@ -1471,10 +1471,12 @@ class ChatService:
             )
         options = [ChatOption(label="Show the findings", command="/findings")]
         if job.status is not JobStatus.DONE:
-            options.insert(
-                0, ChatOption(label="Continue where it stopped", command="/auto resume",
-                              recommended=True),
-            )  # fmt: skip
+            label = (
+                "Try the blocked features again"
+                if job.status is JobStatus.PARTIAL
+                else "Continue where it stopped"
+            )
+            options.insert(0, ChatOption(label=label, command="/auto resume", recommended=True))
         return ChatReply(kind="command", ran=True, text=summary(job), options=options)
 
     def _recheck(
@@ -1564,6 +1566,13 @@ class ChatService:
             case "models":
                 routes = self._routes()
                 body = "\n".join(f"{r}: {' -> '.join(c) or '(not set)'}" for r, c in routes.items())
+                used = [
+                    f"  {m.route}: {line}"
+                    for m in (self._providers.rank() if self._providers else [])
+                    if (line := m.usage_line())
+                ]
+                if used:
+                    body += "\nToken use so far:\n" + "\n".join(used)
                 return done(body or "No model routes set.")
             case _:
                 pass

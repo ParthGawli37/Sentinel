@@ -6,8 +6,10 @@ the deterministic re-check of failures), and save the report, Excel and Word fil
 
 Every stage is saved in the job queue as soon as it ends. A stage that fails is tried
 again (3 tries, with a wait between); after that it is marked blocked and the job moves
-on to the next feature. The job stops only when every feature is done, a person stops
-it, or nothing can go on (for example no model key). ``resume`` continues a stopped job.
+on to the next feature. The job ends DONE when every feature is done, PARTIAL when some
+are blocked, STOPPED when a person stops it and FAILED when nothing can go on (for
+example no model key). ``resume`` continues a job that did not end DONE and gives its
+blocked stages a fresh set of tries (ADR-022).
 With ``every_minutes`` the approved cases run again on that interval until stopped,
 reporting only what changed. One agent loop at a time (CLAUDE.md rule 1).
 """
@@ -29,11 +31,12 @@ from sentinel.history.auto import (
     StageStatus,
 )
 from sentinel.history.cases import CaseStatus, RunStatus
+from sentinel.history.store import TaskStatus
 from sentinel.policy.engine import Permission
 from sentinel.ports.contracts import ProgressEvent, ProgressSink
 from sentinel.ports.headless import HeadlessApprovalPort
 from sentinel.runtime.cancellation import CancellationToken
-from sentinel.services.qa import QAService
+from sentinel.services.qa import CaseRunView, QAService
 from sentinel.services.tasks import TaskService
 from sentinel.workspace.knowledge import KnowledgeStore, NavStatus, matches
 from sentinel.workspace.profiles import Project, ProjectStore
@@ -50,6 +53,8 @@ WAIT_SECONDS = 20.0  # first wait between tries; doubles each time
 LEARN_STEPS = 40
 DESIGN_STEPS = 60
 CASES_PER_FEATURE = 12
+# Stages a feature cannot do without; a blocked learn stage alone leaves the job DONE.
+REQUIRED = ("design", "run", "save")
 
 
 def split_features(text: str) -> list[str]:
@@ -109,6 +114,9 @@ class AutoService:
         if job is None:
             raise NotFoundError("No stopped autonomous job to resume. Start one with /auto.")
         job.status, job.reason = JobStatus.RUNNING, ""
+        for stage in job.stages:
+            if stage.status is StageStatus.BLOCKED:  # a fresh set of tries
+                stage.status, stage.tries = StageStatus.PENDING, 0
         self._save(project_name, job)
         return self._drive(project_name, job, sink, cancel or CancellationToken(), grants or [])
 
@@ -140,11 +148,7 @@ class AutoService:
             self._save(project_name, job)
             self._say(ctx, "auto.stopped", job.reason)
             return job
-        if cancel.cancelled:
-            job.status = JobStatus.STOPPED
-            job.reason = cancel.reason or "stopped by a person"
-        else:
-            job.status, job.reason = JobStatus.DONE, "every feature is done"
+        job.status, job.reason = _outcome(job, cancel)
         self._save(project_name, job)
         self._say(ctx, "auto.finished", f"{job.status.value}: {job.reason}")
         return job
@@ -235,8 +239,17 @@ class AutoService:
             max_steps=LEARN_STEPS,
             report=False,
         )
-        stage.note = result.summary
-        return self._with(ctx.project, known) != before or result.passed is not None
+        documented = self._with(ctx.project, known) != before
+        if documented or result.passed is True:
+            stage.note = f"learned: {result.summary}"
+            return True
+        if ctx.cancel.cancelled or result.status is TaskStatus.CANCELLED:
+            stage.note = f"interrupted: {result.summary}"
+        elif result.passed is False:
+            stage.note = f"failed: {result.summary}"
+        else:  # ran out of steps or broke off without calling finish
+            stage.note = f"incomplete: {result.summary}"
+        return False
 
     def _design(self, ctx: _Ctx, stage: AutoStage) -> bool:
         design = self._qa.design(
@@ -250,6 +263,12 @@ class AutoService:
             max_steps=DESIGN_STEPS,
         )
         ids = [c.id for c in design.cases]
+        if ctx.cancel.cancelled and design.status is not TaskStatus.DONE:
+            # Cut off halfway: keep what was written so far; resume designs again.
+            stage.cases = list(dict.fromkeys([*stage.cases, *ids]))
+            stage.note = f"interrupted after {len(stage.cases)} case(s)"
+            return False
+        ids = list(dict.fromkeys([*stage.cases, *ids]))
         if not ids:  # nothing new: reuse the cases this feature already has
             ids = [
                 c.id
@@ -281,7 +300,10 @@ class AutoService:
         stage.blocked = len(statuses) - stage.passed - stage.failed
         stage.files = [f for f in (result.report, result.excel) if f]
         stage.note = f"batch {result.batch}"
-        return bool(result.runs) or ctx.cancel.cancelled
+        if ctx.cancel.cancelled and not _complete(result.runs, ids):
+            stage.note = f"interrupted after {len(result.runs)} of {len(ids)} case(s)"
+            return False  # not done: resume runs the cases again
+        return bool(result.runs)
 
     def _export(self, ctx: _Ctx, stage: AutoStage) -> bool:
         stage.files = [self._qa.export_cases(ctx.project, fmt) for fmt in ("excel", "word")]
@@ -343,6 +365,27 @@ class AutoService:
             return fn(project)
         finally:
             project.close()
+
+
+def _complete(runs: list[CaseRunView], ids: list[str]) -> bool:
+    """Every case has a real result (a cancelled case ends as ERROR)."""
+    done = {v.case.id for v in runs if v.run.status is not RunStatus.ERROR}
+    return bool(ids) and set(ids) <= done
+
+
+def _outcome(job: AutoJob, cancel: CancellationToken) -> tuple[JobStatus, str]:
+    """The job's end state, from its stored stages (ADR-022)."""
+    if cancel.cancelled:
+        return JobStatus.STOPPED, cancel.reason or "stopped by a person"
+    blocked = sorted(
+        {s.feature for s in job.stages if s.stage in REQUIRED and s.status is StageStatus.BLOCKED},
+        key=job.features.index,
+    )
+    if not blocked:
+        return JobStatus.DONE, "every feature is done"
+    if len(blocked) == len(job.features):
+        return JobStatus.FAILED, "every feature is blocked"
+    return JobStatus.PARTIAL, f"blocked: {', '.join(blocked)}"
 
 
 class _Ctx:
