@@ -41,7 +41,7 @@ class _Slow(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 _Slow.sent[0] += 1
                 time.sleep(0.05)
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:  # broken pipe, reset, or aborted (Windows: WinError 10053)
             _Slow.gone.set()
 
     def log_message(self, format: str, *args: object) -> None:
