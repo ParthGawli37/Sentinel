@@ -1,6 +1,6 @@
 # Plan: drawer mode (nothing on the PC but keys)
 
-Status: proposed, waiting for Parth's OK. Nothing built yet.
+Status: declined (17 Dec 2026). Parth chose to keep the normal install. Not built.
 
 ## What Parth asked
 
