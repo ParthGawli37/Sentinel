@@ -98,29 +98,25 @@ uv run sentinel report TASK-ID -p practice --pdf
 
 ## Test an Android app (emulator)
 
-Sentinel drives Android through ADB, which comes with Android Studio. No Appium is needed.
+Sentinel drives Android through ADB. No Appium is needed.
 
-1. Install [Android Studio](https://developer.android.com/studio). In **Device Manager**, create a virtual device (for example a Pixel with a recent Android image) and press **Play** to start it. Sentinel finds ADB in `%LOCALAPPDATA%\Android\Sdk\platform-tools` automatically.
-2. Check that Sentinel can see the emulator:
+**Easiest: drag the APK into Sentinel.** Type `sentinel`, drag the `.apk` file from Downloads into the window and press Enter. Sentinel reads the app's name and package from the file, asks once what kind of build it is (test build, live app or your own local build), then finds a phone or emulator, installs the app, opens it and takes a read-only first look. You get the usual numbered options.
 
-   ```bat
-   uv run sentinel devices
-   ```
+- **BlueStacks 5** is set up for you: Sentinel uses the ADB that comes with BlueStacks, asks once to turn on ADB in BlueStacks' settings (BlueStacks restarts), starts BlueStacks when it is closed and connects to it every time. If the settings file can't be changed, turn on ADB yourself in BlueStacks: Settings > Advanced > Android Debug Bridge.
+- **Android Studio emulator**: start a virtual device in Device Manager before you drop the APK. Sentinel finds ADB in `%LOCALAPPDATA%\Android\Sdk\platform-tools`.
+- **A phone**: plug it in with USB debugging on.
 
-3. Create a project for the app and point it at the package name and APK file. `local` means "a test emulator", so taps and typing don't ask each time. Use `staging` if you want to approve each action.
+`sentinel devices` lists what Sentinel can see (it connects to a running BlueStacks first).
 
-   ```bat
-   uv run sentinel project create notes-app
-   uv run sentinel project target -p notes-app app android://com.example.notes --apk C:\path\to\app.apk --env local
-   ```
+Without the chat:
 
-4. Run a task. Sentinel installs the APK, launches the app, reads each screen (elements are `a1`, `a2`...), taps and types, watches logcat for errors and crashes, and records findings with screenshots:
+```bat
+uv run sentinel project create notes-app
+uv run sentinel project target -p notes-app app android://com.example.notes --apk C:\path\to\app.apk --env local
+uv run sentinel run "Install and open the app, sign up with a test account, then log out and log in again. Record any crash or error." -p notes-app
+```
 
-   ```bat
-   uv run sentinel run "Install and open the app, sign up with a test account, then log out and log in again. Record any crash or error." -p notes-app
-   ```
-
-If more than one device is connected, set `ANDROID_SERIAL` to the one to use (see `sentinel devices`). A project can have both web and Android targets.
+Sentinel installs the APK, launches the app, reads each screen (elements are `a1`, `a2`...), taps and types, watches logcat for errors and crashes, and records findings with screenshots. If more than one device is connected, set `ANDROID_SERIAL` to the one to use. A project can have both web and Android targets.
 
 ## Run unattended (24/7)
 

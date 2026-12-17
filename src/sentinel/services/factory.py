@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from sentinel.adapters.android.adb import AdbClient
+from sentinel.adapters.android.adb import AdbClient, find_adb
+from sentinel.adapters.android.bluestacks import BlueStacks, find_bluestacks
 from sentinel.adapters.api.http import HttpAdapter
 from sentinel.adapters.browser.playwright_adapter import BrowserSession, print_pdf
 from sentinel.core.paths import sentinel_home
@@ -18,7 +19,7 @@ from sentinel.reporting.findings import FindingStore
 from sentinel.services.auto import AutoService
 from sentinel.services.chat import ChatService
 from sentinel.services.demo import DemoService
-from sentinel.services.devices import DeviceService
+from sentinel.services.devices import DeviceService, connect_bluestacks
 from sentinel.services.knowledge import KnowledgeService
 from sentinel.services.logs import LogService
 from sentinel.services.projects import ProjectService
@@ -106,6 +107,19 @@ def build_services(
     llm = routed("actor")
     planner = routed("planner")  # falls back to the actor chain when unset
 
+    # BlueStacks is looked up only for a real run; tests pass an env and get none.
+    found_bs = find_bluestacks(env=env) if real else None
+
+    def bluestacks() -> BlueStacks | None:
+        return BlueStacks(found_bs) if found_bs else None
+
+    def adb_exe() -> str | None:
+        return find_adb(env) or (found_bs and str(found_bs.install / "HD-Adb.exe")) or None
+
+    devices = DeviceService(
+        AdbClient(adb=adb_exe(), on_empty=connect_bluestacks(bluestacks())), bluestacks()
+    )
+
     def tools(project: Project) -> Toolkit:
         knowledge = KnowledgeStore(project.db)
         screen = ScreenTracker()
@@ -133,7 +147,11 @@ def build_services(
         ]
         targets = project.profile.targets
         if any(t.url.startswith("android://") for t in targets):
-            adb = AdbClient(serial=env.get("ANDROID_SERIAL") or None)
+            adb = AdbClient(
+                adb=adb_exe(),
+                serial=env.get("ANDROID_SERIAL") or None,
+                on_empty=connect_bluestacks(bluestacks()),
+            )
             specs[0:0] = android_tools(adb, targets, knowledge, screen)
         return Toolkit(specs=specs, closers=[session.close])
 
@@ -168,6 +186,7 @@ def build_services(
         demo=demo,
         logins=logins,
         auto=auto,
+        devices=devices,
     )
 
     def all_secrets() -> list[str]:
@@ -183,7 +202,7 @@ def build_services(
         findings=findings,
         knowledge=KnowledgeService(home),
         demo=demo,
-        devices=DeviceService(AdbClient()),
+        devices=devices,
         schedules=schedules,
         qa=qa,
         auto=auto,

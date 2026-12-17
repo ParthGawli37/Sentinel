@@ -25,7 +25,7 @@ def test_parse_devices_and_pick_first_ready() -> None:
 
 def test_no_device_and_no_adb(monkeypatch: pytest.MonkeyPatch) -> None:
     client, _ = _client(FakeAdb(devices="List of devices attached\n\n"))
-    with pytest.raises(AdbError, match="No Android device"):
+    with pytest.raises(AdbError, match="No phone or emulator"):
         client.screen()
     monkeypatch.setattr("shutil.which", lambda _n: None)
     for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT", "LOCALAPPDATA"):

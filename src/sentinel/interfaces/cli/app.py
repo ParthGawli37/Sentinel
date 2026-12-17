@@ -628,7 +628,12 @@ def devices() -> None:
     except SentinelError as exc:
         raise _fail(exc) from exc
     if not found:
-        console.print("No devices. Start an emulator in Android Studio (Device Manager).")
+        console.print(
+            "No devices. Open BlueStacks (turn on ADB in its Settings > Advanced) or start "
+            "an emulator in Android Studio. Or drag an APK into `sentinel`: it sets "
+            "BlueStacks up for you."
+        )
+        return
     table = Table("Serial", "State", "Model", "Emulator")
     for d in found:
         table.add_row(d.serial, d.state, d.model, "yes" if d.emulator else "no")

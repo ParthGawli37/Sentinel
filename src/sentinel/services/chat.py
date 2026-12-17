@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ValidationError
 
+from sentinel.adapters.android.apk import ApkInfo, read_apk
 from sentinel.analysis.case_review import CaseReview
 from sentinel.core.errors import ConfigError, NotFoundError, ProviderError, SentinelError
 from sentinel.core.ids import new_id
@@ -42,6 +43,7 @@ from sentinel.runtime.cancellation import CancellationToken
 from sentinel.runtime.demo_server import DemoServer
 from sentinel.services.auto import AutoService, split_features, summary
 from sentinel.services.demo import DemoService
+from sentinel.services.devices import DeviceService
 from sentinel.services.providers import ProviderService
 from sentinel.services.qa import ImportSummary, QaRunResult, QAService
 from sentinel.services.reports import FindingsService, ReportService
@@ -203,6 +205,13 @@ not type, submit forms or press buttons. Use `remember` for useful facts: what t
 is, the main pages and forms, and any test accounts or hints the page shows.
 Then call `finish` with two or three sentences on what the app is and what looks
 worth testing (passed = true)."""
+
+APP_SCOUT_PROMPT = """First look at the Android app {app} (read-only). It is installed
+and open on the device. Read the screen with `android_screen`; do not tap, type, swipe or
+press keys. Use `remember` for useful facts: what the app is, what the first screen shows,
+the areas and buttons you can see, and whether it needs a login.
+Then call `finish` with two or three sentences on what the app is and what looks worth
+testing (passed = true)."""
 
 SUGGEST_PROMPT = """I just opened this site in the chat. In one or two sentences say what
 the app is (from the records), then suggest what to test first as options, your best
@@ -372,6 +381,11 @@ _CASE_FILE = re.compile(
     r"""(?P<q>["'])?(?P<path>(?:[A-Za-z]:[\\/]|[~.]?/|\\\\)[^"'<>|\n]*?\.(?:xlsx|xlsm|csv|docx))(?P=q)?(?=\s|$|[.,;])""",
     re.IGNORECASE,
 )
+# An Android app file, typed or dragged into the window ("C:\Users\me\Downloads\a.apk")
+_APK_FILE = re.compile(
+    r"""(?P<q>["'])?(?P<path>(?:[A-Za-z]:[\\/]|[~.]?/|\\\\)[^"'<>|\n]*?\.apk)(?P=q)?(?=\s|$|[.,;])""",
+    re.IGNORECASE,
+)
 _SLASH_COMMAND = re.compile(r"^/[A-Za-z-]+(?:\s|$)")  # "/import X", not "/home/me/x.csv"
 _EVERY = re.compile(r"\s*--every[ =]?(\d+)\b", re.IGNORECASE)
 _JSON = re.compile(r"\{.*\}", re.DOTALL)
@@ -465,7 +479,9 @@ class ChatService:
         demo: DemoService | None = None,
         logins: LoginStore | None = None,
         auto: AutoService | None = None,
+        devices: DeviceService | None = None,
     ) -> None:
+        self._devices = devices
         self._projects = ProjectStore(home)
         self._settings = SettingsStore(home)
         self._llm = llm
@@ -651,14 +667,17 @@ class ChatService:
         grants = list(grants)
         try:
             url = _URL.match(text)
-            if session.pending_site and not url and not text.startswith("/"):
-                reply = self._site_answer(session, text, sink, cancel)
+            apk = None if _SLASH_COMMAND.match(text) else _APK_FILE.search(text)
+            if session.pending_site and not url and not apk and not text.startswith("/"):
+                reply = self._site_answer(session, text, approvals, sink, cancel)
             elif secret:
                 reply = self._password_warning(session)
             elif session.project and not text.startswith("/") and _LOGIN_QUESTION.search(text):
                 reply = self._login_status(session)
             elif url:
                 reply = self._url(session, url.group(1), sink)
+            elif apk:
+                reply = self._apk(session, apk.group("path").strip(), approvals, sink, cancel)
             elif text.startswith("/") and (
                 _SLASH_COMMAND.match(text) or not _CASE_FILE.match(text)
             ):
@@ -840,6 +859,7 @@ class ChatService:
         self,
         session: ChatSession,
         text: str,
+        approvals: ApprovalPort,
         sink: ProgressSink,
         cancel: CancellationToken | None,
     ) -> ChatReply:
@@ -847,7 +867,8 @@ class ChatService:
         url = session.pending_site
         env = next((e for e, words in _SITE_WORDS if words.search(text)), None)
         note = ""
-        if env is EnvClass.LOCAL and not _is_local(url):
+        app = url.lower().endswith(".apk")
+        if env is EnvClass.LOCAL and not app and not _is_local(url):
             # "open it on my PC" about a site on the internet: the browser runs on this
             # PC either way, so treat the site itself as a test site.
             env = EnvClass.STAGING
@@ -859,8 +880,8 @@ class ChatService:
         elif not secret and env is None:
             session.pending_request = text
         if env is None:
-            reply = self._site_question(url)
-            lead = "Which kind of site is it? Pick 1, 2 or 3."
+            reply = self._app_question(read_apk(Path(url))) if app else self._site_question(url)
+            lead = f"Which kind of {'build' if app else 'site'} is it? Pick 1, 2 or 3."
             if session.pending_request:
                 lead += f" Then I'll offer to do what you asked: {session.pending_request}"
             reply.text = lead + "\n" + reply.text
@@ -869,7 +890,7 @@ class ChatService:
                 reply.text = NO_SECRETS_IN_CHAT + later + reply.text
             return reply
         session.pending_site = ""
-        reply = self._site(session, f"{env.value} {url}", sink, cancel)
+        reply = self._site(session, f"{env.value} {url}", sink, cancel, approvals)
         if note:
             reply.text = note + "\n" + reply.text
         if secret:
@@ -944,14 +965,27 @@ class ChatService:
         return name
 
     def _site(
-        self, session: ChatSession, arg: str, sink: ProgressSink, cancel: CancellationToken | None
+        self,
+        session: ChatSession,
+        arg: str,
+        sink: ProgressSink,
+        cancel: CancellationToken | None,
+        approvals: ApprovalPort | None = None,
     ) -> ChatReply:
         kind, _, url = arg.partition(" ")
-        url = url.strip()
+        url = url.strip().strip("\"'")
         try:
             env = EnvClass(kind.lower())
         except ValueError as exc:
             raise ConfigError("Usage: /site staging|production|local URL") from exc
+        if url.lower().endswith(".apk"):
+            info = read_apk(Path(url))
+            name = self.add_app(info, env)
+            session.project = name
+            session.pending_site = ""
+            return self._open_app(
+                session, info, approvals or _DenyAll(), sink, cancel, f"Project {name} is ready."
+            )
         name = self.add_site(url, env)
         session.project = name
         session.pending_site = ""
@@ -976,6 +1010,121 @@ class ChatService:
             ][:4]
         if not self.has_login(name):
             reply.text += "\nIf the site needs a login, save a test account with /login first."
+        return reply
+
+    # -- Android apps (ADR-027) --------------------------------------------------------
+    def _apk(
+        self,
+        session: ChatSession,
+        path: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """An APK dropped into the window: a known app opens at once, a new one is asked
+        what kind of build it is first (that sets what Sentinel may do in it)."""
+        info = read_apk(Path(path))
+        existing = self.project_for_app(info.package)
+        if existing:
+            self.add_app(info, None)
+            session.project = existing
+            session.pending_site = ""
+            return self._open_app(
+                session, info, approvals, sink, cancel, f"This is project {existing}."
+            )
+        session.pending_site = info.path
+        return self._app_question(info)
+
+    def _app_question(self, info: ApkInfo) -> ChatReply:
+        version = f", version {info.version}" if info.version else ""
+        path = f'"{info.path}"'
+        return ChatReply(
+            kind="site",
+            text=f"New app: {info.name} ({info.package}{version})\n"
+            "What kind of build is it? This sets what I may do in it.",
+            options=[
+                ChatOption(
+                    label="Test build (test server): I tap and type only in runs you start",
+                    command=f"/site staging {path}",
+                    recommended=True,
+                ),
+                ChatOption(
+                    label="Live app (real users' server): look only, never change anything",
+                    command=f"/site production {path}",
+                ),
+                ChatOption(
+                    label="My own build on a local server: I act freely",
+                    command=f"/site local {path}",
+                ),
+            ],
+        )
+
+    def project_for_app(self, package: str) -> str:
+        for p in self._projects.list():
+            if any(t.url == f"android://{package}" for t in p.targets):
+                return p.name
+        return ""
+
+    def add_app(self, info: ApkInfo, env: EnvClass | None) -> str:
+        """The project for an app, named after it (My Shop -> my-shop). A known app keeps
+        its project and kind of build; only the APK path is updated."""
+        url = f"android://{info.package}"
+        existing = self.project_for_app(info.package)
+        if existing:
+            profile = self._projects.get(existing)
+            for t in profile.targets:
+                if t.url == url:
+                    t.apk = info.path
+                    if env is not None:
+                        t.env = env
+            self._projects.update(profile)
+            return existing
+        base = re.sub(r"[^a-z0-9]+", "-", info.name.lower()).strip("-")
+        base = base or info.package.rsplit(".", 1)[-1].lower()
+        taken = {p.name for p in self._projects.list()}
+        name, n = base, 2
+        while name in taken:
+            name, n = f"{base}-{n}", n + 1
+        self._projects.create(
+            ProjectProfile(
+                name=name,
+                targets=[Target(name="app", url=url, env=env or EnvClass.STAGING, apk=info.path)],
+            )
+        )
+        return name
+
+    def _open_app(
+        self,
+        session: ChatSession,
+        info: ApkInfo,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        cancel: CancellationToken | None,
+        lead: str,
+    ) -> ChatReply:
+        """Find or start a device (BlueStacks set up with one yes), install and open the
+        app, take a read-only first look, then offer what to test."""
+        if self._devices is None:
+            raise ConfigError("Android is not set up in this Sentinel.")
+        sink.publish(ProgressEvent(kind="app.step", message="Looking for a phone or emulator"))
+        ready = self._devices.ready(approvals)
+        for note in ready.notes:
+            sink.publish(ProgressEvent(kind="app.step", message=note))
+        sink.publish(ProgressEvent(kind="app.step", message=f"Installing and opening {info.name}"))
+        self._devices.open_app(Path(info.path), info.package)
+        look = self._tasks.run(
+            session.project,
+            APP_SCOUT_PROMPT.format(app=info.name),
+            approvals=_DenyAll(),
+            sink=sink,
+            cancel=cancel,
+            max_steps=6,
+            report=False,
+        )
+        opened = f"{info.name} is installed and open on {ready.serial}."
+        reply = self._suggest(session, sink, f"{lead} {opened} {look.summary}".strip())
+        if not self.has_login(session.project):
+            reply.text += "\nIf the app needs a login, save a test account with /login first."
         return reply
 
     def _suggest(self, session: ChatSession, sink: ProgressSink, lead: str = "") -> ChatReply:
@@ -1545,7 +1694,9 @@ class ChatService:
                 session.project = self._whole_site(need("PROJECT"))
                 return self.welcome(session)
             case "site":
-                return self._site(session, need("staging|production|local URL"), sink, cancel)
+                return self._site(
+                    session, need("staging|production|local URL"), sink, cancel, approvals
+                )
             case "demo" if _URL.match(arg):
                 # "/demo URL": test that site, not the built-in demo
                 return self._url(session, arg, sink)

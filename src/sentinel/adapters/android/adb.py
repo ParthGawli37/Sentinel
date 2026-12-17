@@ -44,7 +44,8 @@ class Device(BaseModel):
 
     @property
     def emulator(self) -> bool:
-        return self.serial.startswith("emulator-")
+        """Android Studio emulators and emulators reached over local ADB (BlueStacks)."""
+        return self.serial.startswith(("emulator-", "127.0.0.1:", "localhost:"))
 
 
 class UiElement(BaseModel):
@@ -114,10 +115,14 @@ def _subprocess_runner(cmd: Sequence[str]) -> tuple[int, bytes]:
 
 
 def parse_devices(output: str) -> list[Device]:
+    """Rows after "List of devices attached". ADB's own notes ("* daemon not running;
+    starting now", "* daemon started successfully") are not devices."""
+    lines = output.splitlines()
+    heading = next((i for i, ln in enumerate(lines) if ln.startswith("List of devices")), -1)
     devices: list[Device] = []
-    for line in output.splitlines()[1:]:
+    for line in lines[heading + 1 :]:
         parts = line.split()
-        if len(parts) < 2:
+        if len(parts) < 2 or line.startswith("*"):
             continue
         model = next((p.split(":", 1)[1] for p in parts[2:] if p.startswith("model:")), "")
         devices.append(Device(serial=parts[0], state=parts[1], model=model))
@@ -182,10 +187,12 @@ class AdbClient:
         adb: str | None = None,
         serial: str | None = None,
         run: Runner | None = None,
+        on_empty: Callable[[AdbClient], None] | None = None,
     ) -> None:
         self._adb = adb
         self.serial = serial
         self._run = run or _subprocess_runner
+        self._on_empty = on_empty  # e.g. connect to BlueStacks when nothing is attached
         self._elements: dict[str, UiElement] = {}
 
     def _exe(self) -> str:
@@ -193,8 +200,8 @@ class AdbClient:
             self._adb = find_adb()
         if self._adb is None:
             raise AdbError(
-                "ADB not found. Install Android Studio (or the SDK platform-tools) and add "
-                "platform-tools to PATH, or set ANDROID_HOME."
+                "ADB not found. Install BlueStacks 5 or Android Studio (or the SDK "
+                "platform-tools and add them to PATH)."
             )
         return self._adb
 
@@ -214,12 +221,30 @@ class AdbClient:
     def devices(self) -> list[Device]:
         return parse_devices(self._call("devices", "-l", device=False).decode())
 
+    def connect(self, serial: str) -> bool:
+        """``adb connect`` to a device reached over the network (BlueStacks)."""
+        code, out = self._run([self._exe(), "connect", serial])
+        text = out.decode("utf-8", "replace").lower()
+        return code == 0 and ("connected to" in text) and "cannot" not in text
+
+    def booted(self) -> bool:
+        try:
+            return self._text("shell", "getprop", "sys.boot_completed").strip() == "1"
+        except AdbError:
+            return False
+
     def device(self) -> str:
         if self.serial:
             return self.serial
         ready = [d for d in self.devices() if d.state == "device"]
+        if not ready and self._on_empty is not None:
+            self._on_empty(self)
+            ready = [d for d in self.devices() if d.state == "device"]
         if not ready:
-            raise AdbError("No Android device or emulator is connected (adb devices is empty).")
+            raise AdbError(
+                "No phone or emulator is connected. Open BlueStacks (with ADB on in its "
+                "Settings > Advanced) or start an emulator in Android Studio."
+            )
         self.serial = ready[0].serial
         return self.serial
 
