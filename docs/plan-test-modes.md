@@ -99,6 +99,20 @@ Redevelopment, Super Admin, Tenant; some roles use only the mobile app):
 - Each role says where it lives: `web`, `mobile` or both (`/login GateKeeper --mobile`).
 - `/explore` maps the menu **per role**: one navigation map and workflow list for each
   role, so Sentinel knows what Society Manager sees vs Tenant.
+- **Access is set by the Super Admin, not fixed** (Parth, 17 Dec): each role's level
+  of access per module (web and app) is chosen on the Super Admin's Roles &
+  Permissions page. So the expected access is read from that page, not guessed:
+  1. As Super Admin (look-only), read the permission grid: role × module × level
+     (none / view / edit / full, web / app) and save it as the **expected** matrix,
+     with the date read. Re-read at the start of each role run, since it can change.
+  2. Log in as each role and record what it **actually** sees and can do.
+  3. Compare: a module shown that the grid denies, or missing that the grid allows,
+     or an edit button where the grid says view-only, is a finding with both
+     screenshots (grid + role screen). This check is deterministic, so it can be
+     Verified without a person.
+  Changing the grid to test other levels is a write on the Super Admin account: only
+  on test/local targets and only with a person's yes (ADR-014, ADR-024), and Sentinel
+  puts the grid back as it was after the run.
 - **Role access matrix**: after exploring, a sheet of module × role (sees / does not
   see / sees but read-only), added to the Excel workbook and `/roles` in chat.
 - Design writes **role cases** from the matrix: "Tenant cannot open Accounts" (also by
