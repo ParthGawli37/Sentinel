@@ -4,6 +4,10 @@ Status: draft, 17 Dec 2026. Waiting for Parth's OK. Source: Parth: "before that 
 to fix the current testing feature" and "take the note from TickBoxes full automated
 framework with self heal locator project". Comes before `docs/plan-test-modes.md`.
 
+Update 17 Dec: slices 1 (write-blocking) and 2 (locator map + self-heal) and F1 moved
+into Stage A (`plan-stage-a.md`, guardian-architecture thread). Slices 3-4, test modes
+and items 5-8 come after Stage A.
+
 ## What the TickBoxes framework work did that Sentinel does not yet
 
 Read from Parth's own TickBoxes docs (DOM Discovery Plan, Web Admin Exploratory Test
