@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ from pydantic import BaseModel
 
 from sentinel.core.errors import NotFoundError
 from sentinel.core.ids import new_id
+from sentinel.core.logs import add_secrets as add_log_secrets
 from sentinel.core.redact import Redactor
 from sentinel.evidence.store import EvidenceItem, EvidenceStore
 from sentinel.history.store import HistoryStore, StepRecord, TaskRecord, TaskStatus
@@ -31,6 +33,8 @@ from sentinel.workspace.profiles import Project, ProjectStore, same_app
 ToolsFactory = Callable[[Project], Toolkit]
 ExtraTools = Callable[[Project], list[ToolSpec]]
 Reporter = Callable[[str, str], Path | None]
+
+log = logging.getLogger(__name__)
 
 
 class TaskResult(BaseModel):
@@ -99,8 +103,9 @@ class TaskService:
         self._reporter = reporter
 
     def _mask_for(self, project: str) -> None:
-        extra = self._project_secrets(project) if self._project_secrets else ()
+        extra = list(self._project_secrets(project)) if self._project_secrets else []
         self._redact = Redactor([*self._secrets, *extra])
+        add_log_secrets([*self._secrets, *extra])  # a login saved since start-up
 
     def run(
         self,
@@ -121,12 +126,13 @@ class TaskService:
         self._mask_for(project.profile.name)
         toolkit: Toolkit | None = None
         try:
-            history = HistoryStore(project.db, project.log_dir)
+            history = HistoryStore(project.db, project.log_dir, self._redact)
             tee = _Tee(sink, history, self._redact)
             llm = self._llm(tee)
             planner = self._planner(tee) if self._planner else None
             task_id = new_id("task")
             history.create_task(task_id, instruction)
+            log.info("Run %s started on %s: %s", task_id, project_name, self._redact(instruction))
             toolkit = self._tools(project)
             extra = extra_tools(project) if extra_tools else []
             registry = ToolRegistry([*toolkit.specs, *extra])
@@ -151,6 +157,11 @@ class TaskService:
             toolkit.close()
             toolkit = None
             findings = len(FindingStore(project.db).list(task_id))
+            log.info(
+                "Run %s ended %s after %d steps, %d finding(s): %s",
+                task_id, result.status.value, result.steps, findings,
+                self._redact(result.summary)[:300],
+            )  # fmt: skip
         finally:
             if toolkit is not None:
                 toolkit.close()
@@ -182,7 +193,7 @@ class TaskService:
         self._mask_for(project.profile.name)
         toolkit: Toolkit | None = None
         try:
-            history = HistoryStore(project.db, project.log_dir)
+            history = HistoryStore(project.db, project.log_dir, self._redact)
             tee = _Tee(sink, history, self._redact)
             original = history.steps(source_task)
             if not original:

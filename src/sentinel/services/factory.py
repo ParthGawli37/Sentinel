@@ -20,10 +20,12 @@ from sentinel.services.chat import ChatService
 from sentinel.services.demo import DemoService
 from sentinel.services.devices import DeviceService
 from sentinel.services.knowledge import KnowledgeService
+from sentinel.services.logs import LogService
 from sentinel.services.projects import ProjectService
 from sentinel.services.providers import ProviderService
 from sentinel.services.qa import QAService
 from sentinel.services.reports import FindingsService, ReportService
+from sentinel.services.resume import ResumeService
 from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskService
 from sentinel.tools.android import android_tools
@@ -34,7 +36,7 @@ from sentinel.tools.contract import Toolkit
 from sentinel.workspace.keys import KeyringStore, KeyStore, MemoryKeyStore
 from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.logins import LoginStore, SessionCookies
-from sentinel.workspace.profiles import Project
+from sentinel.workspace.profiles import Project, ProjectStore
 from sentinel.workspace.settings import SettingsStore
 
 
@@ -53,6 +55,8 @@ class Services:
     qa: QAService
     auto: AutoService
     chat: ChatService
+    logs: LogService
+    resume: ResumeService
 
 
 def build_services(
@@ -165,6 +169,11 @@ def build_services(
         logins=logins,
         auto=auto,
     )
+
+    def all_secrets() -> list[str]:
+        saved = [s.password for p in ProjectStore(home).list() if (s := logins.get(p.name))]
+        return [*providers.secrets(), *saved]
+
     return Services(
         home=home,
         projects=ProjectService(home),
@@ -179,4 +188,6 @@ def build_services(
         qa=qa,
         auto=auto,
         chat=chat,
+        logs=LogService(home, all_secrets),
+        resume=ResumeService(home),
     )

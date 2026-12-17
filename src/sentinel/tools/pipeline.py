@@ -6,6 +6,7 @@ validate -> policy (ask via ApprovalPort) -> adapter -> evidence + audit, every 
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -20,6 +21,8 @@ from sentinel.tools.contract import ToolContext, ToolOutput, ToolSpec
 from sentinel.tools.registry import ToolRegistry
 
 MAX_OBSERVATION = 4000
+
+log = logging.getLogger(__name__)
 
 Classifier = Callable[[str], EnvClass]
 
@@ -83,7 +86,13 @@ class ToolPipeline:
                 )
             )
             decision = Decision.ALLOW if answer is ApprovalDecision.ALLOW else Decision.DENY
+            log.info(
+                "Approval for %s on %s (%s): %s",
+                name, target, permission.value, decision.value,
+            )  # fmt: skip
         if decision is Decision.DENY:
+            log.info("Denied %s on %s (%s, %s)%s", name, target, permission.value, env.value,
+                     f": {why}" if why else "")  # fmt: skip
             self._record(ctx, spec, target, decision, "denied", permission)
             note = f" This action {why}; a person must allow it." if why else ""
             return Observation(
@@ -97,6 +106,7 @@ class ToolPipeline:
         try:
             output = spec.handler(args, ctx)
         except Exception as exc:
+            log.warning("Tool %s on %s raised an error", name, target, exc_info=True)
             output = ToolOutput(observation=f"{type(exc).__name__}: {exc}", ok=False)
 
         # 4. evidence + audit, including on failure
@@ -131,6 +141,8 @@ class ToolPipeline:
                 ).id
             )
         self._record(ctx, spec, target, decision, "ok" if output.ok else "error", permission)
+        log.debug("%s %s on %s -> %s (%s)", ctx.task_id, name, target,
+                  "ok" if output.ok else "failed", ", ".join(ids))  # fmt: skip
         if output.on_stored is not None:
             output.on_stored(ids)
 

@@ -64,6 +64,8 @@ class AutoJob(BaseModel):
     stages: list[AutoStage]
     rounds: list[AutoRound] = Field(default_factory=list[AutoRound])
     last: dict[str, str] = Field(default_factory=dict[str, str])  # case ID -> last status
+    pid: int = 0  # the Sentinel process driving it, to tell a crash from another window
+    left: bool = False  # the person chose "leave it" at start-up: do not offer it again
     created_at: str
     updated_at: str
 

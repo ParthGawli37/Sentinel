@@ -6,10 +6,12 @@ from sentinel.services.devices import DeviceService
 from sentinel.services.doctor import Check, CheckStatus, DoctorReport, DoctorService
 from sentinel.services.factory import Services, build_services
 from sentinel.services.knowledge import Knowledge, KnowledgeService
+from sentinel.services.logs import LogService, LogView
 from sentinel.services.projects import ProjectService
 from sentinel.services.providers import ProviderService, ProviderStatus
 from sentinel.services.qa import QAService
 from sentinel.services.reports import FindingsService, ReportFiles, ReportService
+from sentinel.services.resume import ResumeService, Unfinished
 from sentinel.services.schedules import ScheduledRun, ScheduleService
 from sentinel.services.tasks import TaskDetail, TaskResult, TaskService
 
@@ -26,17 +28,21 @@ __all__ = [
     "FindingsService",
     "Knowledge",
     "KnowledgeService",
+    "LogService",
+    "LogView",
     "ProjectService",
     "ProviderService",
     "ProviderStatus",
     "QAService",
     "ReportFiles",
     "ReportService",
+    "ResumeService",
     "ScheduleService",
     "ScheduledRun",
     "Services",
     "TaskDetail",
     "TaskResult",
     "TaskService",
+    "Unfinished",
     "build_services",
 ]

@@ -16,6 +16,8 @@ reporting only what changed. One agent loop at a time (CLAUDE.md rule 1).
 
 from __future__ import annotations
 
+import logging
+import os
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -55,6 +57,8 @@ DESIGN_STEPS = 60
 CASES_PER_FEATURE = 12
 # Stages a feature cannot do without; a blocked learn stage alone leaves the job DONE.
 REQUIRED = ("design", "run", "save")
+
+log = logging.getLogger(__name__)
 
 
 def split_features(text: str) -> list[str]:
@@ -135,6 +139,9 @@ class AutoService:
         # Unattended: nothing may wait for a person. Test and local sites get clicking
         # and typing; production stays look-only (anything beyond is denied, not asked).
         run_grants = self._qa.run_grants(project_name, grants)
+        job.pid, job.left = os.getpid(), False
+        self._save(project_name, job)
+        log.info("Auto job %s started on %s: %s", job.id, project_name, ", ".join(job.features))
         ctx = _Ctx(project_name, job, sink, cancel, run_grants)
         try:
             for feature in job.features:
@@ -146,10 +153,12 @@ class AutoService:
         except ConfigError as exc:
             job.status, job.reason = JobStatus.FAILED, f"Cannot go on: {exc}"
             self._save(project_name, job)
+            log.error("Auto job %s failed: %s", job.id, job.reason)
             self._say(ctx, "auto.stopped", job.reason)
             return job
         job.status, job.reason = _outcome(job, cancel)
         self._save(project_name, job)
+        log.info("Auto job %s ended %s: %s", job.id, job.status.value, job.reason)
         self._say(ctx, "auto.finished", f"{job.status.value}: {job.reason}")
         return job
 
@@ -185,6 +194,10 @@ class AutoService:
                 raise  # nothing can go on: no model key, bad profile
             except SentinelError as exc:  # model, browser or network trouble: try again
                 ok, stage.note = False, str(exc)
+                log.warning(
+                    "Auto job %s: %s %s try %d failed: %s",
+                    ctx.job.id, stage.feature, stage.stage, stage.tries, exc,
+                )  # fmt: skip
             if ctx.cancel.cancelled and not ok:
                 stage.tries -= 1  # a stopped try does not count; resume repeats it
                 break
@@ -354,6 +367,8 @@ class AutoService:
 
     # -- helpers -------------------------------------------------------------------------
     def _say(self, ctx: _Ctx, kind: str, message: str) -> None:
+        level = logging.WARNING if kind == "auto.blocked" else logging.INFO
+        log.log(level, "Auto job %s: %s", ctx.job.id, message)
         ctx.sink.publish(ProgressEvent(kind=kind, message=message, data={"job": ctx.job.id}))
 
     def _save(self, project_name: str, job: AutoJob) -> None:

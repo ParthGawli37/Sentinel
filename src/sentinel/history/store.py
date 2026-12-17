@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -50,10 +51,43 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _same(text: str) -> str:
+    return text
+
+
+def readable(at: str, kind: str, data: dict[str, Any]) -> str:
+    """One line of a task's readable log: local time, what happened, its evidence."""
+    try:
+        when = datetime.fromisoformat(at).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        when = at
+    if kind == "step.finished" and "tool" in data:
+        first = str(data.get("observation", "")).strip().splitlines()
+        result = "ok" if data.get("ok") else "FAILED"
+        ids: list[Any] = data.get("evidence_ids") or []
+        ev = ", ".join(str(e) for e in ids)
+        text = (
+            f"step {data.get('seq', '?')}  {data.get('tool')} {data.get('arguments', '')}"
+            f"  -> {result} [{data.get('decision', '')}]: {first[0][:200] if first else ''}"
+            + (f"  (evidence: {ev})" if ev else "")
+        )
+    elif kind == "task.created":
+        text = f"run created: {data.get('instruction', '')}"
+    elif kind == "task.status":
+        text = f"status {data.get('from', '')} -> {data.get('to', '')}"
+    else:
+        text = f"{kind}: {data.get('message', '')}".rstrip(": ")
+    return f"{when}  {text}"
+
+
 class HistoryStore:
-    def __init__(self, db: Database, log_dir: Path) -> None:
+    def __init__(
+        self, db: Database, log_dir: Path, redact: Callable[[str], str] | None = None
+    ) -> None:
+        """``redact`` masks secrets in the task log files (``.jsonl`` and ``.log``)."""
         self._db = db
         self._log_dir = log_dir
+        self._redact: Callable[[str], str] = redact or _same
 
     def create_task(self, task_id: str, instruction: str) -> TaskRecord:
         now = _now()
@@ -135,10 +169,15 @@ class HistoryStore:
         return ids
 
     def log(self, task_id: str, kind: str, data: dict[str, Any]) -> None:
+        """One event in the task's machine log (``.jsonl``) and its readable log (``.log``,
+        ADR-025), both in the project's ``logs`` folder."""
         self._log_dir.mkdir(parents=True, exist_ok=True)
-        line = json.dumps({"at": _now(), "kind": kind, "data": data}, default=str)
+        at = _now()
+        line = self._redact(json.dumps({"at": at, "kind": kind, "data": data}, default=str))
         with (self._log_dir / f"{task_id}.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
+        with (self._log_dir / f"{task_id}.log").open("a", encoding="utf-8") as fh:
+            fh.write(self._redact(readable(at, kind, data)) + "\n")
 
     def read_log(self, task_id: str) -> list[dict[str, Any]]:
         path = self._log_dir / f"{task_id}.jsonl"

@@ -251,6 +251,8 @@ Commands:
   /suggest            ask Sentinel what to test next
   /models             model routes
   /browser show|hide  watch runs live in a browser window, or keep it hidden
+  /logs [open]        Sentinel's own log (sentinel.log), or open its folder
+  /debug on|off       also write DEBUG lines to the log
   /help, /exit"""
 
 # Shown on the start screen: short /commands ("skills") for common jobs, so nobody has

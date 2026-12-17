@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import re
+import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator
 from datetime import datetime
 from html import escape
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -18,6 +22,7 @@ from prompt_toolkit.document import Document
 from prompt_toolkit.formatted_text import HTML
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.table import Table
 
@@ -29,10 +34,20 @@ from sentinel.interfaces.cli.ports import ASKING, ConsoleApprovalPort, ConsolePr
 from sentinel.policy import EnvClass, Permission
 from sentinel.reporting import Verification
 from sentinel.runtime.cancellation import CancellationToken
-from sentinel.services import CheckStatus, DoctorService, Services, TaskResult, build_services
+from sentinel.services import (
+    CheckStatus,
+    DoctorService,
+    LogView,
+    Services,
+    TaskResult,
+    build_services,
+)
 from sentinel.services.auto import summary as auto_summary
 from sentinel.services.chat import SKILLS, ChatOption, ChatReply, command_hints
 from sentinel.services.qa import QaRunResult
+from sentinel.services.resume import Unfinished
+
+log = logging.getLogger("sentinel.cli")
 
 app = typer.Typer(
     name="sentinel",
@@ -112,6 +127,7 @@ def _background[T](work: Callable[[CancellationToken], T]) -> T:
         except SentinelError as exc:
             outcome.append(exc)
         except Exception as exc:  # never lose the chat to an unexpected error in a run
+            log.exception("Unexpected error in a run")
             outcome.append(SentinelError(f"{type(exc).__name__}: {exc}"))
 
     worker = threading.Thread(target=target, daemon=True)
@@ -465,8 +481,15 @@ def show(task_id: str, project: ProjectOpt) -> None:
 
 
 @app.command()
-def logs(task_id: str, project: ProjectOpt) -> None:
-    """Print a task's execution log."""
+def logs(
+    task_id: Annotated[str, typer.Argument(help="A run's ID; none: Sentinel's own log.")] = "",
+    project: Annotated[str, typer.Option("--project", "-p", help="Project name.")] = "",
+    lines: int = 40,
+) -> None:
+    """Print Sentinel's own log (sentinel.log), or one run's execution log."""
+    if not task_id:
+        _print_log(_services().logs.view(lines))
+        return
     try:
         entries = _services().tasks.log(project, task_id)
     except SentinelError as exc:
@@ -1240,6 +1263,82 @@ def _logo() -> None:
         console.print(line, highlight=False)
 
 
+def _print_log(view: LogView) -> None:
+    if not view.lines:
+        console.print(f"Nothing logged yet. The log file will be {view.path}")
+        return
+    for line in view.lines:
+        level = line[20:25].strip() if len(line) > 25 else ""
+        style = {"ERROR": "red", "WARNI": "yellow", "DEBUG": "dim"}.get(level[:5], "")
+        text = f"[{style}]{escape_markup(line)}[/]" if style else escape_markup(line)
+        console.print(text, soft_wrap=True)  # one log line stays one line
+    console.print(
+        f"[dim]{view.path}  ·  debug lines {'on' if view.debug else 'off'}"
+        "  ·  /logs open opens the folder[/]"
+    )
+
+
+def _open_folder(folder: str) -> None:
+    Path(folder).mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        os.startfile(folder)  # type: ignore[attr-defined]  # noqa: S606
+    elif sys.platform == "darwin":
+        subprocess.run(["open", folder], check=False)  # noqa: S603, S607
+    else:
+        subprocess.run(["xdg-open", folder], check=False)  # noqa: S603, S607
+
+
+def _logs_command(services: Services, text: str) -> bool:
+    """/logs, /logs open, /debug on|off: handled here. False for anything else."""
+    words = text.lower().split()
+    if not words or words[0] not in ("/logs", "/log", "/debug"):
+        return False
+    if words[0] == "/debug":
+        on = len(words) < 2 or words[1] in ("on", "yes", "1")
+        services.logs.set_debug(on)
+        console.print(f"Debug lines in the log are now {'on' if on else 'off'}.")
+        return True
+    view = services.logs.view()
+    if len(words) > 1 and words[1] == "open":
+        _open_folder(view.folder)
+        console.print(f"Opened {view.folder}")
+        return True
+    _print_log(view)
+    return True
+
+
+def _offer_unfinished(services: Services) -> str:
+    """At start-up: offer each unfinished autonomous run. Returns the project of a run
+    that was continued (the chat then opens on it), else ""."""
+    opened = ""
+    for item in services.resume.unfinished():
+        console.print(f"\n[bold yellow]Unfinished:[/] {item.title}")
+        console.print("  1 Continue  2 Show what was done  3 Leave it")
+        choice = _pick(3, "  Pick", default=1)
+        if choice == 2:
+            console.print(item.details)
+            console.print("  1 Continue  2 Leave it")
+            choice = 1 if _pick(2, "  Pick", default=1) == 1 else 3
+        if choice == 3:
+            services.resume.leave(item.project, item.job_id)
+            console.print("[dim]Left as it is. /auto resume still continues it later.[/]")
+            continue
+        _continue(services, item)
+        opened = item.project
+    return opened
+
+
+def _continue(services: Services, item: Unfinished) -> None:
+    sink = ConsoleProgressSink(console)
+    try:
+        job = _background(lambda cancel: services.auto.resume(item.project, sink=sink,
+                                                              cancel=cancel))  # fmt: skip
+    except typer.Exit:
+        console.print("[yellow]That stopped early. It is still offered next time.[/]")
+        return
+    console.print(auto_summary(job))
+
+
 def _home_screen(services: Services) -> None:
     home = services.chat.home()
     routes = home.routes
@@ -1409,6 +1508,7 @@ def _chat_loop(
         services = _setup(services)
         if headed:
             services = _services(headless=False)
+        project = _offer_unfinished(services) or project
     try:
         session = services.chat.start(project, resume=resume)
     except SentinelError as exc:
@@ -1444,6 +1544,8 @@ def _chat_loop(
                 if command.lower() in ("/login", "/logout"):
                     _login(services, session.project, forget=command.lower() == "/logout")
                     continue
+                if _logs_command(services, command):
+                    continue
                 try:
                     reply = _background(
                         lambda cancel, text=command: services.chat.turn(
@@ -1474,8 +1576,12 @@ def start(
     no_update: Annotated[
         bool, typer.Option("--no-update", help="Skip the update check (launcher only).")
     ] = False,
+    debug: Annotated[
+        bool, typer.Option("--debug", help="Also write DEBUG lines to sentinel.log.")
+    ] = False,
 ) -> None:
     """Sentinel: a local, terminal-first QA agent. Run with no command to start the chat."""
+    _services().logs.start(debug=debug, command=ctx.invoked_subcommand or "chat")
     if ctx.invoked_subcommand is None:
         _chat_loop(project, resume=False, allow=allow or [], headed=headed, start=True)
 

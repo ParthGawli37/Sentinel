@@ -18,6 +18,7 @@ Switching is meant to go unnoticed:
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -29,6 +30,8 @@ from sentinel.llm.client import AbandonedError, LLMClient, StopSignal
 from sentinel.llm.exam import usable
 from sentinel.llm.stats import ModelStats
 from sentinel.llm.types import Completion, Message, ToolSchema
+
+log = logging.getLogger(__name__)
 
 FallbackHook = Callable[[str, str], None]
 
@@ -133,6 +136,7 @@ class Router:
         nxt = 0
         held: tuple[_Request, Completion] | None = None  # a weaker answer, kept in reserve
         stats = self._health.stats
+        began_all = time.monotonic()
 
         def better(a: str, b: str) -> bool:
             ta, tb = self._tier(a), self._tier(b)
@@ -174,6 +178,10 @@ class Router:
                         continue  # it started answering meanwhile: let it finish
                     # Silent for too long: skip it for a while and ask the next one too.
                     self._health.mark_down(newest.label, newest.client)
+                    log.warning(
+                        "Model %s silent for %.0f s; also asking %s",
+                        newest.label, patience, order[nxt][0],
+                    )  # fmt: skip
                     self._fallback(newest.label, order[nxt][0])
                     start()
                     continue
@@ -183,6 +191,7 @@ class Router:
                         result = fut.result()
                     except ProviderError as exc:
                         errors.append(str(exc))
+                        log.warning("Model %s failed: %s", req.label, exc)
                         self._health.mark_down(req.label, req.client)
                         if not running and held is None and nxt < len(order):
                             self._fallback(req.label, order[nxt][0])
@@ -203,17 +212,30 @@ class Router:
                     if held is not None:
                         held[0].settle(used=False)  # the better model's answer is used
                     req.settle(used=True)
-                    return self._won(req.label, result, tools)
+                    return self._won(req.label, result, tools, began_all)
             if held is not None:
                 held[0].settle(used=True)
-                return self._won(held[0].label, held[1], tools)
+                return self._won(held[0].label, held[1], tools, began_all)
         finally:
             for fut in list(running):
                 drop(fut)  # nobody needs these answers any more: stop paying for them
             pool.shutdown(wait=False, cancel_futures=True)
+        log.error("Every model route failed: %s", " | ".join(errors))
         raise ProviderError("every model route failed: " + " | ".join(errors))
 
-    def _won(self, label: str, result: Completion, tools: list[ToolSchema]) -> Completion:
+    def _won(
+        self, label: str, result: Completion, tools: list[ToolSchema], began: float = 0.0
+    ) -> Completion:
+        u = result.usage
+        log.info(
+            "Model %s answered in %.1f s (%d tokens in, %d out%s)%s",
+            label,
+            time.monotonic() - began if began else 0.0,
+            u.input_tokens,
+            u.output_tokens,
+            ", estimated" if u.estimated else "",
+            " [backup]" if label != self._chain[0][0] else "",
+        )
         good = usable(result, tools)
         if good is not None:  # how usable its answers are counts in its skill score
             self._health.stats.record_quality(label, good)

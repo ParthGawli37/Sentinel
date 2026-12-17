@@ -195,7 +195,8 @@ Sentinel shows its plan, each step and the evidence it saved, and asks before an
 | --- | --- |
 | `sentinel status -p demo` | Recent tasks |
 | `sentinel show <task> -p demo` | Plan, steps, decisions and evidence (with SHA-256) |
-| `sentinel logs <task> -p demo` | Execution log |
+| `sentinel logs <task> -p demo` | Execution log of one run (also as a readable `<task>.log` in the project's `logs` folder) |
+| `sentinel logs` | Sentinel's own log, `sentinel.log` (in chat: `/logs`, `/logs open`, `/debug on`) |
 | `sentinel recover -p demo` | Mark tasks left running by a crash as interrupted |
 | `sentinel report <task> -p demo --pdf` | Rebuild the HTML report, plus a PDF |
 | `sentinel findings list/verify/reject` | Review findings; only a person marks them verified |

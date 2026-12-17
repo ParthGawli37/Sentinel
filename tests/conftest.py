@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import httpx2
 import pytest
 
 from sentinel.adapters.api.http import HttpAdapter
+from sentinel.core.logs import add_secrets, stop_logging
 from sentinel.llm import FakeLLM, LLMClient
 from sentinel.ports import ProgressSink
 from sentinel.services import ProjectService, TaskService
@@ -62,3 +63,12 @@ def fake(*replies: object) -> FakeLLM:
 
 def body(obj: object) -> bytes:
     return json.dumps(obj).encode()
+
+
+@pytest.fixture(autouse=True)
+def _close_log_file() -> Iterator[None]:
+    """A test that starts sentinel.log in its tmp folder must not leave it open for the
+    next test (ADR-025)."""
+    yield
+    stop_logging()
+    add_secrets(())
