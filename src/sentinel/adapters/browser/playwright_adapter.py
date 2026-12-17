@@ -27,6 +27,8 @@ from playwright.sync_api import (
 from playwright.sync_api import Error as PlaywrightError
 from pydantic import BaseModel, Field
 
+from sentinel.policy.risk import assess
+
 _TAG_ELEMENTS_JS = """
 () => {
   const sel = 'a[href], button, input, select, textarea, summary, [role=button], [role=link],' +
@@ -119,6 +121,28 @@ class Element(BaseModel):
         if self.popup:
             extra += " (in open popup)"
         return f"{self.id}: {kind} '{self.label}'{extra}"
+
+
+# What an element says about itself right now (ADR-024): its words, link, ids, classes,
+# and those of its icons, plus the text of the dialog it sits in.
+_ELEMENT_WORDS_JS = """
+(el) => {
+  const attrs = ['aria-label', 'title', 'value', 'name', 'id', 'href', 'class',
+                 'data-test', 'data-testid', 'data-action', 'data-original-title'];
+  const words = [(el.innerText || '').slice(0, 200)];
+  const nodes = [el, ...Array.from(el.querySelectorAll('*')).slice(0, 10)];
+  for (const n of nodes) {
+    for (const a of attrs) {
+      const v = n.getAttribute(a);
+      if (v) words.push(String(v).slice(0, 200));
+    }
+    if (n.tagName && n.tagName.toLowerCase() === 'title') words.push(n.textContent || '');
+  }
+  const box = el.closest('[role=dialog], [role=alertdialog], dialog, .modal, .swal2-popup,' +
+                         ' .oxd-dialog-container-default, .ant-modal, .MuiDialog-root');
+  return {words, dialog: box ? (box.innerText || '').slice(0, 400) : ''};
+}
+"""
 
 
 class StalePageError(Exception):
@@ -297,9 +321,25 @@ class BrowserSession:
         self._api: list[str] = []
         self._dialogs: list[str] = []
         self.dialog_action = "accept"
+        self.risky_allowed = False  # set while a click allowed as risky runs (ADR-024)
         self.prompt_text = ""
         self._last: PageState | None = None
         self.reopened = False  # set when a closed window had to be opened again
+
+    def element_words(self, element_id: str) -> tuple[list[str], str]:
+        """What the element says right now, read from the live page: its words, link,
+        ids and classes (and its icons'), and the text of the dialog it is in. Empty when
+        it cannot be read (the click then reports the problem itself)."""
+        if self._page is None or self._page.is_closed():
+            return [], ""
+        try:
+            handle = self._page.query_selector(f"[data-sentinel-id='{element_id}']")
+            if handle is None:
+                return [], ""
+            raw: Any = handle.evaluate(_ELEMENT_WORDS_JS)
+        except PlaywrightError:
+            return [], ""
+        return [str(w) for w in raw.get("words", [])], str(raw.get("dialog", ""))
 
     @property
     def last_state(self) -> PageState | None:
@@ -385,6 +425,14 @@ class BrowserSession:
                 self._broken.append(f"{failure} {url}")
 
     def _on_dialog(self, dialog: Dialog) -> None:
+        risk = assess(dialog.message) if dialog.type == "confirm" else None
+        if risk is not None and not self.risky_allowed:
+            # "Delete this record?" after a click nobody allowed as risky: say no (ADR-024).
+            self._dialogs.append(
+                f"confirm: '{dialog.message}' (dismissed: it {risk[1]}; a person must allow it)"
+            )
+            dialog.dismiss()
+            return
         self._dialogs.append(f"{dialog.type}: '{dialog.message}' ({self.dialog_action}ed)")
         if self.dialog_action == "accept":
             if dialog.type == "prompt":

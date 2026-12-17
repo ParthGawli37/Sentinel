@@ -26,6 +26,28 @@ recorded no token usage at all, so nobody could see what the hedging cost.
 - `sentinel models rank` and `/models` show each model's tokens, and how many tokens were
   wasted on how many unused answers.
 
+## Sentinel stopping vs the provider stopping
+
+These are two different things:
+
+- **Sentinel's side (built and tested):** on stop, Sentinel shuts down the request's
+  socket and closes the stream. This also wakes a thread that is still waiting for the
+  first token: closing the response alone did not, and the test with a real socket caught
+  that. The server sees the connection end within milliseconds
+  (`tests/unit/test_stream_stop_socket.py`). Sentinel then stops counting tokens for that
+  request, apart from its estimate of what was used so far.
+- **The provider's side (depends on the provider):** whether generation and billing stop
+  when the connection ends is up to the provider. OpenRouter's documentation lists which
+  upstream providers stop processing and billing when a stream is cancelled (for
+  example OpenAI, Anthropic, DeepSeek and Together) and which keep generating and bill the
+  whole answer (for example Groq, Google and Mistral). NVIDIA's forum says remote API
+  calls count against trial credits. If that is per call, a stopped request still uses
+  its credit, and what stopping saves there is time and rate limit. The check script and
+  the credits page will confirm it.
+- `scripts/check_stream_cancel.py` checks Sentinel's side against a real provider with the
+  person's own key. The provider's side can only be confirmed from the provider's usage
+  or credits page.
+
 ## Not done
 
 - Money: no prices are stored (no hardcoded model data, CLAUDE.md rule 7). Tokens are the

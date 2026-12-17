@@ -2,7 +2,7 @@
 
 Checked against `one-command-chat` (PR #7), commit `ab3fc33`, on 17 Dec 2026. That is still the latest commit; nothing has changed since the review. No code has been changed yet.
 
-Status: slices 1 to 3 approved and built (ADR-022, ADR-023, ADR-024), all in PR #8.
+Status: slices 1 and 2 built and checked (ADR-022, ADR-023). Slice 3 (ADR-024) is built but **not complete**: follow-ups F1 and F2 below are still open. All of it is in PR #8.
 
 ## 1. The three code findings
 
@@ -60,3 +60,34 @@ No new agents and no refactor: every change stays inside the existing services, 
 
 1. OK to build slice 1 as a new branch stacked on PR #7?
 2. OK with 4xx on API calls being reported but not failing the step (point 5)?
+
+## 6. Tracked follow-ups (slice 3 is not complete until F1 and F2 are done)
+
+Found during the merge checks on PR #8 (17 Dec 2026). Each has to meet its acceptance criteria before slice 3 counts as complete.
+
+### F1: Pressing Enter to submit a form
+
+Today `browser_press` is always Execute. Pressing Enter in a form submits that form, and the risk check never looks at what the form does.
+
+Acceptance criteria:
+1. `browser_press` with Enter (or a key that submits) is judged by the form the focused element belongs to: the form's submit button(s), `action` URL, id and class names, using the same word lists as clicks (`sentinel.policy.risk`).
+2. Pressing Enter inside a form whose submit is risky needs the same permission as clicking that submit: asked on local and staging, denied when unattended, denied on production.
+3. Enter outside a form, and other keys (Tab, Escape, arrows), stay Execute.
+4. Real-browser tests: a delete form submitted with Enter is denied when unattended; a search form submitted with Enter still works; an allowed submit goes through, including its confirm.
+5. The audit records the raised permission.
+
+### F2: HTTP API writes
+
+Today the only model-facing HTTP tool is `http_get` (Read). A GET or an opened page whose address deletes data (`/users/7/delete`, `?action=remove`) now needs Delete (done in PR #8). There is no tool for POST/PUT/PATCH/DELETE yet. It comes with the planned API-testing step.
+
+Acceptance criteria (for whichever change adds an HTTP write tool):
+1. The method sets the base permission: POST and PUT need Write, PATCH needs Modify, DELETE needs Delete. GET and HEAD stay Read.
+2. Address and body words add to it, the same way as clicks: payments, transfers and notifications need Modify.
+3. Production: every write method is denied, and DELETE is denied even with a grant (blueprint 10.2). Unclassified hosts: denied.
+4. Unattended runs only do API writes on local and test targets, and only with a grant the person gave for that run.
+5. Request bodies are redacted in evidence and audit (no secrets or tokens), and every call stores its evidence.
+6. Headless tests for each method by environment, plus one for a GET to a deleting address.
+
+### F3: Elements that say nothing (known limit, not a blocker)
+
+A clickable element with no label, id, class, icon, link, data attribute or confirm dialog cannot be told apart from a harmless one. That is rare in real apps, but it happens with canvas apps and fully custom widgets. `test_known_limit_an_element_with_no_words_at_all` keeps this visible. A future option is to read the element's click handler or its nearest labelled container. Not planned unless a real app needs it.

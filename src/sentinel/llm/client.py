@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import socket
 import threading
 from collections.abc import Callable
 from typing import Any, Protocol, cast
@@ -50,6 +51,20 @@ class StopSignal:
                 return
         with contextlib.suppress(Exception):
             cb()
+
+
+def _hang_up(stream: openai.Stream[ChatCompletionChunk]) -> None:
+    """End a stream from another thread, at once. Closing the response alone does not
+    wake a thread blocked waiting for the next byte (e.g. a model still thinking before
+    its first token), so the socket is shut down first: the blocked read returns and
+    the provider sees the connection end."""
+    with contextlib.suppress(Exception):
+        net: Any = stream.response.extensions.get("network_stream")
+        sock: Any = net.get_extra_info("socket") if net is not None else None
+        if sock is not None:
+            sock.shutdown(socket.SHUT_RDWR)
+    with contextlib.suppress(Exception):
+        stream.close()
 
 
 class AbandonedError(ProviderError):
@@ -190,7 +205,7 @@ class OpenAICompatClient:
                 raise AbandonedError(f"{self.provider}:{self.model}", spent())
             stream = self._open_stream(kwargs)
             if stop is not None:
-                stop.on_set(stream.close)
+                stop.on_set(lambda: _hang_up(stream))
             with stream:
                 for chunk in stream:
                     if stop is not None and stop.is_set():
@@ -224,7 +239,7 @@ class OpenAICompatClient:
             if isinstance(exc, openai.APIError):
                 raise ProviderError(f"{self.provider}:{self.model} failed: {exc}") from exc
             raise
-        if stop is not None and stop.is_set() and not started:
+        if stop is not None and stop.is_set():  # cut off: what arrived is not an answer
             raise AbandonedError(f"{self.provider}:{self.model}", spent())
         if not started:
             raise ProviderError(f"{self.provider}:{self.model} returned nothing")

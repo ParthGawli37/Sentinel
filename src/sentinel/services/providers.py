@@ -340,6 +340,10 @@ class ProviderService:
         """Configured key values, so they can be redacted everywhere."""
         return [k for p in PROVIDERS.values() if p.key_env and (k := self._env.get(p.key_env))]
 
+    def client(self, spec: str) -> OpenAICompatClient:
+        """One model's client with its saved key (diagnostics, e.g. the stream-stop check)."""
+        return self._client(ModelRoute.parse(spec))
+
     def _client(self, route: ModelRoute, last: bool = True) -> OpenAICompatClient:
         provider = get_provider(route.provider)
         key = resolve_key(provider, self._env)

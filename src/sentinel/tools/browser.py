@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, HttpUrl
 
 from sentinel.adapters.browser.playwright_adapter import BrowserSession, PageState
 from sentinel.policy.engine import Permission
-from sentinel.policy.risk import assess
+from sentinel.policy.risk import assess, assess_click, assess_url
 from sentinel.tools.common import ScreenTracker
 from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
 from sentinel.workspace.knowledge import KnowledgeStore
@@ -86,13 +86,36 @@ def browser_tools(
     """``login`` returns the project's saved test login (or None): ``browser_login``
     types it without the model ever seeing the password."""
 
-    def risky(a: ElementArgs) -> tuple[Permission, str] | None:
-        """A click that deletes, pays or sends needs more than Execute (ADR-024)."""
+    def risky_element(element_id: str) -> tuple[Permission, str] | None:
+        """A click that deletes, pays or sends needs more than Execute (ADR-024). Judged
+        from what the model saw and from the live element (classes, icons, the dialog
+        it confirms), so an icon-only or relabelled button is caught too."""
         state = session.last_state
-        el = state.element(a.element) if state is not None else None
+        el = state.element(element_id) if state is not None else None
         if el is None:
-            return None
-        return assess(el.label, el.hint, el.href.split("?", 1)[0])
+            return None  # unknown ID: the click refuses it
+        words, dialog = session.element_words(element_id)
+        return assess_click(el.label, [el.hint, el.href.split("?", 1)[0], *words], dialog)
+
+    def risky(a: ElementArgs) -> tuple[Permission, str] | None:
+        return risky_element(a.element)
+
+    def risky_select(a: SelectArgs) -> tuple[Permission, str] | None:
+        """Picking "Delete selected" in an actions dropdown is a delete too. Judged by the
+        option picked, not the dropdown (which lists every option)."""
+        return assess(a.option)
+
+    def risky_login(a: LoginArgs) -> tuple[Permission, str] | None:
+        return risky_element(a.submit_element) if a.submit_element else None
+
+    def allowing_risk[T](risk: tuple[Permission, str] | None, act: Callable[[], T]) -> T:
+        """The pipeline only runs a risky action once it is allowed: let its own
+        "Are you sure?" confirm through, and only while it runs."""
+        session.risky_allowed = risk is not None
+        try:
+            return act()
+        finally:
+            session.risky_allowed = False
 
     def capture() -> tuple[str, bytes]:
         return session.current_url, session.screenshot()
@@ -140,7 +163,8 @@ def browser_tools(
         return page_output(session.goto(str(a.url)), ctx, "opened")
 
     def click(a: ElementArgs, ctx: ToolContext) -> ToolOutput:
-        return page_output(session.click(a.element), ctx, f"clicked {a.element}")
+        state = allowing_risk(risky(a), lambda: session.click(a.element))
+        return page_output(state, ctx, f"clicked {a.element}")
 
     def fill(a: FillArgs, ctx: ToolContext) -> ToolOutput:
         return page_output(session.fill(a.element, a.text), ctx, f"typed into {a.element}")
@@ -152,13 +176,15 @@ def browser_tools(
         return page_output(session.read(), ctx, "read")
 
     def dblclick(a: ElementArgs, ctx: ToolContext) -> ToolOutput:
-        return page_output(session.double_click(a.element), ctx, f"double-clicked {a.element}")
+        state = allowing_risk(risky(a), lambda: session.double_click(a.element))
+        return page_output(state, ctx, f"double-clicked {a.element}")
 
     def hover(a: ElementArgs, ctx: ToolContext) -> ToolOutput:
         return page_output(session.hover(a.element), ctx, f"hovered {a.element}")
 
     def select(a: SelectArgs, ctx: ToolContext) -> ToolOutput:
-        return page_output(session.select(a.element, a.option), ctx, f"selected in {a.element}")
+        state = allowing_risk(risky_select(a), lambda: session.select(a.element, a.option))
+        return page_output(state, ctx, f"selected in {a.element}")
 
     def drag(a: DragArgs, ctx: ToolContext) -> ToolOutput:
         state = session.drag(a.element, a.target, a.dx, a.dy)
@@ -234,6 +260,7 @@ def browser_tools(
             Permission.READ,
             lambda a: str(a.url),
             open_,
+            risk=lambda a: assess_url(str(a.url)),
         ),
         ToolSpec(
             "browser_click",
@@ -284,6 +311,7 @@ def browser_tools(
             Permission.EXECUTE,
             here,
             select,
+            risk=risky_select,
         ),
         ToolSpec(
             "browser_drag",
@@ -327,6 +355,7 @@ def browser_tools(
             Permission.EXECUTE,
             here,
             log_in,
+            risk=risky_login,
         ),
         ToolSpec(
             "browser_read",

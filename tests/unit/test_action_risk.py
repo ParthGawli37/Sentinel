@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from sentinel.adapters.browser.playwright_adapter import Element, PageState
 from sentinel.evidence import EvidenceStore
 from sentinel.policy import AuditLog, Decision, EnvClass, Permission, PolicyEngine
-from sentinel.policy.risk import assess
+from sentinel.policy.risk import assess, assess_click, assess_url, is_generic_confirm
 from sentinel.ports import HeadlessApprovalPort
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.storage.db import Database
@@ -72,6 +72,11 @@ class _Session:
 
     def screenshot(self) -> bytes:
         return b"png"
+
+    risky_allowed = False
+
+    def element_words(self, element_id: str) -> tuple[list[str], str]:
+        return [], ""
 
 
 def _pipe(
@@ -142,3 +147,34 @@ def test_a_tool_without_risk_uses_its_own_permission(tmp_path: Path) -> None:
         classify=lambda _t: EnvClass.STAGING,
     )
     assert pipe.invoke("plain", {}, CTX).ok
+
+
+def test_generic_confirm_buttons_take_the_risk_of_their_dialog() -> None:
+    dialog = "Delete employee John? This cannot be undone."
+    assert is_generic_confirm("Yes") and is_generic_confirm("OK!")
+    assert is_generic_confirm("Yes, I'm sure") and not is_generic_confirm("Cancel")
+    found = assess_click("Yes", [], dialog)
+    assert found is not None and found[0] is Permission.DELETE
+    assert "confirmed in a dialog" in found[1]
+    assert assess_click("Cancel", [], dialog) is None  # backing out is always fine
+    assert assess_click("OK", [], "Your changes were saved.") is None
+
+
+def test_hidden_characters_and_ids_do_not_hide_risky_words() -> None:
+    assert assess("De\u200blete") is not None  # zero-width space
+    assert assess("Re\u00admove") is not None  # soft hyphen
+    assert assess("", "deleteUserBtn") is not None  # camelCase id
+    assert assess("", "bi bi-trash") is not None  # icon class
+    assert assess_click("Save", ["", "", "delete-user"]) is not None  # data-action
+
+
+def test_opening_or_fetching_a_delete_link_is_a_delete(tmp_path: Path) -> None:
+    assert assess_url("https://hr.test/users/7/delete") is not None
+    assert assess_url("https://hr.test/api?action=remove&id=3") is not None
+    assert assess_url("https://hr.test/deleted-items") is None
+    assert assess_url("https://blog.test/post/1") is None  # viewing, not posting
+    assert assess_url("https://shop.test/checkout") is None  # the page, not the payment
+    pipe, _session, approvals, _ = _pipe(tmp_path, EnvClass.STAGING, False, [Permission.EXECUTE])
+    obs = pipe.invoke("browser_open", {"url": "https://hr.test/users/7/delete"}, CTX)
+    assert obs.decision is Decision.DENY and "in the address" in obs.text
+    assert approvals.requests[-1].permission == "delete"
