@@ -47,6 +47,35 @@ Then data checks: the model writes "this figure on page A should equal the total
 page B" rules from the workflows; Sentinel re-reads both pages and compares the
 numbers itself (deterministic, so a mismatch can be Verified).
 
+## After the fixes: steps from the QA workflow Parth shared (approved 17 Dec)
+
+Parth compared Sentinel with a published 17-step QA agent workflow and said yes to
+adding these, after slices 1-4 above. Plan each one in detail before building.
+
+5. **Requirement review.** `/review FILE` (PRD, spec, user story; .md, .docx, .pdf, or
+   pasted text): Sentinel lists unclear or missing points as questions, and maps each
+   acceptance criterion to at least one scenario (a small traceability table in the
+   workbook). It does not guess answers; open questions stay open until a person
+   answers. Jira and Figma are out of scope for now.
+6. **Layer check (UI vs API).** When a screen shows a wrong value, Sentinel reads the
+   API call behind that screen (already captured by the browser) and compares: API
+   right + screen wrong = front-end bug; API wrong = back-end bug. The finding says which
+   layer, with both pieces of evidence. Read-only; no API writes.
+7. **Release go/no-go summary.** `/release NAME`: coverage per module and role, open
+   findings by severity and layer, risks and open questions, from stored records.
+   Sentinel recommends; only a person signs off (a `/signoff` records who and when).
+8. **Hard rules written down and tested** (most already hold; this makes them
+   explicit in CLAUDE.md, ADRs and tests):
+   - No Pass without evidence: a case result without evidence IDs is refused.
+   - Drafts first, a person confirms: nothing is filed or sent outside Sentinel
+     without a yes (cases need approval, ADR-014; findings stay Unverified).
+   - The bug goes to the layer that is wrong (item 6).
+   - Only a person signs off a release (item 7); only a person or a deterministic
+     replay marks a finding Verified (CLAUDE.md rule 5).
+
+Chart of Sentinel's own workflow, as built today plus these planned steps:
+`docs/images/sentinel-workflow.png` (also published as a page).
+
 ## Not changed
 
 One agent loop, policy pipeline, keyring for passwords, reports from stored records.
