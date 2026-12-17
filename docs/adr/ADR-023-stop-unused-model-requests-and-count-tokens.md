@@ -48,6 +48,25 @@ These are two different things:
   person's own key. The provider's side can only be confirmed from the provider's usage
   or credits page.
 
+## Checked against a real provider (17 Dec 2026)
+
+Parth ran `scripts/check_stream_cancel.py` on his PC against NVIDIA NIM
+(`nemotron-3-ultra-550b-a55b`):
+
+| Check | Result |
+|---|---|
+| Full answer | 28.0 s, first token after 2.8 s, 1530 output tokens; NIM sends usage in streams |
+| Stop mid-answer | Sentinel ended 0 ms after the stop, 4.1 s in (instead of 28 s) |
+| Stop before the first token | Sentinel ended 17 ms after the stop |
+
+What this proves: Sentinel stops reading and closes the connection at once, in both cases,
+on Windows and against the real provider. What it does not prove: that NIM then stopped
+generating, or what it charged. That is only visible on NIM's credits page.
+
+The run also showed that a thinking model's early chunks are thinking text, not answer
+text, so the wasted estimate read ~0 output tokens. Thinking text (`reasoning_content` /
+`reasoning`) now counts in the estimate, because it is paid for too.
+
 ## Not done
 
 - Money: no prices are stored (no hardcoded model data, CLAUDE.md rule 7). Tokens are the

@@ -188,12 +188,15 @@ class OpenAICompatClient:
             kwargs["tools"] = [_tool_wire(t) for t in tools]
             kwargs["tool_choice"] = "auto"
         text: list[str] = []
+        thought: list[str] = []
         calls: dict[int, dict[str, str]] = {}
         started = False
         usage: Usage | None = None
 
         def spent() -> Usage:
-            out = "".join(text) + "".join(c["name"] + c["args"] for c in calls.values())
+            # Thinking tokens are paid for too, though they are not part of the answer.
+            out = "".join(text) + "".join(thought)
+            out += "".join(c["name"] + c["args"] for c in calls.values())
             return Usage(
                 input_tokens=request_tokens(messages, tools),
                 output_tokens=estimate_tokens(out),
@@ -223,6 +226,10 @@ class OpenAICompatClient:
                     delta = chunk.choices[0].delta
                     if delta.content:
                         text.append(delta.content)
+                    extra: dict[str, Any] = delta.model_extra or {}
+                    for key in ("reasoning_content", "reasoning"):  # thinking models
+                        if isinstance(extra.get(key), str):
+                            thought.append(extra[key])
                     for tc in delta.tool_calls or []:
                         slot = calls.setdefault(tc.index, {"id": "", "name": "", "args": ""})
                         if tc.id:
