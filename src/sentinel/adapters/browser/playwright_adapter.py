@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
@@ -19,6 +20,7 @@ from playwright.sync_api import (
     BrowserContext,
     ConsoleMessage,
     Dialog,
+    Download,
     Frame,
     Locator,
     Page,
@@ -32,7 +34,7 @@ from pydantic import BaseModel, Field
 
 from sentinel.policy.risk import assess
 
-_TAG_ELEMENTS_JS = """
+_TAG_ELEMENTS_JS = r"""
 (args) => {
   const start = args.start, limit = args.limit;
   const sel = 'a[href], button, input, select, textarea, summary, [role=button], [role=link],' +
@@ -58,6 +60,7 @@ _TAG_ELEMENTS_JS = """
     old.removeAttribute('data-sentinel-id');
   }
   const out = [];
+  const unnamed = {};
   let n = start;
   const seen = new Set();
   const vw = window.innerWidth, vh = window.innerHeight;
@@ -84,24 +87,102 @@ _TAG_ELEMENTS_JS = """
     if (el.querySelector(sel)) return false;
     return (el.innerText || el.getAttribute('aria-label') || el.title || '').trim() !== '';
   };
+  // Icon-only controls: name them by their icon (fa-trash -> "trash icon") or picture.
+  const iconName = (el) => {
+    const nodes = [el, ...Array.from(el.querySelectorAll('*')).slice(0, 8)];
+    for (const k of nodes) {
+      const t = k.getAttribute('aria-label') || k.getAttribute('title') || k.getAttribute('alt');
+      if (t && t.trim()) return t.trim();
+      if (k.tagName.toLowerCase() === 'title' && k.textContent.trim()) return k.textContent.trim();
+    }
+    for (const k of nodes) {
+      const cls = k.getAttribute('class') || '';
+      const m = cls.match(
+        /(?:^|\s)(?:fa[srlbd]?|uil|uit|bi|mdi|ti|ri|icon|glyphicon|lucide)-([a-z][a-z0-9-]*)/i);
+      if (m && !/^(solid|regular|light|brands|lg|xs|sm|fw|button|btn)$/i.test(m[1])) {
+        return m[1].replace(/-/g, ' ') + ' icon';
+      }
+      const src = k.tagName === 'IMG' ? (k.getAttribute('src') || '') : '';
+      if (src) return src.split('/').pop().split('?')[0].replace(/\.[a-z0-9]+$/i, '') + ' image';
+    }
+    return '';
+  };
+  // Words around an icon-only control ("multiply icon" next to the tag "node").
+  const nearText = (el) => {
+    let up = el.parentElement;
+    for (let i = 0; up && i < 3; i++, up = up.parentElement) {
+      const t = (up.innerText || '').trim().replace(/\s+/g, ' ');
+      if (t) return t.slice(0, 40);
+    }
+    return '';
+  };
+  // Form libraries often put the field's label beside it instead of using <label for>:
+  // the nearest label-like element before it in the same small group ("Username").
+  const fieldLabel = (el) => {
+    let up = el.parentElement;
+    for (let i = 0; up && i < 3; i++, up = up.parentElement) {
+      const labs = Array.from(up.querySelectorAll('label, [class*=label]'))
+        .filter(l => !l.contains(el) && (l.compareDocumentPosition(el) & 4) &&
+                     (l.innerText || '').trim());
+      if (labs.length) {
+        return labs[labs.length - 1].innerText.trim().replace(/\s+/g, ' ').slice(0, 40);
+      }
+      if (up.querySelectorAll('input, select, textarea').length > 1) break;
+    }
+    return '';
+  };
+  // Checkboxes, radios and file inputs that are hidden behind a styled <label> (star
+  // ratings, toggle switches, "Choose file" buttons): the label is what a person clicks.
+  const standIn = (el, root, popup) => {
+    if (el.tagName !== 'INPUT' || !/^(checkbox|radio|file)$/i.test(el.type)) return null;
+    const lab = (el.id && root.querySelector('label[for="' + CSS.escape(el.id) + '"]')) ||
+                el.closest('label');
+    return lab && shown(lab, popup) ? lab : null;
+  };
   const add = (el, root, shadow, popup) => {
     if (n - start >= limit || seen.has(el)) return;
     seen.add(el);
-    if (!shown(el, popup)) return;
+    let target = el;
+    if (!shown(el, popup)) {
+      target = standIn(el, root, popup);
+      if (target === null || seen.has(target)) return;
+      seen.add(target);
+    }
     n += 1;
     const id = 'e' + n;
-    el.setAttribute('data-sentinel-id', id);
+    target.setAttribute('data-sentinel-id', id);
     const tag = el.tagName;
     const forLabel = el.id
       ? root.querySelector('label[for="' + CSS.escape(el.id) + '"]') : null;
     const ownText = (tag === 'SELECT' || tag === 'TEXTAREA') ? '' : (el.innerText || '');
     const isChoice = tag === 'INPUT' && /^(checkbox|radio)$/i.test(el.type);
-    const label = [
-      el.getAttribute('aria-label'), forLabel && forLabel.innerText, ownText,
+    const fieldName = fieldLabel(el);
+    let label = [
+      el.getAttribute('aria-label'), forLabel && forLabel.innerText,
+      tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' ? fieldName : '', ownText,
       el.getAttribute('placeholder'),
       isChoice || /^password$/i.test(el.type) ? el.id : el.value, el.getAttribute('name'),
       el.getAttribute('title'), el.id
-    ].map(v => (v || '').trim().replace(/\\s+/g, ' ')).find(v => v) || '';
+    ].map(v => (v || '').trim().replace(/\s+/g, ' ')).find(v => v) || '';
+    // A custom dropdown showing its value ("-- Select --") under a field label.
+    if (fieldName && ownText.trim() && !label.includes(fieldName) &&
+        !el.matches('a, button, [role=button], [role=option], [role=menuitem]')) {
+      label = fieldName + ': ' + label;
+    }
+    if (!label) {
+      const icon = iconName(target);
+      const near = icon ? nearText(target) : '';
+      label = icon && near && near !== icon ? icon + " (next to '" + near + "')" : icon;
+    }
+    if (!label) {
+      // Nothing to read at all (a bare SVG): its class and its place, "icon button 2".
+      const cls = (target.getAttribute('class') || '').trim().split(/\s+/)[0] || '';
+      if (cls) {
+        const base = cls.replace(/[-_]+/g, ' ');
+        unnamed[base] = (unnamed[base] || 0) + 1;
+        label = base + ' ' + unnamed[base];
+      }
+    }
     const options = el.tagName === 'SELECT'
       ? Array.from(el.options).slice(0, 15).map(o => o.label || o.value) : [];
     out.push({
@@ -111,7 +192,7 @@ _TAG_ELEMENTS_JS = """
       label: label.slice(0, 80), href: el.getAttribute('href') || '',
       hint: (el.id || el.getAttribute('data-test') || el.getAttribute('data-testid') || '')
         .slice(0, 60),
-      options, shadow, popup
+      options, shadow, popup, stand_in: target !== el
     });
   };
   // One pass over the page: script-only clickables, and floating panels (fixed or
@@ -183,6 +264,7 @@ class Element(BaseModel):
     popup: bool = False  # inside an open dropdown, menu or dialog
     hint: str = ""  # the element's id or test id, to tell same-label elements apart
     frame: str = ""  # the embedded frame (iframe) it is in, by its title; "" for the page
+    stand_in: bool = False  # a hidden input, reached through the label drawn for it
 
     def describe(self) -> str:
         kind = f"{self.tag}[{self.type}]" if self.type else self.tag
@@ -193,6 +275,8 @@ class Element(BaseModel):
             extra += f" #{self.hint}"
         if self.shadow:
             extra += " (in shadow DOM)"
+        if self.stand_in:
+            extra += " (click its label)" if self.type != "file" else " (file picker)"
         if self.frame:
             extra += f" (in frame '{self.frame}')"
         if self.popup:
@@ -223,6 +307,76 @@ _ELEMENT_WORDS_JS = """
 
 
 MAX_ELEMENTS = 150  # listed per page, frames included
+
+_SET_RANGE_JS = """(el, value) => {
+  const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  set.call(el, value);
+  el.dispatchEvent(new Event('input', {bubbles: true}));
+  el.dispatchEvent(new Event('change', {bubbles: true}));
+  return el.value;
+}"""
+
+
+# Counts window.open calls, so a click that opens a window can wait for it to appear.
+_COUNT_OPENS_JS = """(() => {
+  const open = window.open;
+  window.open = function (...args) {
+    window.__sentinelOpens = (window.__sentinelOpens || 0) + 1;
+    return open.apply(this, args);
+  };
+})();"""
+
+
+_MARK_PARENT_MENUS_JS = """(el) => {
+  for (const old of document.querySelectorAll('[data-sentinel-hover]')) {
+    old.removeAttribute('data-sentinel-hover');
+  }
+  const chain = [];
+  for (let up = el.parentElement; up && up !== document.body; up = up.parentElement) {
+    if (up.matches('li, [role=menuitem], [aria-haspopup], .dropdown, .dropdown-submenu')) {
+      chain.push(up);
+    }
+  }
+  chain.reverse().forEach((a, i) => a.setAttribute('data-sentinel-hover', String(i)));
+  return chain.length;
+}"""
+
+# Text inside open shadow roots, which the page's own text leaves out.
+_SHADOW_TEXT_JS = """() => {
+  const out = [];
+  const walk = (root) => {
+    for (const host of root.querySelectorAll('*')) {
+      if (!host.shadowRoot) continue;
+      const t = Array.from(host.shadowRoot.childNodes)
+        .filter(n => n.nodeName !== 'STYLE' && n.nodeName !== 'SCRIPT')
+        .map(n => (n.innerText !== undefined ? n.innerText : n.textContent) || '')
+        .join(' ').trim();
+      if (t) out.push(t);
+      walk(host.shadowRoot);
+    }
+  };
+  walk(document);
+  return out.join(' | ').slice(0, 1500);
+}"""
+
+
+def _opens(page: Page) -> int:
+    if page.is_closed():
+        return 0
+    try:
+        return int(page.evaluate("() => window.__sentinelOpens || 0"))
+    except PlaywrightError:
+        return 0
+
+
+def _size(n: int) -> str:
+    return (
+        f"{n} bytes"
+        if n < 1024
+        else f"{n / 1024:.1f} KB"
+        if n < 1024**2
+        else f"{n / 1024**2:.1f} MB"
+    )
 
 
 def _covered_by(error: str) -> str:
@@ -318,6 +472,7 @@ class PageState(BaseModel):
     api_calls: list[str] = Field(default_factory=list[str])  # the page's fetch/XHR calls
     dialogs: list[str] = Field(default_factory=list[str])
     windows: list[str] = Field(default_factory=list[str])  # every open window, this one marked
+    downloads: list[str] = Field(default_factory=list[str])  # files the page downloaded
     action: str = ""
 
     def element(self, element_id: str) -> Element | None:
@@ -341,6 +496,8 @@ class PageState(BaseModel):
             )
         if self.dialogs:
             lines.append("Dialogs shown: " + " | ".join(self.dialogs[:5]))
+        if self.downloads:
+            lines.append("Files downloaded: " + " | ".join(self.downloads[:5]))
         if len(self.windows) > 1:
             lines.append(
                 "Open browser windows (browser_windows switches or closes them): "
@@ -400,8 +557,11 @@ class BrowserSession:
         channel: str | None = None,
         headless: bool = True,
         cookies: CookieJar | None = None,
+        downloads: Path | None = None,
     ) -> None:
         self.channel = channel or default_channel()
+        self._downloads_dir = downloads
+        self._downloads: list[str] = []
         self.headless = headless
         self._cookies = cookies
         self._context: BrowserContext | None = None
@@ -419,6 +579,7 @@ class BrowserSession:
         self._last: PageState | None = None
         self.reopened = False  # set when a closed window had to be opened again
         self._frames: dict[str, Frame] = {}  # element ID -> the iframe it is in
+        self._frame_names: dict[str, Frame] = {}  # visible iframes by title
         self._watched: list[Page] = []  # windows whose events Sentinel listens to
         self._opened: list[Page] = []  # windows the site opened since the last look
         self._behind: list[Page] = []  # windows left for a newer one, to go back to
@@ -479,6 +640,7 @@ class BrowserSession:
                 with contextlib.suppress(PlaywrightError, ValueError, TypeError):
                     context.add_cookies(self._cookies.load())  # type: ignore[arg-type]
             context.on("page", self._on_window)
+            context.add_init_script(_COUNT_OPENS_JS)
             self._context = context
             self._page = self._new_page(context)
         return self._page
@@ -498,6 +660,29 @@ class BrowserSession:
         page.on("response", self._on_response)
         page.on("requestfailed", self._on_request_failed)
         page.on("dialog", self._on_dialog)
+        page.on("download", self._on_download)
+
+    def _on_download(self, download: Download) -> None:
+        """Keep a file the site downloads, and say its name and size, as a tester checks."""
+        folder = self._downloads_dir or Path(tempfile.gettempdir()) / "sentinel-downloads"
+        name = Path(download.suggested_filename).name or "download"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / name
+            download.save_as(path)
+            size = path.stat().st_size
+        except (PlaywrightError, OSError) as exc:
+            self._downloads.append(f"'{name}' did not download ({exc.__class__.__name__})")
+            return
+        self._downloads.append(f"'{name}' ({_size(size)}) saved to {path}")
+
+    def _wait_for_window(self, page: Page, seconds: float = 10.0) -> None:
+        """The click opened a window (window.open, a target=_blank link). The browser only
+        reports it once its first page answers: wait for it, like a person would."""
+        waited = 0.0
+        while not self._opened and waited < seconds and not page.is_closed():
+            page.wait_for_timeout(100)
+            waited += 0.1
 
     def _follow_new_window(self) -> None:
         """Move to the newest window the site opened, as a person would; remember the
@@ -672,6 +857,7 @@ class BrowserSession:
             api_calls=list(self._api),
             dialogs=list(self._dialogs),
             windows=self._window_names(page),
+            downloads=list(self._downloads),
             action=action,
         )
         self._acting = None
@@ -680,6 +866,7 @@ class BrowserSession:
         self._broken.clear()
         self._api.clear()
         self._dialogs.clear()
+        self._downloads.clear()
         self._last = state
         return state
 
@@ -695,6 +882,7 @@ class BrowserSession:
                 raw = page.evaluate(_TAG_ELEMENTS_JS, {"start": 0, "limit": MAX_ELEMENTS})
                 raw += self._read_frames(page, len(raw))
                 text = page.inner_text("body") if page.query_selector("body") else ""
+                text += self._hidden_text(page)
             except PlaywrightError as exc:
                 if attempt >= 2 or not _navigating(exc):
                     raise
@@ -705,11 +893,26 @@ class BrowserSession:
             page.wait_for_timeout(500)
         return raw, text
 
+    def _hidden_text(self, page: Page) -> str:
+        """Text the page's own text misses: inside shadow DOM and inside iframes."""
+        extra = ""
+        with contextlib.suppress(PlaywrightError):
+            shadow = str(page.evaluate(_SHADOW_TEXT_JS))
+            if shadow:
+                extra += f" [shadow DOM] {shadow}"
+        for name, frame in self._frame_names.items():
+            with contextlib.suppress(PlaywrightError):
+                inner = frame.inner_text("body", timeout=2_000)
+                if inner.strip():
+                    extra += f" [frame '{name}'] {inner[:800]}"
+        return extra
+
     def _read_frames(self, page: Page, start: int) -> list[dict[str, Any]]:
         """Elements inside visible iframes (payment forms, embedded editors, chat
         widgets), numbered on from the page's own. Each frame is read on its own, so one
         that will not answer does not stop the rest."""
         self._frames = {}
+        self._frame_names = {}
         found: list[dict[str, Any]] = []
         for frame in page.frames[1:]:
             room = MAX_ELEMENTS - start - len(found)
@@ -725,6 +928,7 @@ class BrowserSession:
                     or holder.get_attribute("id")
                     or frame.url[:60]
                 )
+                self._frame_names[name] = frame
                 items: list[dict[str, Any]] = frame.evaluate(
                     _TAG_ELEMENTS_JS, {"start": start + len(found), "limit": room}
                 )
@@ -738,6 +942,7 @@ class BrowserSession:
 
     def goto(self, url: str) -> PageState:
         page = self._ensure()
+        self._opened.clear()  # a window that opened earlier is not where this goes
         try:
             resp = page.goto(url, wait_until="domcontentloaded", timeout=30_000)
         except PlaywrightError as exc:
@@ -801,12 +1006,26 @@ class BrowserSession:
     def click(self, element_id: str) -> PageState:
         page, loc, desc = self._target(element_id)
         before = page.url
+        opens = _opens(page)
+        new_tab = False
+        with contextlib.suppress(PlaywrightError):
+            new_tab = bool(
+                loc.evaluate("e => (e.closest('a,form') || {}).target === '_blank'", timeout=2_000)
+            )
+        note = ""
         try:
             loc.click(timeout=10_000)
         except PlaywrightError as exc:
             # The click went through and the page moved on (a login, a link): that is
             # success, not an error. Anything else is a real failure.
-            if page.url == before and not _navigating(exc):
+            if (
+                page.url == before
+                and not _navigating(exc)
+                and _covered_by(str(exc))
+                and self._through_parent_menus(element_id, loc)
+            ):
+                note = " (after pointing at the menu it is in, as its sub-menu needs)"
+            elif page.url == before and not _navigating(exc):
                 el = self._last.element(element_id) if self._last is not None else None
                 popup = self._last is not None and any(e.popup for e in self._last.elements)
                 if popup and el is not None and not el.popup:
@@ -830,10 +1049,31 @@ class BrowserSession:
                     ) from exc
                 raise
         self._settle(page)
+        if new_tab or _opens(page) > opens:
+            self._wait_for_window(page)
         if page.url != before and not page.is_closed():
             with contextlib.suppress(PlaywrightError):
                 page.wait_for_load_state("load", timeout=5_000)
-        return self._state(action=f"clicked {desc}")
+        return self._state(action=f"clicked {desc}{note}")
+
+    def _through_parent_menus(self, element_id: str, loc: Locator) -> bool:
+        """A sub-menu item only takes clicks while its parent menu is pointed at (a
+        person moves the mouse through "Share >" to "Twitter"). Point at each parent menu
+        item, outermost first, then click. False when there is none or it still fails."""
+        try:
+            count = int(loc.evaluate(_MARK_PARENT_MENUS_JS, timeout=2_000))
+            if not count:
+                return False
+            frame = self._frames.get(element_id)
+            where = frame if frame is not None and not frame.is_detached() else None
+            for i in range(count):
+                sel = f"[data-sentinel-hover='{i}']"
+                target = where.locator(sel) if where is not None else self._ensure().locator(sel)
+                target.first.hover(timeout=3_000)
+            loc.click(timeout=3_000)
+        except PlaywrightError:
+            return False
+        return True
 
     def wait_for_change(self, before_url: str, seconds: float = 15.0) -> PageState:
         """After a submit (a login): wait until the page moves on or shows a message.
@@ -859,6 +1099,20 @@ class BrowserSession:
         self._settle(page)
         return self._state(action=f"double-clicked {desc}")
 
+    def right_click(self, element_id: str | None = None) -> PageState:
+        """Open the right-click (context) menu on an element, or on the middle of the
+        page when none is named."""
+        if element_id:
+            page, loc, desc = self._target(element_id)
+            loc.click(button="right", timeout=10_000)
+        else:
+            page = self._ensure()
+            size = page.viewport_size or {"width": 1280, "height": 800}
+            page.mouse.click(size["width"] / 2, size["height"] / 2, button="right")
+            desc = "the middle of the page"
+        self._settle(page)
+        return self._state(action=f"right-clicked {desc}")
+
     def hover(self, element_id: str) -> PageState:
         page, loc, desc = self._target(element_id)
         loc.hover(timeout=10_000)
@@ -869,6 +1123,14 @@ class BrowserSession:
         """``shown_as`` names what was typed instead of showing it ("the saved password")."""
         page, loc, desc = self._target(element_id)
         shown = shown_as or repr(text)
+        kind = ""
+        with contextlib.suppress(PlaywrightError):
+            kind = str(loc.get_attribute("type", timeout=2_000) or "").lower()
+        if kind == "range" and not shown_as:
+            # A slider: set it to the value as if dragged there, and let the page react.
+            loc.evaluate(_SET_RANGE_JS, text, timeout=5_000)
+            self._settle(page)
+            return self._state(action=f"set {desc} to {text}")
         try:
             loc.fill(text, timeout=10_000)
         except PlaywrightError as exc:
@@ -928,7 +1190,16 @@ class BrowserSession:
 
     def upload(self, element_id: str, files: list[Path]) -> PageState:
         page, loc, desc = self._target(element_id)
-        loc.set_input_files([str(f) for f in files], timeout=10_000)
+        is_input = bool(loc.evaluate("e => e.tagName === 'INPUT'", timeout=5_000))
+        if is_input:
+            loc.set_input_files([str(f) for f in files], timeout=10_000)
+        else:  # the styled label of a hidden file input ("Select Image File")
+            control = loc.evaluate_handle(
+                "e => e.control || e.querySelector('input[type=file]')", timeout=5_000
+            ).as_element()
+            if control is None:
+                raise UnknownElementError(f"{element_id} is not a file picker.")
+            control.set_input_files([str(f) for f in files], timeout=10_000)
         self._settle(page)
         names = ", ".join(f.name for f in files)
         return self._state(action=f"chose file(s) {names} in {desc}")

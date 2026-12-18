@@ -61,6 +61,11 @@ Rules:
   Cancel button, or press Escape. Rows and cards the app made clickable in script are
   listed as "[clickable]": click them like buttons.
 - Elements inside an embedded frame are marked "(in frame '...')"; use them like any other.
+- Icon-only controls are named by their icon ("trash icon"). Star ratings, switches and
+  "Choose file" buttons drawn over a hidden input are marked "(click its label)" or
+  "(file picker)": click them, or upload to them, like the real control.
+- Right-click menus: browser_right_click opens them. Sub-menus open on hover. Set a slider
+  by typing its value. Downloaded files are listed with name and size ("Files downloaded").
 - When the site opens a new browser window or tab, Sentinel moves into it and goes back
   when it closes; "Open browser windows" lists them, and browser_windows switches.
 - A browser confirm that would delete, pay or send is dismissed until a person allows it.

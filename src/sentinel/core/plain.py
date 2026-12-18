@@ -36,6 +36,7 @@ _TOOL_WORDS = {
     "browser_upload": "upload",
     "browser_dialogs": "answer dialogs",
     "browser_windows": "switch window",
+    "browser_right_click": "right-click",
     "browser_login": "log in",
     "android_tap": "tap",
     "android_type": "type",

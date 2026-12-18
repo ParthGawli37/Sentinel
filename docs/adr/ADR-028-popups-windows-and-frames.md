@@ -46,6 +46,33 @@ task could not go on even when allowed.
 - **Covered elements.** When a click fails because something lies over the element,
   the error names what covers it and says how to deal with it.
 
+## Update (18 Dec): every component on the practice sites
+
+Parth asked to build Sentinel against qaplayground.dev's 26 mini apps (and the other
+practice sites) "so it can interact with every component". A live pass found and fixed:
+
+- **Hidden inputs behind styled labels** (star ratings, toggle menus, "Select Image File"):
+  the label is listed and clicked; upload sends the file to the hidden input behind it.
+- **Icon-only controls** are named by icon class, image or SVG title ("multiply icon (next
+  to 'node')", "trash icon"); a bare SVG gets its class and place ("icon button 2").
+- **Field labels beside the field** (form libraries such as OrangeHRM's): inputs take the
+  nearest label in their group; a custom dropdown reads "User Role: -- Select --".
+- **Right-click menus**: new `browser_right_click` tool. A sub-menu item that only takes
+  clicks while its parent is pointed at is reached by pointing through the parents first.
+- **Sliders**: typing a value into `input[range]` sets it and fires the page's events.
+- **Downloads** are saved to the project's `downloads` folder and listed with name and size.
+- **Late windows**: a popup that the browser reports only after its first page loads is
+  waited for (window.open calls are counted), and opening an address forgets windows left
+  over from earlier steps.
+- **Text in iframes and shadow DOM** is added to the page text, so results inside them
+  (e.g. "Button Clicked" in a nested iframe) can be checked.
+
+Live results (sandbox): 18 of 19 apps tried work end to end; the star rating could only be
+checked on a fixture because the sandbox blocks the icon font that gives the stars a size.
+OrangeHRM: login, sidebar, custom dropdown and its options work. nopCommerce shows a
+Cloudflare bot check: Sentinel does not try to get past bot checks. Geolocation (setting the
+browser's location) is not covered yet.
+
 ## Consequences
 
 - Pages with many hand-cursor elements list more items; the 150-element cap now covers

@@ -4,6 +4,10 @@ browser confirm that asks before something risky."""
 
 from __future__ import annotations
 
+import functools
+import threading
+from collections.abc import Iterator
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -133,3 +137,111 @@ def test_switch_between_and_close_windows(session: BrowserSession, page_url: str
     assert s.title == "Console" and len(s.windows) == 1
     with pytest.raises(ClickBlockedError, match="only window"):
         session.close_window()
+
+
+# Controls from qaplayground.dev-style mini apps, rebuilt offline.
+WIDGETS = """<!DOCTYPE html><html><head><title>Widgets</title><style>
+  .rate input { display: none; }
+  .rate label { display: inline-block; width: 20px; height: 20px; cursor: pointer; }
+  #file-input { display: none; }
+  .ctx { position: absolute; display: none; }
+  .ctx li { cursor: pointer; }
+  .sub { pointer-events: none; opacity: .99; }
+  .share:hover .sub { pointer-events: auto; }
+  .field { margin: 4px; }
+</style></head><body>
+<div class="rate">
+  <input type="radio" name="rate" id="star-1"><input type="radio" name="rate" id="star-2">
+  <label for="star-1" class="fas fa-star"></label><label for="star-2" class="fas fa-star"></label>
+</div>
+<input type="file" id="file-input" onchange="out.textContent = this.files[0].name">
+<label for="file-input">Select Image File</label>
+<ul><li>node <i class="uit uit-multiply"
+  style="cursor:pointer;display:inline-block;width:10px;height:10px"
+  onclick="this.parentElement.remove()"></i></li></ul>
+<input type="range" min="0" max="100" value="0" aria-label="Rating"
+  oninput="out.textContent = 'slider ' + this.value">
+<div class="field"><div><label class="oxd-label">User Role</label></div>
+  <div><input class="oxd-input"></div></div>
+<a href="report.txt" download>Download report</a>
+<a href="other.html" target="_blank">Open other page</a>
+<div id="host"></div>
+<iframe title="Inner" srcdoc="<p>Frame says hello</p>" style="width:200px;height:40px"></iframe>
+<ul class="ctx" id="ctx">
+  <li onclick="out.textContent='Preview'">Preview</li>
+  <li class="share"><span>Share</span>
+    <ul class="sub"><li onclick="out.textContent='Twitter'">Twitter</li></ul></li>
+</ul>
+<p id="out">idle</p>
+<script>
+  document.addEventListener('contextmenu', (ev) => {
+    ev.preventDefault();
+    const m = document.getElementById('ctx');
+    m.style.display = 'block'; m.style.left = ev.pageX + 'px'; m.style.top = ev.pageY + 'px';
+  });
+  document.getElementById('host').attachShadow({mode: 'open'}).innerHTML =
+    '<style>p{color:red}</style><p>Progress 95%</p>';
+</script></body></html>"""
+
+
+@pytest.fixture
+def widgets_url(tmp_path: Path) -> Iterator[str]:
+    (tmp_path / "widgets.html").write_text(WIDGETS, encoding="utf-8")
+    (tmp_path / "report.txt").write_text("hello report", encoding="utf-8")
+    (tmp_path / "other.html").write_text("<title>Other</title><p>Other page</p>", "utf-8")
+    handler = functools.partial(SimpleHTTPRequestHandler, directory=str(tmp_path))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}/widgets.html"
+    server.shutdown()
+
+
+def test_hidden_inputs_icons_and_field_labels(
+    session: BrowserSession, widgets_url: str, tmp_path: Path
+) -> None:
+    s = session.goto(widgets_url)
+    star = _by(s.elements, "star-2")
+    assert star.stand_in and "(click its label)" in star.describe()
+    session.click(star.id)
+    assert session.read().text  # page still fine
+    page = session._page  # pyright: ignore[reportPrivateUsage]
+    assert page is not None and page.is_checked("#star-2")
+
+    s = session.read()
+    picker = _by(s.elements, "Select Image File")
+    assert "(file picker)" in picker.describe()
+    pic = tmp_path / "pic.png"
+    pic.write_bytes(b"png")
+    assert "pic.png" in session.upload(picker.id, [pic]).text
+
+    s = session.read()
+    remove = _by(s.elements, "multiply icon (next to 'node')")
+    assert "node" not in session.click(remove.id).text.split("idle")[0]
+    s = session.read()
+    assert any(e.label == "User Role" and e.tag == "input" for e in s.elements)
+
+
+def test_slider_download_frame_and_shadow_text(session: BrowserSession, widgets_url: str) -> None:
+    s = session.goto(widgets_url)
+    assert "[shadow DOM] Progress 95%" in s.text
+    assert "[frame 'Inner'] Frame says hello" in s.text
+    s = session.fill(_by(s.elements, "Rating").id, "50")
+    assert "slider 50" in s.text and "set " in s.action
+    s = session.click(_by(s.elements, "Download report").id)
+    assert s.downloads and "'report.txt' (12 bytes)" in s.downloads[0]
+    assert "Files downloaded" in s.summary()
+
+
+def test_context_menu_and_its_sub_menu(session: BrowserSession, widgets_url: str) -> None:
+    session.goto(widgets_url)
+    s = session.right_click(None)
+    assert "right-clicked" in s.action
+    s = session.click(_by(s.elements, "Twitter").id)
+    assert "Twitter" in s.text.split("Frame says")[0] or s.text.endswith("Twitter")
+    assert "pointing at the menu" in s.action
+
+
+def test_target_blank_link_opens_and_is_followed(session: BrowserSession, widgets_url: str) -> None:
+    s = session.goto(widgets_url)
+    s = session.click(_by(s.elements, "Open other page").id)
+    assert s.title == "Other" and "new browser window" in s.action

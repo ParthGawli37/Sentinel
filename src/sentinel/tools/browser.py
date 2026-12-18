@@ -70,6 +70,12 @@ class LoginArgs(BaseModel):
     )
 
 
+class RightClickArgs(BaseModel):
+    element: str | None = Field(
+        default=None, description="Element ID to right-click; none: the middle of the page."
+    )
+
+
 class WindowArgs(BaseModel):
     action: Literal["switch", "close"] = Field(
         description="switch: look at another open window; close: close the one on screen."
@@ -193,6 +199,9 @@ def browser_tools(
         state = allowing_risk(risky(a), lambda: session.double_click(a.element))
         return page_output(state, ctx, f"double-clicked {a.element}")
 
+    def right_click(a: RightClickArgs, ctx: ToolContext) -> ToolOutput:
+        return page_output(session.right_click(a.element), ctx, "right-clicked")
+
     def hover(a: ElementArgs, ctx: ToolContext) -> ToolOutput:
         return page_output(session.hover(a.element), ctx, f"hovered {a.element}")
 
@@ -292,7 +301,8 @@ def browser_tools(
         ),
         ToolSpec(
             "browser_type",
-            "Type text into an input element by its ID.",
+            "Type text into an input element by its ID. For a slider (input[range]) give "
+            "the value to set it to.",
             FillArgs,
             Permission.EXECUTE,
             here,
@@ -314,6 +324,15 @@ def browser_tools(
             here,
             dblclick,
             risk=risky,
+        ),
+        ToolSpec(
+            "browser_right_click",
+            "Right-click an element (or the page) to open its context menu; its items are "
+            "then listed as an open popup.",
+            RightClickArgs,
+            Permission.EXECUTE,
+            here,
+            right_click,
         ),
         ToolSpec(
             "browser_hover",
@@ -477,6 +496,9 @@ def _with_words(spec: ToolSpec, session: BrowserSession) -> ToolSpec:
         "browser_click": on_element("Click"),
         "browser_double_click": on_element("Double-click"),
         "browser_hover": on_element("Point at"),
+        "browser_right_click": lambda a: (
+            on_element("Right-click")(a) if a.element else ("Right-click the page", where(None))
+        ),
         "browser_drag": on_element("Drag"),
         "browser_upload": on_element("Upload a file to"),
         "browser_type": typing,

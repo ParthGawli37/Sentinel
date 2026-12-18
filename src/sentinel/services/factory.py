@@ -126,7 +126,9 @@ def build_services(
         hosts = [urlsplit(t.url).hostname or "" for t in project.profile.targets]
         cookies = SessionCookies(keys, project.profile.name, hosts)
         hide = headless if headless is not None else not SettingsStore(home).load().show_browser
-        session = BrowserSession(channel=channel, headless=hide, cookies=cookies)
+        session = BrowserSession(
+            channel=channel, headless=hide, cookies=cookies, downloads=project.root / "downloads"
+        )
         specs = [
             *browser_tools(
                 session,

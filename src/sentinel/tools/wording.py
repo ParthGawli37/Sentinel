@@ -28,6 +28,7 @@ PLAIN: dict[str, str] = {
     "browser_upload": "Upload a file",
     "browser_dialogs": "Set how pop-up dialogs are answered",
     "browser_windows": "Switch browser window",
+    "browser_right_click": "Right-click to open a menu",
     "browser_login": "Log in with the saved test account",
     "android_install": "Install the app",
     "android_launch": "Start the app",

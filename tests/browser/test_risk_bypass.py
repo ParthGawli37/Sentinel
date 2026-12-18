@@ -88,7 +88,7 @@ def _out(session: BrowserSession) -> str:
     "pick",
     [
         "'Save'",  # misleading label, data-action says delete
-        "button ''",  # icon-only: the trash icon's class
+        "'trash icon",  # icon-only: named by the trash icon's class
         "De",  # zero-width character inside "Delete"
         "'Yes'",  # generic button in a dialog that asks to delete
     ],
