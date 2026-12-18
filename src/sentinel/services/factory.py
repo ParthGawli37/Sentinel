@@ -20,6 +20,7 @@ from sentinel.services.auto import AutoService
 from sentinel.services.chat import ChatService
 from sentinel.services.demo import DemoService
 from sentinel.services.devices import DeviceService, connect_bluestacks
+from sentinel.services.investigate import InvestigateService
 from sentinel.services.knowledge import KnowledgeService
 from sentinel.services.logs import LogService
 from sentinel.services.projects import ProjectService
@@ -176,6 +177,9 @@ def build_services(
     schedules = ScheduleService(home, tasks, on_run=refresh_summary)
     demo = DemoService(home)
     auto = AutoService(home, tasks, qa)
+    investigate = InvestigateService(
+        home, tasks, qa, reporter=lambda project, task: Path(reports.build(project, task).html)
+    )
     chat = ChatService(
         home,
         llm=planner,
@@ -189,6 +193,7 @@ def build_services(
         logins=logins,
         auto=auto,
         devices=devices,
+        investigate=investigate,
     )
 
     def all_secrets() -> list[str]:

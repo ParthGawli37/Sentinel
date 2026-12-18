@@ -125,6 +125,15 @@ def android_tools(
     def read(_a: NoArgs, ctx: ToolContext) -> ToolOutput:
         return screen_output(adb.screen(), ctx, "screen")
 
+    def tap_words(a: TapArgs) -> tuple[str, str]:
+        """'Tap "Save"': the element's words, so a look-only check can refuse it."""
+        try:
+            el = adb.element(a.element)
+        except AdbError:
+            return f"Tap {a.element}", ""
+        label = el.text or el.desc or el.resource_id.rsplit("/", 1)[-1]
+        return f'Tap "{label}"', state.get("package", "")
+
     def risky(a: TapArgs) -> tuple[Permission, str] | None:
         """A tap that deletes, pays or sends needs more than Execute (ADR-024)."""
         try:
@@ -182,6 +191,7 @@ def android_tools(
             here,
             tap,
             risk=risky,
+            describe=tap_words,
         ),
         ToolSpec(
             "android_type",

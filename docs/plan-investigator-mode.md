@@ -1,6 +1,6 @@
 # Plan: The investigator trait (Sentinel checks on its own whether an app works)
 
-- Status: draft, waiting for Parth's OK (18 Dec 2026)
+- Status: approved 18 Dec 2026 ("go and finish fast", with the recommended answers); built as ADR-032
 - Builds on: ADR-013 (guided chat), ADR-018 (autonomous mode), ADR-022 (page health),
   ADR-016 (explore map), ADR-027 (APK drop), ADR-028 (popups). Base branch: PR #13.
 

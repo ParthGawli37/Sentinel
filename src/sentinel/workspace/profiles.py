@@ -45,6 +45,9 @@ class Target(BaseModel):
     # The whole site (every page on this host), not only paths under ``url``. Sites
     # added in the chat are site-wide: after a login the app moves to other paths.
     site_wide: bool = False
+    # False while the person has not said what kind of site or build it is: Sentinel
+    # only investigates it look-only (ADR-032) and asks before anything more.
+    kind_confirmed: bool = True
 
     def matches(self, url: str) -> bool:
         mine, theirs = urlsplit(self.url), urlsplit(url)

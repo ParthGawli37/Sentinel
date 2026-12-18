@@ -1,0 +1,325 @@
+"""InvestigateService: Sentinel checks on its own whether an app works (ADR-032).
+
+Given a site or an app, without waiting for orders: open it, map it, walk every page or
+screen, look for defects in the code (script errors, failed calls, crashes), the UI and
+the mechanism (controls that do nothing), re-check what it found, then give a verdict.
+The verdict comes from the stored records (rule 6), never from the model's wording.
+
+It is look-only: it may open pages, follow links and use controls that change no data
+(tabs, sort, filters, paging, opening and cancelling dialogs). It never types, saves,
+sends, deletes or pays, so it needs no question before it starts.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from collections.abc import Callable
+from enum import StrEnum
+from pathlib import Path
+
+from pydantic import BaseModel
+
+from sentinel.analysis.recheck import signals
+from sentinel.history.store import HistoryStore, StepRecord, TaskStatus
+from sentinel.ports.contracts import (
+    ApprovalDecision,
+    ApprovalRequest,
+    ProgressEvent,
+    ProgressSink,
+)
+from sentinel.reporting.findings import Finding, FindingStore, Severity, Verification
+from sentinel.runtime.cancellation import CancellationToken
+from sentinel.services.qa import QAService
+from sentinel.services.tasks import TaskService
+from sentinel.workspace.profiles import Project, ProjectStore
+
+MAX_PAGES = 40
+MAX_MINUTES = 20
+MAX_RECHECKS = 5
+
+WEB_PROMPT = """Investigate whether this site works: {url}
+You are checking it on your own, look-only. Nobody gave you a test; find out.
+1. Open {url}. Does it open? Note the load, the HTTP status, console errors and failed
+   requests.
+2. Read the main navigation (top bar, sidebar, menus) in the app's order.
+3. Visit every page of the navigation once, up to {pages} pages. On each page look for:
+   - code defects: console errors, failed or 5xx calls, error JSON, error pages;
+   - UI defects: broken images, cut-off or overlapping text, blank areas, things off
+     the screen, error text shown to the user;
+   - mechanism defects: links that lead nowhere or to the wrong page, tabs, sort,
+     filters, paging and dialogs that do nothing or throw an error. Try them: clicking
+     them changes no data. Open a dialog, then close it with Cancel or Close.
+4. If a login form appears and `browser_login` is offered, log in and check the pages
+   behind it too. If it is not offered, stop at the login page and say so.
+5. Record every defect you saw with `record_finding` (steps, expected, actual, the
+   evidence of the step that showed it). Only what you saw, never a guess.
+Never type into forms, submit, save, send, delete, pay or log out: those are refused.
+Then call `finish`: how many pages you checked and what is wrong (passed = true when
+nothing is wrong)."""
+
+APP_PROMPT = """Investigate whether the Android app {app} works. It is installed and open.
+You are checking it on your own, look-only. Nobody gave you a test; find out.
+1. Read the screen with `android_screen`. Did the app start? Did it crash or freeze?
+2. Visit every tab, menu item and main screen once, up to {pages} screens: tap it,
+   read it, press back. On each screen look for crashes and logcat errors, error text,
+   blank or broken screens, cut-off text, and buttons, tabs or menus that do nothing.
+3. If a login screen appears, stop there and say so (no typing).
+4. Record every defect you saw with `record_finding` (steps, expected, actual, the
+   evidence of the step that showed it). Only what you saw, never a guess.
+Never type, save, send, delete or pay: those are refused.
+Then call `finish`: how many screens you checked and what is wrong (passed = true when
+nothing is wrong)."""
+
+# Actions that only move around or show something; typing, uploads and dragging are
+# never safe here. Clicks are checked once more on the element's words below.
+_SAFE_ACTIONS = {
+    "browser_click", "browser_hover", "browser_press", "browser_select", "browser_windows",
+    "browser_dialogs", "browser_login", "browser_scroll", "android_tap", "android_key",
+    "android_swipe", "android_launch",
+}  # fmt: skip
+# Words on a button or link that would save, send or change something.
+_CHANGES = re.compile(
+    r"\b(save|submit|create|confirm|ok|yes|apply|send|post|publish|register|sign ?up|"
+    r"book|reserve|approve|reject|assign|upload|import|reset|clear|log ?out|sign ?out|"
+    r"delete|remove|pay|buy|checkout|order|update|add to)\b",
+    re.IGNORECASE,
+)
+_SAFE_KEYS = re.compile(
+    r"^Press (Escape|Tab|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|PageUp|PageDown|Home|End)$"
+)
+
+
+class LookOnlyApprovals:
+    """Answers for the investigation: yes only to looking and to controls that change
+    no data; no to everything else. Production sites never ask (policy denies first)."""
+
+    def request(self, request: ApprovalRequest) -> ApprovalDecision:
+        if request.permission != "execute" or request.action not in _SAFE_ACTIONS:
+            return ApprovalDecision.DENY
+        if request.action == "browser_press" and not _SAFE_KEYS.match(request.plain):
+            return ApprovalDecision.DENY
+        if request.action == "browser_login":
+            return ApprovalDecision.ALLOW
+        label = request.plain.partition(" ")[2]  # 'Click button "Save"' -> button "Save"
+        return ApprovalDecision.DENY if _CHANGES.search(label) else ApprovalDecision.ALLOW
+
+
+class Verdict(StrEnum):
+    WORKS = "works"
+    PROBLEMS = "works with problems"
+    BROKEN = "broken"
+    NOT_CHECKED = "could not check"
+
+
+class Investigation(BaseModel):
+    project: str
+    task_id: str
+    verdict: Verdict
+    reason: str
+    pages: int
+    findings: list[Finding]
+    confirmed: int  # findings a re-check reproduced
+    login_wall: bool
+    limit: str  # "" or why it stopped early
+    app: bool = False
+    report: str | None = None
+
+
+class _Deadline(CancellationToken):
+    """Stops at the person's Esc or when the time limit is reached."""
+
+    def __init__(self, parent: CancellationToken | None, minutes: float) -> None:
+        super().__init__()
+        self._parent = parent
+        self._end = time.monotonic() + minutes * 60
+
+    @property
+    def cancelled(self) -> bool:
+        if self._parent is not None and self._parent.cancelled:
+            self.reason = self._parent.reason
+            return True
+        if time.monotonic() >= self._end:
+            self.reason = self.reason or "time limit"
+            return True
+        return super().cancelled
+
+    @property
+    def timed_out(self) -> bool:
+        return self.reason == "time limit"
+
+
+_PAGE = re.compile(r"Now on page: .* at (\S+)")
+_OPEN_TOOLS = ("browser_open", "http_get", "android_launch", "android_screen")
+_LOGIN_WALL = re.compile(r"\b(log ?in|sign ?in|password)\b", re.IGNORECASE)
+
+
+def judge(
+    steps: list[StepRecord], findings: list[Finding], *, app: bool
+) -> tuple[Verdict, str, int]:
+    """The verdict from the stored records only: verdict, one-line reason, pages."""
+    findings = [f for f in findings if f.status is not Verification.REJECTED]
+    pages = _pages(steps, app=app)
+    first = next((s for s in steps if s.tool in _OPEN_TOOLS and s.decision == "allow"), None)
+    if first is None:
+        return Verdict.NOT_CHECKED, "it never got to open the app", 0
+    if any("APP CRASHED" in s.observation for s in steps):
+        return Verdict.BROKEN, "the app crashed", pages
+    if not any(_opened(s) for s in steps if s.tool in _OPEN_TOOLS):
+        return Verdict.BROKEN, "it does not open", pages
+    critical = [f for f in findings if f.severity is Severity.CRITICAL]
+    if critical:
+        return Verdict.BROKEN, f"critical problem: {critical[0].title}", pages
+    if findings:
+        n = len(findings)
+        return Verdict.PROBLEMS, f"{n} problem{'s' if n != 1 else ''} found", pages
+    errors = signals(steps)
+    if errors:
+        n = len(errors)
+        return Verdict.PROBLEMS, f"the pages showed {n} error{'s' if n != 1 else ''}", pages
+    return Verdict.WORKS, "every page checked opened cleanly", pages
+
+
+_SERVER_ERROR = re.compile(r"HTTP status: 5\d\d")
+
+
+def _opened(step: StepRecord) -> bool:
+    """The page or screen came up (it may still show errors: those are problems)."""
+    if step.tool == "browser_open":
+        return "Now on page" in step.observation and not _SERVER_ERROR.search(step.observation)
+    return step.ok
+
+
+def _pages(steps: list[StepRecord], *, app: bool) -> int:
+    if app:
+        return sum(1 for s in steps if s.ok and s.tool.startswith("android_"))
+    seen: set[str] = set()
+    for s in steps:
+        if s.tool == "http_get" and s.decision == "allow":
+            seen.add(s.arguments)
+        for url in _PAGE.findall(s.observation):
+            seen.add(url.strip("'\""))
+    return len(seen)
+
+
+class InvestigateService:
+    def __init__(
+        self,
+        home: Path,
+        tasks: TaskService,
+        qa: QAService,
+        *,
+        reporter: Callable[[str, str], Path | None] | None = None,
+    ) -> None:
+        self._projects = ProjectStore(home)
+        self._tasks = tasks
+        self._qa = qa
+        self._reporter = reporter
+
+    def run(
+        self,
+        project_name: str,
+        *,
+        sink: ProgressSink,
+        cancel: CancellationToken | None = None,
+        app: str = "",
+        max_pages: int = MAX_PAGES,
+        minutes: float = MAX_MINUTES,
+    ) -> Investigation:
+        """Investigate the project's site (or its Android app when ``app`` names it)."""
+        profile = self._projects.get(project_name)
+        web = [t for t in profile.targets if t.url.startswith(("http://", "https://"))]
+        if not app and not web:
+            app = profile.name
+        url = web[0].url if web else ""
+        prompt = (
+            APP_PROMPT.format(app=app, pages=max_pages)
+            if app
+            else WEB_PROMPT.format(url=url, pages=max_pages)
+        )
+        sink.publish(ProgressEvent(kind="investigate.step", message="Checking if it works"))
+        deadline = _Deadline(cancel, minutes)
+        look = LookOnlyApprovals()
+        result = self._tasks.run(
+            project_name,
+            prompt,
+            approvals=look,
+            sink=sink,
+            cancel=deadline,
+            max_steps=max_pages * 3,
+            report=False,
+        )
+        confirmed = 0
+        found = self._with(project_name, lambda p: FindingStore(p.db).list(result.task_id))
+        for f in found[:MAX_RECHECKS]:
+            if deadline.cancelled:
+                break
+            sink.publish(ProgressEvent(kind="investigate.step", message=f"Re-checking: {f.title}"))
+            rep = self._qa.recheck_finding(project_name, f.id, approvals=look, sink=sink)
+            confirmed += rep.finding.status is Verification.VERIFIED
+
+        def records(p: Project) -> tuple[list[StepRecord], list[Finding]]:
+            steps = HistoryStore(p.db, p.log_dir).steps(result.task_id)
+            return steps, FindingStore(p.db).list(result.task_id)
+
+        steps, found = self._with(project_name, records)
+        verdict, reason, pages = judge(steps, found, app=bool(app))
+        limit = ""
+        if deadline.timed_out:
+            limit = f"stopped at the {minutes:g}-minute limit"
+        elif cancel is not None and cancel.cancelled:
+            limit = "stopped by you"
+        elif result.status is TaskStatus.FAILED and result.summary.startswith("Stopped after"):
+            limit = f"stopped at the {max_pages}-page limit"
+        last = next((s for s in reversed(steps) if s.tool in _OPEN_TOOLS), None)
+        wall = bool(
+            not app
+            and last is not None
+            and _LOGIN_WALL.search(last.observation)
+            and not any(s.tool == "browser_login" and s.ok for s in steps)
+        )
+        report = self._reporter(project_name, result.task_id) if self._reporter else None
+        return Investigation(
+            project=project_name,
+            task_id=result.task_id,
+            verdict=verdict,
+            reason=reason,
+            pages=pages,
+            findings=found,
+            confirmed=confirmed,
+            login_wall=wall,
+            limit=limit,
+            app=bool(app),
+            report=str(report) if report else None,
+        )
+
+    def _with[T](self, project_name: str, fn: Callable[[Project], T]) -> T:
+        project = self._projects.open(project_name)
+        try:
+            return fn(project)
+        finally:
+            project.close()
+
+
+def describe(inv: Investigation) -> str:
+    """The result in plain words, built from the records."""
+    what = ("screen" if inv.app else "page") + ("" if inv.pages == 1 else "s")
+    head = {
+        Verdict.WORKS: "It works.",
+        Verdict.PROBLEMS: "It works, with problems.",
+        Verdict.BROKEN: "It is broken.",
+        Verdict.NOT_CHECKED: "I could not check it.",
+    }[inv.verdict]
+    lines = [f"{head} I checked {inv.pages} {what}: {inv.reason}."]
+    for f in inv.findings[:8]:
+        mark = "confirmed by a re-check" if f.status is Verification.VERIFIED else "seen once"
+        lines.append(f"- {f.title} ({f.severity.value}, {mark})")
+    if len(inv.findings) > 8:
+        lines.append(f"- and {len(inv.findings) - 8} more")
+    if inv.login_wall:
+        lines.append("It stopped at the login page. Save a test login and I'll check inside.")
+    if inv.limit:
+        lines.append(f"I {inv.limit}; I can carry on from here.")
+    if inv.report:
+        lines.append(f"Report: {inv.report}")
+    return "\n".join(lines)

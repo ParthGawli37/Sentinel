@@ -23,7 +23,7 @@ Then make `sentinel` a command you can run from any terminal (once):
 install.bat
 ```
 
-Now open a new terminal and type **`sentinel`**. It updates itself, checks your key and models (and asks for anything missing), shows the start screen and opens the chat. Paste a site URL, pick a numbered option (★ is Sentinel's recommendation) or type your own idea. `sentinel --no-update` skips the update.
+Now open a new terminal and type **`sentinel`**. It updates itself, checks your key and models (and asks for anything missing), shows the start screen and opens the chat. Paste a site URL (Sentinel starts checking it at once), pick a numbered option (★ is Sentinel's recommendation) or type your own idea. `sentinel --no-update` skips the update.
 
 Without the installer, run it from this folder with `uv run sentinel`. Later, to get the newest version by hand: `git pull` then `uv sync`. Close any window still running `sentinel` (for example `demo-site` or `watch`) first; otherwise `uv sync` fails with "os error 32" because `sentinel.exe` is in use.
 
@@ -139,7 +139,7 @@ schtasks /Create /SC ONLOGON /TN "Sentinel watch" /TR "cmd /c cd /d C:\path\to\s
 
 ## Chat with Sentinel
 
-Type `sentinel` (or `uv run sentinel chat -p demo-site` for one project). Paste a URL to start on a new site: Sentinel asks what kind of site it is (test, live or on your PC), takes a read-only first look, then suggests what to test as numbered options. Type `/demo` to start the built-in practice site in the same terminal.
+Type `sentinel` (or `uv run sentinel chat -p demo-site` for one project). Paste a URL (or drop an .apk) and Sentinel checks on its own whether it works: it opens it, walks every page or screen look-only, looks for code, UI and mechanism defects, re-checks what it found and gives a verdict (works / works with problems / broken) with a report. It asks what kind of site it is (test, live or on your PC) only before doing more than look. "Is it working now?" checks again. Type `/demo` to start the built-in practice site in the same terminal.
 
 Ask questions in plain words ("what failed last time?", "why did step 3 fail?") and Sentinel answers from its stored runs, findings and test cases. Ask it to do something ("check the login page", "write test cases for search") and it shows what it will run and waits for your yes. Type `/help` for quick commands such as `/status`, `/findings`, `/verify fd_x`, `/report`, `/summary`, `/cases`, `/approve all`, `/qa AREA` and `/exit`. To learn a whole app, type `/explore`: Sentinel first reads the whole menu into an ordered map, then goes through it top to bottom (each module's sub-menus right after it), ticks each item off, writes each module's workflow to `reports/workflows.md` as it goes, picks up at the first item not ticked (`/explore remap` reads the menu again, `/explore restart` starts over), and then offers positive and negative test cases per module. Site needs a login? Type `/login`: the password is typed hidden, kept in your OS keyring and only ever typed into the site's login form (never sent to the model). `/logout` removes it. To lock your approved cases for a release, type `/suite save "Release 1.4"`: the suite keeps its own copy in a fixed order (module in menu order, then scenario, then case). `/suite run "Release 1.4"` runs it all, `/suite run "Release 1.4" Cart` one module, `/suite run "Release 1.4" TC-07` one case; `/suite` shows each suite's last result and `/suite export NAME excel|word` saves it with results. `--resume` continues the last chat. Ctrl+C stops the current run.
 
