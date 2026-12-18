@@ -32,6 +32,18 @@ an LLM chatbot: it should work on its own, fix defects/bugs."
 4. **Login wall.** If a saved login exists (`/login`), use it and walk the pages behind
    it too. If not, stop at the login page and say so ("save a test login with /login and
    I'll check the inside too").
+   On every page it looks for three kinds of defect (Parth, 18 Dec: "find defects in
+   code, UI and mechanism"):
+   - **Code**: script errors in the console, crashed or failed calls behind the page
+     (5xx, no answer, error JSON), app crashes or freezes (logcat).
+   - **UI**: broken images, text cut off or overlapping, elements off the screen,
+     blank areas, unreadable contrast, layout broken at phone width, error text shown
+     to the user.
+   - **Mechanism** (does it actually work): links that lead nowhere, menu items that
+     open the wrong page, tabs, sort, filters, search, paging and "open then Cancel"
+     dialogs that do nothing or throw an error. These controls change no data, so
+     clicking them stays inside look-only. Saving, sending, deleting and paying are
+     never pressed.
 5. **Verdict**, worked out from the stored records, never from model wording (rule 6):
    - **Broken**: the site does not open, the app crashes on start, or most pages fail.
    - **Works with problems**: it opens but some pages or screens have errors.
@@ -44,7 +56,9 @@ an LLM chatbot: it should work on its own, fix defects/bugs."
 ## Safety
 
 - The investigation is **look-only** for every site: open pages, follow links, close
-  popups, read screens. No typing in forms, no submitting, no risky buttons. So it is
+  popups, click controls that change no data (tabs, sort, filters, search, paging,
+  open-and-cancel dialogs), read screens. No filling forms, no submitting, no risky
+  buttons. So it is
   safe even on a live site and needs **no question and no yes** before it starts.
 - The "what kind of site is it?" question moves to the **end**, and only appears when
   you pick something that types or changes data. A known site keeps its saved kind.
@@ -92,7 +106,8 @@ code. What it can do on its own:
 
 - No separate mode: it is the default (Parth, 18 Dec).
 - "Fix defects" = find, confirm and report them, plus self-heal its own broken test
-  steps. The app's code is never changed (Parth, 18 Dec).
+  steps. The app's code is never changed (Parth, 18 Dec). Not a coding agent, but it
+  must find defects in the code, the UI and the mechanism (how it works).
 
 ## Questions for Parth (my recommendation first)
 
