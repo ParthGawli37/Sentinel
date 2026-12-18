@@ -1,0 +1,86 @@
+# Plan: Investigator mode (paste a URL or drop an APK, Sentinel checks if it works)
+
+- Status: draft, waiting for Parth's OK (18 Dec 2026)
+- Builds on: ADR-013 (guided chat), ADR-018 (autonomous mode), ADR-022 (page health),
+  ADR-016 (explore map), ADR-027 (APK drop), ADR-028 (popups). Base branch: PR #13.
+
+## What Parth asked
+
+"Instead of waiting for orders, a QA personality like an investigator: just give the URL
+or the app and it starts investigating whether it works or not."
+
+## Today vs. after this slice
+
+| Today | After |
+|---|---|
+| Paste a URL → "what kind of site is it?" (pick 1-3) → 8-step first look → numbered options. Nothing else happens until you pick. | Paste a URL → investigation starts at once, look-only. You watch progress. At the end: a verdict, the problems found, and options to go deeper. |
+| Drop an APK → "what kind of build?" → install, 6-step first look → options. | Drop an APK → install, open, investigation starts at once. Same verdict at the end. |
+
+## What the investigator does (look-only, no questions)
+
+1. **Does it open?** Load the site (or launch the app). Record load time, HTTP status,
+   console errors and failed vital requests (ADR-022 rules). For an app: did it start,
+   did it crash or freeze (logcat crash / "not responding").
+2. **Map it.** Read the menu and main links into the explore map (ADR-016), so the
+   work is saved and later `/explore` and `/auto` reuse it.
+3. **Walk every page or screen** on the map, one by one: does it load, any error text,
+   broken links (404/500), broken images, blank pages, popups that won't close
+   (ADR-028), very slow pages. App: open each tab or menu item, press Back, check for
+   crashes.
+4. **Login wall.** If a saved login exists (`/login`), use it and walk the pages behind
+   it too. If not, stop at the login page and say so ("save a test login with /login and
+   I'll check the inside too").
+5. **Verdict**, worked out from the stored records, never from model wording (rule 6):
+   - **Broken**: the site does not open, the app crashes on start, or most pages fail.
+   - **Works with problems**: it opens but some pages or screens have errors.
+   - **Works**: every page checked opened cleanly.
+   Each problem is a finding with screenshot evidence, marked "not yet re-checked"
+   (rule 5). The usual HTML/PDF report is written.
+6. **Then offer next steps**: re-check the problems, test forms with test data (needs
+   the site kind and one yes, ADR-014), full `/auto` QA of the main features.
+
+## Safety
+
+- The investigation is **look-only** for every site: open pages, follow links, close
+  popups, read screens. No typing in forms, no submitting, no risky buttons. So it is
+  safe even on a live site and needs **no question and no yes** before it starts.
+- The "what kind of site is it?" question moves to the **end**, and only appears when
+  you pick something that types or changes data. A known site keeps its saved kind.
+- Logging in with a saved login is the only typing it does (same as `browser_login`
+  today).
+- Limits so it never runs forever: up to 40 pages or screens and 20 minutes, then it
+  stops and reports what it covered. **Esc** stops it any time; `/auto resume`
+  continues (it is saved as an autonomous job, ADR-018).
+
+## How you turn it on or off
+
+- On by default. `/settings investigator off` brings back today's behaviour (first look
+  plus options). Plain words work too: "stop investigating on paste".
+- "Investigate" or "check if it works" in plain words runs it again on the current
+  project.
+
+## Build steps (about one session)
+
+1. `InvestigateService` (new, in `services/`): stages open → map → walk → login →
+   verdict, saved as an auto job so Esc/resume work. Reuses page health, explore map,
+   popups, Android adapter; no new dependency.
+2. Verdict + findings from stored records; report through the existing report service.
+3. Chat: URL paste and APK drop call it when the setting is on; site-kind question moved
+   to "go deeper" options; `/settings investigator on|off`; plain-words intent.
+4. Tests: headless service test for the new path, fake browser/ADB runs for each
+   verdict (works / problems / broken / login wall / limit reached), recorded model
+   responses only. All gates (ruff, pyright strict, import-linter, pytest ≥ 80%).
+5. New ADR (next free number) and README update.
+
+## Questions for Parth (my recommendation first)
+
+1. **Start without asking the site kind?** Recommended: yes, look-only for everyone, ask
+   the kind only when you go deeper. (Other choice: keep the kind question first, then
+   investigate.)
+2. **Limits:** 40 pages/screens and 20 minutes OK, or different?
+3. **On by default** with `/settings investigator off` to turn it off. OK?
+
+## Not in this slice
+
+- Typing test data into forms on its own (that is `/auto` after the one yes).
+- Comparing roles (planned in plan-test-modes.md).
