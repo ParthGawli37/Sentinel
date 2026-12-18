@@ -6,7 +6,7 @@ Universal, locally run, terminal-first AI agent for computer use, QA automation,
 
 - Building the one-week demo slice (`docs/plan-week1.md`, ADR-006). Days 1 and 2 merged; day 3 (browser, findings, reports, demo site), step 4 (Android through ADB), step 5 (scheduled unattended runs) and days 4 and 5 (more browser actions, keyring, project summary) in review. Terminal chat and the QA workflow (`docs/plan-chat-and-qa-workflow.md`) built on branch qa-chat, in review. One-command launcher and guided chat (`docs/plan-one-command-chat.md`) on branch one-command-chat, in review.
 - Stage A consolidation (`docs/plan-stage-a.md`, from `docs/assessment-guardian-architecture.md`) approved 17 Dec 2026: A0 merge the stack, A1 logs and start-up recovery (ADR-025), then A1b-A5.
-- Accepted: ADR-001 to ADR-027. Decision 8 (TickBoxes staging as a live target) is still open: use the fixture app until Parth confirms.
+- Accepted: ADR-001 to ADR-028. Decision 8 (TickBoxes staging as a live target) is still open: use the fixture app until Parth confirms.
 - Do not start a new step or phase until Parth explicitly approves it.
 
 ## Source of truth

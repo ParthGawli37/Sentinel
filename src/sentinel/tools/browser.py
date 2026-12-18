@@ -70,6 +70,13 @@ class LoginArgs(BaseModel):
     )
 
 
+class WindowArgs(BaseModel):
+    action: Literal["switch", "close"] = Field(
+        description="switch: look at another open window; close: close the one on screen."
+    )
+    window: int = Field(default=1, description="For switch: the window's number (1, 2...).")
+
+
 class DialogArgs(BaseModel):
     action: Literal["accept", "dismiss"] = Field(
         description="What to do with alert, confirm and prompt dialogs from now on."
@@ -96,7 +103,13 @@ def browser_tools(
         if el is None:
             return None  # unknown ID: the click refuses it
         words, dialog = session.element_words(element_id)
-        return assess_click(el.label, [el.hint, el.href.split("?", 1)[0], *words], dialog)
+        found = assess_click(el.label, [el.hint, el.href.split("?", 1)[0], *words], dialog)
+        asked = session.confirm_text(element_id)
+        if found is None and asked and (found := assess(asked)) is not None:
+            # Last time this button raised a browser confirm ("Delete all history?") that
+            # was dismissed: now a person decides (ADR-028).
+            found = (found[0], f"{found[1]}, asked in a browser confirm")
+        return found
 
     def risky(a: ElementArgs) -> tuple[Permission, str] | None:
         return risky_element(a.element)
@@ -213,6 +226,11 @@ def browser_tools(
         session.dialog_action = a.action
         session.prompt_text = a.prompt_text
         return ToolOutput(observation=f"Dialogs will be {a.action}ed from now on.")
+
+    def windows(a: WindowArgs, ctx: ToolContext) -> ToolOutput:
+        if a.action == "close":
+            return page_output(session.close_window(), ctx, "closed a window")
+        return page_output(session.switch_window(a.window), ctx, f"window {a.window}")
 
     def log_in(a: LoginArgs, ctx: ToolContext) -> ToolOutput:
         saved = login() if login else None
@@ -348,6 +366,16 @@ def browser_tools(
             dialogs,
         ),
         ToolSpec(
+            "browser_windows",
+            "Switch to another open browser window or tab by its number, or close the one "
+            "on screen. Sentinel already moves into a window the site opens, and back when "
+            "it closes; use this only to go back and forth yourself.",
+            WindowArgs,
+            Permission.EXECUTE,
+            here,
+            windows,
+        ),
+        ToolSpec(
             "browser_login",
             "Log in with the project's saved test account: types the saved user name and "
             "password into the boxes you name (you never see the password), then clicks the "
@@ -457,6 +485,10 @@ def _with_words(spec: ToolSpec, session: BrowserSession) -> ToolSpec:
         "browser_read": lambda _a: ("Read the page", _path(session.current_url)),
         "browser_press": lambda a: (f"Press {a.key}", _path(session.current_url)),
         "browser_scroll": lambda _a: ("Scroll the page", _path(session.current_url)),
+        "browser_windows": lambda a: (
+            "Close this window" if a.action == "close" else f"Switch to window {a.window}",
+            _path(session.current_url),
+        ),
     }
     describe = words.get(spec.name)
     return replace(spec, describe=describe) if describe is not None else spec

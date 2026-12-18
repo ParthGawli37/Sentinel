@@ -177,3 +177,30 @@ def test_known_limit_an_element_with_no_words_at_all(
         if e.tag == "div" and not e.label
     )
     assert pipe.invoke("browser_click", {"element": bare}, CTX).decision is Decision.ALLOW
+
+
+CONFIRM_PAGE = """<!DOCTYPE html><html><head><title>History</title></head><body>
+<button id="clear" aria-label="Clear history"
+  onclick="out.textContent = confirm('Delete all history?') ? 'DELETED-history' : 'kept'">
+  C</button>
+<p id="out">idle</p></body></html>"""
+
+
+def test_a_dismissed_browser_confirm_makes_the_next_click_ask_a_person(
+    session: BrowserSession, page_url: str, tmp_path: Path
+) -> None:
+    """ADR-028: the first click meets "Delete all history?" and it is dismissed; clicking
+    the same button again goes to a person, and once allowed the confirm is accepted."""
+    url = page_url.replace("records.html", "history.html")
+    (tmp_path / "history.html").write_text(CONFIRM_PAGE, encoding="utf-8")
+    pipe, approvals = _pipe(tmp_path, session, approve=False)
+    pipe.invoke("browser_open", {"url": url}, CTX)
+    first = pipe.invoke("browser_click", {"element": _find(session, "'Clear history'")}, CTX)
+    assert first.ok and "Click the same button again" in first.text
+    assert approvals.requests == [] and _out(session) == "kept"
+    again = pipe.invoke("browser_click", {"element": _find(session, "'Clear history'")}, CTX)
+    assert again.decision is Decision.DENY and approvals.requests[-1].permission == "delete"
+
+    allowed, _ = _pipe(tmp_path, session, approve=True)
+    obs = allowed.invoke("browser_click", {"element": _find(session, "'Clear history'")}, CTX)
+    assert obs.ok and _out(session) == "DELETED-history"

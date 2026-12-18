@@ -32,6 +32,7 @@ REPLAYABLE = frozenset(
         "browser_scroll",
         "browser_upload",
         "browser_dialogs",
+        "browser_windows",
         "browser_read",
         "http_get",
         "android_launch",

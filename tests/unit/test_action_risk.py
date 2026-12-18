@@ -78,6 +78,9 @@ class _Session:
     def element_words(self, element_id: str) -> tuple[list[str], str]:
         return [], ""
 
+    def confirm_text(self, element_id: str) -> str:
+        return ""
+
 
 def _pipe(
     tmp_path: Path, env: EnvClass, approve: bool, grants: list[Permission]

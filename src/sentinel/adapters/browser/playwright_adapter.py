@@ -8,6 +8,7 @@ selectors. IDs are refreshed after every action.
 from __future__ import annotations
 
 import contextlib
+import re
 import sys
 from pathlib import Path
 from typing import Any, Protocol
@@ -18,6 +19,8 @@ from playwright.sync_api import (
     BrowserContext,
     ConsoleMessage,
     Dialog,
+    Frame,
+    Locator,
     Page,
     Playwright,
     Request,
@@ -30,33 +33,61 @@ from pydantic import BaseModel, Field
 from sentinel.policy.risk import assess
 
 _TAG_ELEMENTS_JS = """
-() => {
+(args) => {
+  const start = args.start, limit = args.limit;
   const sel = 'a[href], button, input, select, textarea, summary, [role=button], [role=link],' +
               ' [role=tab], [role=slider], [role=option], [role=menuitem],' +
               ' [role=menuitemcheckbox], [role=menuitemradio], [role=combobox],' +
               ' [role=checkbox], [role=radio], [role=switch], [role=treeitem], [cmdk-item],' +
               ' [onclick], [ondblclick], [draggable=true], [contenteditable=true],' +
-              ' .ui-slider-handle';
+              ' .ui-slider-handle, mat-option, .mat-mdc-option, .ng-option,' +
+              ' .select2-results__option, [class*=__option], .ant-select-item-option,' +
+              ' .dropdown-item, .MuiMenuItem-root, .MuiListItemButton-root, .v-list-item,' +
+              ' .p-dropdown-item, .el-select-dropdown__item';
   // Open popups (dropdowns, menus, dialogs) are often drawn in a "portal" at the end of
   // the page while the rest is hidden: list what is in them first.
   const popupSel = '[data-radix-popper-content-wrapper], [role=listbox], [role=menu],' +
-                   ' [role=dialog], [role=alertdialog], [cmdk-root], .dropdown-menu.show,' +
-                   ' .MuiPopover-root, .ant-select-dropdown';
+                   ' [role=dialog], [role=alertdialog], [aria-modal=true], dialog[open],' +
+                   ' [cmdk-root], .dropdown-menu.show, .modal.show, .modal.in,' +
+                   ' .cdk-overlay-pane, .MuiPopover-root, .MuiDialog-root, .MuiMenu-root,' +
+                   ' .ant-select-dropdown, .ant-dropdown, .ant-modal-wrap, .swal2-popup,' +
+                   ' .select2-dropdown, .ng-dropdown-panel, [class*=-menu-list],' +
+                   ' .v-overlay--active, .p-dialog, .p-overlay, .el-popper,' +
+                   ' .oxd-dialog-container-default';
+  for (const old of document.querySelectorAll('[data-sentinel-id]')) {
+    old.removeAttribute('data-sentinel-id');
+  }
   const out = [];
-  let n = 0;
+  let n = start;
   const seen = new Set();
-  const shown = (el) => {
-    const r = el.getBoundingClientRect();
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const box = (el) => el.getBoundingClientRect();
+  const shown = (el, inPopup) => {
+    const r = box(el);
     const style = window.getComputedStyle(el);
     if (r.width === 0 || r.height === 0 || style.visibility === 'hidden') return false;
-    // closed menus and drawers: hidden from assistive tech, inert, or off to the side
-    if (el.closest('[aria-hidden="true"], [inert]')) return false;
+    // closed menus and drawers: hidden from assistive tech, inert, or off to the side.
+    // An open popup is trusted: some apps mark their own dialog aria-hidden.
+    if (!inPopup && el.closest('[aria-hidden="true"], [inert]')) return false;
     return !(r.right <= 0 || r.left >= document.documentElement.scrollWidth);
   };
+  const pointer = (el) => {
+    const c = window.getComputedStyle(el).cursor;
+    return c === 'pointer';
+  };
+  // Elements a person can click although nothing in the markup says so: the app listens
+  // for clicks in script and shows a hand cursor. Only the outermost one of a run of such
+  // elements (the row, not the text inside it), and not inside a real control.
+  const looksClickable = (el) => {
+    if (!pointer(el) || el.matches('html, body, label') || el.closest(sel)) return false;
+    if (el.parentElement && pointer(el.parentElement)) return false;
+    if (el.querySelector(sel)) return false;
+    return (el.innerText || el.getAttribute('aria-label') || el.title || '').trim() !== '';
+  };
   const add = (el, root, shadow, popup) => {
-    if (n >= 150 || seen.has(el)) return;
+    if (n - start >= limit || seen.has(el)) return;
     seen.add(el);
-    if (!shown(el)) return;
+    if (!shown(el, popup)) return;
     n += 1;
     const id = 'e' + n;
     el.setAttribute('data-sentinel-id', id);
@@ -75,19 +106,62 @@ _TAG_ELEMENTS_JS = """
       ? Array.from(el.options).slice(0, 15).map(o => o.label || o.value) : [];
     out.push({
       id, tag: el.tagName.toLowerCase(),
-      type: el.getAttribute('type') || el.getAttribute('role') || '',
+      type: el.getAttribute('type') || el.getAttribute('role') ||
+            (el.matches(sel) ? '' : 'clickable'),
       label: label.slice(0, 80), href: el.getAttribute('href') || '',
       hint: (el.id || el.getAttribute('data-test') || el.getAttribute('data-testid') || '')
         .slice(0, 60),
       options, shadow, popup
     });
   };
-  for (const layer of document.querySelectorAll(popupSel)) {
-    if (!shown(layer) && !layer.querySelector(sel)) continue;
-    for (const el of layer.querySelectorAll(sel)) add(el, document, false, true);
+  // One pass over the page: script-only clickables, and floating panels (fixed or
+  // absolute, stacked above the page) that are not the site's own top bar or side menu.
+  const all = Array.from(document.body ? document.body.querySelectorAll('*') : []).slice(0, 5000);
+  const clickables = [];
+  const floating = [];
+  let backdrop = null;
+  for (const el of all) {
+    if (looksClickable(el)) clickables.push(el);
+    const st = window.getComputedStyle(el);
+    if (st.position !== 'fixed' && st.position !== 'absolute') continue;
+    const z = parseInt(st.zIndex, 10);
+    if (!(z >= 10) || st.display === 'none' || st.visibility === 'hidden') continue;
+    const r = box(el);
+    if (r.width === 0 || r.height === 0) continue;
+    const covers = r.width >= vw * 0.9 && r.height >= vh * 0.9;
+    if (covers && (backdrop === null || z >= backdrop.z)) backdrop = {el, z};
+    floating.push({el, z, r, covers});
   }
+  const isBar = (r) => (r.width >= vw * 0.9 && r.height < vh * 0.25) ||
+                       (r.height >= vh * 0.9 && r.width < vw * 0.35 && r.left <= 1);
+  const layers = Array.from(document.querySelectorAll(popupSel));
+  // A panel holds a choice (two or more things to click); a lone floating button (a chat
+  // bubble, "back to top") is not a popup.
+  const choices = (el) => el.querySelectorAll(sel).length +
+                          clickables.filter(c => el.contains(c)).length;
+  for (const f of floating) {
+    if (choices(f.el) < 2) continue;
+    if (backdrop ? f.z >= backdrop.z : !isBar(f.r) && !f.covers) layers.push(f.el);
+  }
+  layers.sort((a, b) => {
+    const za = parseInt(window.getComputedStyle(a).zIndex, 10) || 0;
+    const zb = parseInt(window.getComputedStyle(b).zIndex, 10) || 0;
+    return zb - za;
+  });
+  const inLayer = (el) => layers.some(l => l.contains(el));
+  for (const layer of layers) {
+    if (!shown(layer, true) && !layer.querySelector(sel)) continue;
+    const items = Array.from(layer.querySelectorAll(sel)).concat(
+      clickables.filter(c => layer.contains(c)));
+    items.sort((a, b) => (a.compareDocumentPosition(b) & 2 ? 1 : -1));
+    for (const el of items) add(el, document, false, true);
+  }
+  const byPlace = (a, b) => (a.compareDocumentPosition(b) & 2 ? 1 : -1);
   const visit = (root, shadow) => {
-    for (const el of root.querySelectorAll(sel)) add(el, root, shadow, false);
+    const items = Array.from(root.querySelectorAll(sel));
+    if (root === document) items.push(...clickables);
+    items.sort(byPlace);
+    for (const el of items) add(el, root, shadow, root === document && inLayer(el));
     for (const host of root.querySelectorAll('*')) {
       if (host.shadowRoot) visit(host.shadowRoot, true);
     }
@@ -108,6 +182,7 @@ class Element(BaseModel):
     shadow: bool = False
     popup: bool = False  # inside an open dropdown, menu or dialog
     hint: str = ""  # the element's id or test id, to tell same-label elements apart
+    frame: str = ""  # the embedded frame (iframe) it is in, by its title; "" for the page
 
     def describe(self) -> str:
         kind = f"{self.tag}[{self.type}]" if self.type else self.tag
@@ -118,6 +193,8 @@ class Element(BaseModel):
             extra += f" #{self.hint}"
         if self.shadow:
             extra += " (in shadow DOM)"
+        if self.frame:
+            extra += f" (in frame '{self.frame}')"
         if self.popup:
             extra += " (in open popup)"
         return f"{self.id}: {kind} '{self.label}'{extra}"
@@ -143,6 +220,16 @@ _ELEMENT_WORDS_JS = """
   return {words, dialog: box ? (box.innerText || '').slice(0, 400) : ''};
 }
 """
+
+
+MAX_ELEMENTS = 150  # listed per page, frames included
+
+
+def _covered_by(error: str) -> str:
+    """What Playwright says lies over the element ("<div class="backdrop"> intercepts
+    pointer events"), or "" when nothing does."""
+    found = re.search(r"(<[^>]{1,120}>)[^<]{0,40}intercepts pointer events", error)
+    return found.group(1) if found else ""
 
 
 class StalePageError(Exception):
@@ -230,6 +317,7 @@ class PageState(BaseModel):
     broken_requests: list[str] = Field(default_factory=list[str])  # breaks_page() ones
     api_calls: list[str] = Field(default_factory=list[str])  # the page's fetch/XHR calls
     dialogs: list[str] = Field(default_factory=list[str])
+    windows: list[str] = Field(default_factory=list[str])  # every open window, this one marked
     action: str = ""
 
     def element(self, element_id: str) -> Element | None:
@@ -253,12 +341,17 @@ class PageState(BaseModel):
             )
         if self.dialogs:
             lines.append("Dialogs shown: " + " | ".join(self.dialogs[:5]))
+        if len(self.windows) > 1:
+            lines.append(
+                "Open browser windows (browser_windows switches or closes them): "
+                + " | ".join(self.windows)
+            )
         if any(e.popup for e in self.elements):
             lines.append(
                 "A dropdown, menu or dialog is open: its items are listed first, marked "
                 "'(in open popup)'. Click one of them to choose it, type into its search box "
-                "if it has one, or press Escape to close it. The page behind it cannot be "
-                "clicked while it is open."
+                "if it has one, or close it (its Close or Cancel button, or Escape). The page "
+                "behind it may not take clicks while it is open."
             )
         lines.append("Interactive elements (IDs are valid for this page only):")
         if self.elements:
@@ -325,6 +418,15 @@ class BrowserSession:
         self.prompt_text = ""
         self._last: PageState | None = None
         self.reopened = False  # set when a closed window had to be opened again
+        self._frames: dict[str, Frame] = {}  # element ID -> the iframe it is in
+        self._watched: list[Page] = []  # windows whose events Sentinel listens to
+        self._opened: list[Page] = []  # windows the site opened since the last look
+        self._behind: list[Page] = []  # windows left for a newer one, to go back to
+        self._window_note = ""
+        self._acting: tuple[str, str, str] | None = None  # the element being acted on
+        # Browser confirms ("Delete all history?") that came up when an element was clicked
+        # and were dismissed as risky: the next click on it is judged by them (ADR-028).
+        self._confirms: dict[tuple[str, str, str], str] = {}
 
     def element_words(self, element_id: str) -> tuple[list[str], str]:
         """What the element says right now, read from the live page: its words, link,
@@ -333,13 +435,29 @@ class BrowserSession:
         if self._page is None or self._page.is_closed():
             return [], ""
         try:
-            handle = self._page.query_selector(f"[data-sentinel-id='{element_id}']")
-            if handle is None:
+            loc = self._locator(self._page, element_id)
+            if loc.count() == 0:
                 return [], ""
-            raw: Any = handle.evaluate(_ELEMENT_WORDS_JS)
+            raw: Any = loc.evaluate(_ELEMENT_WORDS_JS, timeout=2_000)
         except PlaywrightError:
             return [], ""
         return [str(w) for w in raw.get("words", [])], str(raw.get("dialog", ""))
+
+    def confirm_text(self, element_id: str) -> str:
+        """The risky browser confirm this element brought up last time it was clicked
+        (dismissed then), or ""."""
+        el = self._last.element(element_id) if self._last is not None else None
+        return self._confirms.get(self._key(el), "") if el is not None else ""
+
+    def _key(self, el: Element) -> tuple[str, str, str]:
+        url = self._last.url if self._last is not None else ""
+        return url.split("#", 1)[0], el.label, el.hint
+
+    def _locator(self, page: Page, element_id: str) -> Locator:
+        frame = self._frames.get(element_id)
+        if frame is None or frame.is_detached():
+            frame = page.main_frame
+        return frame.locator(f"[data-sentinel-id='{element_id}']").first
 
     @property
     def last_state(self) -> PageState | None:
@@ -351,7 +469,7 @@ class BrowserSession:
         return self._page.url if self._page is not None else ""
 
     def _ensure(self) -> Page:
-        if self._page is not None and self._page.is_closed():
+        if self._page is not None and self._page.is_closed() and not self._back_to_window():
             self._reopen()
         if self._page is None:
             self._pw = sync_playwright().start()
@@ -360,9 +478,100 @@ class BrowserSession:
             if self._cookies is not None:
                 with contextlib.suppress(PlaywrightError, ValueError, TypeError):
                     context.add_cookies(self._cookies.load())  # type: ignore[arg-type]
+            context.on("page", self._on_window)
             self._context = context
             self._page = self._new_page(context)
         return self._page
+
+    def _on_window(self, page: Page) -> None:
+        """The site opened a window or tab (window.open, a target=_blank link, a sign-in
+        or approval popup): listen to it now, look at it on the next read."""
+        self._watch(page)
+        self._opened.append(page)
+
+    def _watch(self, page: Page) -> None:
+        if page in self._watched:
+            return
+        self._watched.append(page)
+        page.on("console", self._on_console)
+        page.on("pageerror", lambda e: self._console.append(str(e)))
+        page.on("response", self._on_response)
+        page.on("requestfailed", self._on_request_failed)
+        page.on("dialog", self._on_dialog)
+
+    def _follow_new_window(self) -> None:
+        """Move to the newest window the site opened, as a person would; remember the
+        one it came from."""
+        fresh = [p for p in self._opened if not p.is_closed() and p is not self._page]
+        self._opened.clear()
+        if not fresh or self._page is None:
+            return
+        if not self._page.is_closed():
+            self._behind.append(self._page)
+        page = self._page = fresh[-1]
+        with contextlib.suppress(PlaywrightError):
+            page.wait_for_load_state("domcontentloaded", timeout=10_000)
+        with contextlib.suppress(PlaywrightError):
+            page.wait_for_load_state("load", timeout=5_000)
+        self._window_note = (
+            "A new browser window opened and Sentinel moved to it (like a person would). "
+            "When it closes, Sentinel goes back to the window it came from."
+        )
+
+    def _back_to_window(self) -> bool:
+        """The window on screen closed (it closed itself after a confirm, or was closed
+        by browser_windows): go back to the one before it. False if none is left."""
+        left = [p for p in self._behind if not p.is_closed()]
+        if not left and self._context is not None:
+            with contextlib.suppress(PlaywrightError):
+                left = [p for p in self._context.pages if not p.is_closed()]
+        if not left:
+            return False
+        self._page = left[-1]
+        self._behind = left[:-1]
+        self._window_note = "That window closed; Sentinel is back in the window before it."
+        return True
+
+    def window_list(self) -> list[Page]:
+        if self._context is None:
+            return []
+        with contextlib.suppress(PlaywrightError):
+            return [p for p in self._context.pages if not p.is_closed()]
+        return []
+
+    def _window_names(self, current: Page) -> list[str]:
+        names: list[str] = []
+        for i, p in enumerate(self.window_list(), 1):
+            title = ""
+            with contextlib.suppress(PlaywrightError):
+                title = p.title()
+            mark = " (this one)" if p is current else ""
+            names.append(f"{i}. '{title or p.url}'{mark}")
+        return names
+
+    def switch_window(self, number: int) -> PageState:
+        """Look at open window ``number`` (1 = the first one opened)."""
+        current = self._ensure()
+        pages = self.window_list()
+        if not 1 <= number <= len(pages):
+            raise UnknownElementError(f"There is no window {number}; {len(pages)} are open.")
+        page = pages[number - 1]
+        if page is not current:
+            self._behind = [p for p in self._behind if p is not page] + [current]
+            self._watch(page)
+            self._page = page
+            with contextlib.suppress(PlaywrightError):
+                page.bring_to_front()
+        return self._state(action=f"switched to window {number}")
+
+    def close_window(self) -> PageState:
+        """Close the window on screen and go back to the one before it."""
+        page = self._ensure()
+        if len(self.window_list()) <= 1:
+            raise ClickBlockedError("This is the only window open; it stays open.")
+        with contextlib.suppress(PlaywrightError):
+            page.close()
+        return self._state(action="closed the window")
 
     def _reopen(self) -> None:
         """The window was closed under us (closed by hand, or Ctrl+C reached the browser):
@@ -386,11 +595,8 @@ class BrowserSession:
 
     def _new_page(self, context: BrowserContext) -> Page:
         page = context.new_page()
-        page.on("console", self._on_console)
-        page.on("pageerror", lambda e: self._console.append(str(e)))
-        page.on("response", self._on_response)
-        page.on("requestfailed", self._on_request_failed)
-        page.on("dialog", self._on_dialog)
+        self._opened = [p for p in self._opened if p is not page]  # ours, not the site's
+        self._watch(page)
         return page
 
     def _on_console(self, msg: ConsoleMessage) -> None:
@@ -427,9 +633,13 @@ class BrowserSession:
     def _on_dialog(self, dialog: Dialog) -> None:
         risk = assess(dialog.message) if dialog.type == "confirm" else None
         if risk is not None and not self.risky_allowed:
-            # "Delete this record?" after a click nobody allowed as risky: say no (ADR-024).
+            # "Delete this record?" after a click nobody allowed as risky: say no (ADR-024),
+            # and remember it, so clicking the same element again asks a person (ADR-028).
+            if self._acting is not None:
+                self._confirms[self._acting] = dialog.message
             self._dialogs.append(
-                f"confirm: '{dialog.message}' (dismissed: it {risk[1]}; a person must allow it)"
+                f"confirm: '{dialog.message}' (dismissed: it {risk[1]}; a person must allow "
+                "it. Click the same button again to ask them)"
             )
             dialog.dismiss()
             return
@@ -444,6 +654,11 @@ class BrowserSession:
 
     def _state(self, status: int | None = None, action: str = "") -> PageState:
         page = self._ensure()
+        self._follow_new_window()
+        page = self._ensure()
+        if self._window_note:
+            action = f"{action}. {self._window_note}" if action else self._window_note
+            self._window_note = ""
         raw, text = self._read_page(page)
         state = PageState(
             url=page.url,
@@ -456,8 +671,10 @@ class BrowserSession:
             broken_requests=list(self._broken),
             api_calls=list(self._api),
             dialogs=list(self._dialogs),
+            windows=self._window_names(page),
             action=action,
         )
+        self._acting = None
         self._console.clear()
         self._failed.clear()
         self._broken.clear()
@@ -466,16 +683,17 @@ class BrowserSession:
         self._last = state
         return state
 
-    def _read_page(self, page: Page) -> tuple[list[dict[str, str]], str]:
+    def _read_page(self, page: Page) -> tuple[list[dict[str, Any]], str]:
         """Tag elements and read the text. A click that starts a navigation can destroy
         the page mid-read: wait for the new page and read again. Pages drawn by script
         (single-page apps) can be empty for a moment after loading: wait for them."""
-        raw: list[dict[str, str]] = []
+        raw: list[dict[str, Any]] = []
         text = ""
         for attempt in range(6):
             try:
                 page.wait_for_load_state("domcontentloaded")
-                raw = page.evaluate(_TAG_ELEMENTS_JS)
+                raw = page.evaluate(_TAG_ELEMENTS_JS, {"start": 0, "limit": MAX_ELEMENTS})
+                raw += self._read_frames(page, len(raw))
                 text = page.inner_text("body") if page.query_selector("body") else ""
             except PlaywrightError as exc:
                 if attempt >= 2 or not _navigating(exc):
@@ -486,6 +704,37 @@ class BrowserSession:
                 break
             page.wait_for_timeout(500)
         return raw, text
+
+    def _read_frames(self, page: Page, start: int) -> list[dict[str, Any]]:
+        """Elements inside visible iframes (payment forms, embedded editors, chat
+        widgets), numbered on from the page's own. Each frame is read on its own, so one
+        that will not answer does not stop the rest."""
+        self._frames = {}
+        found: list[dict[str, Any]] = []
+        for frame in page.frames[1:]:
+            room = MAX_ELEMENTS - start - len(found)
+            if room <= 0:
+                break
+            try:
+                holder = frame.frame_element()
+                if not holder.is_visible():
+                    continue
+                name = (
+                    holder.get_attribute("title")
+                    or holder.get_attribute("name")
+                    or holder.get_attribute("id")
+                    or frame.url[:60]
+                )
+                items: list[dict[str, Any]] = frame.evaluate(
+                    _TAG_ELEMENTS_JS, {"start": start + len(found), "limit": room}
+                )
+            except PlaywrightError:
+                continue
+            for item in items:
+                item["frame"] = name
+                self._frames[str(item["id"])] = frame
+            found += items
+        return found
 
     def goto(self, url: str) -> PageState:
         page = self._ensure()
@@ -516,8 +765,8 @@ class BrowserSession:
             page.wait_for_load_state("load", timeout=5_000)
         return self._state(resp.status if resp is not None else None, action=f"opened {url}")
 
-    def _target(self, element_id: str) -> tuple[Page, str, str]:
-        """Check the ID belongs to the page on screen; return (page, selector, description)."""
+    def _target(self, element_id: str) -> tuple[Page, Locator, str]:
+        """Check the ID belongs to the page on screen; return (page, locator, description)."""
         page = self._ensure()
         last = self._last
         if last is None:
@@ -535,16 +784,25 @@ class BrowserSession:
                 f"Valid IDs here: {known}."
             )
         where = f"on '{last.title}'"
-        return page, f"[data-sentinel-id='{element_id}']", f"{el.describe()} {where}"
+        self._acting = self._key(el)
+        return page, self._locator(page, element_id), f"{el.describe()} {where}"
 
     def _settle(self, page: Page) -> None:
-        page.wait_for_timeout(300)
+        """Give the page a moment to react. The window may have closed itself (an
+        approval popup after its button): then there is nothing to wait for."""
+        if page.is_closed():
+            return
+        try:
+            page.wait_for_timeout(300)
+        except PlaywrightError:
+            if not page.is_closed():
+                raise
 
     def click(self, element_id: str) -> PageState:
-        page, sel, desc = self._target(element_id)
+        page, loc, desc = self._target(element_id)
         before = page.url
         try:
-            page.click(sel, timeout=10_000)
+            loc.click(timeout=10_000)
         except PlaywrightError as exc:
             # The click went through and the page moved on (a login, a link): that is
             # success, not an error. Anything else is a real failure.
@@ -557,6 +815,13 @@ class BrowserSession:
                         "page. Click one of its items (marked '(in open popup)'), or press "
                         "Escape to close it first."
                     ) from exc
+                cover = _covered_by(str(exc))
+                if cover:
+                    raise ClickBlockedError(
+                        f"{element_id} cannot be clicked: {cover} lies on top of it (a popup, "
+                        "banner or overlay). Deal with that first: pick from it, close it "
+                        "with its own close or Cancel button, or press Escape."
+                    ) from exc
                 if "Timeout" in str(exc):
                     raise ClickBlockedError(
                         f"{element_id} did not respond to the click within 10 s (covered, "
@@ -565,7 +830,7 @@ class BrowserSession:
                     ) from exc
                 raise
         self._settle(page)
-        if page.url != before:
+        if page.url != before and not page.is_closed():
             with contextlib.suppress(PlaywrightError):
                 page.wait_for_load_state("load", timeout=5_000)
         return self._state(action=f"clicked {desc}")
@@ -589,29 +854,29 @@ class BrowserSession:
         return self._state(action=f"waited for the page after submitting ({page.url})")
 
     def double_click(self, element_id: str) -> PageState:
-        page, sel, desc = self._target(element_id)
-        page.dblclick(sel, timeout=10_000)
+        page, loc, desc = self._target(element_id)
+        loc.dblclick(timeout=10_000)
         self._settle(page)
         return self._state(action=f"double-clicked {desc}")
 
     def hover(self, element_id: str) -> PageState:
-        page, sel, desc = self._target(element_id)
-        page.hover(sel, timeout=10_000)
+        page, loc, desc = self._target(element_id)
+        loc.hover(timeout=10_000)
         self._settle(page)
         return self._state(action=f"hovered over {desc}")
 
     def fill(self, element_id: str, text: str, *, shown_as: str = "") -> PageState:
         """``shown_as`` names what was typed instead of showing it ("the saved password")."""
-        page, sel, desc = self._target(element_id)
+        page, loc, desc = self._target(element_id)
         shown = shown_as or repr(text)
         try:
-            page.fill(sel, text, timeout=10_000)
+            loc.fill(text, timeout=10_000)
         except PlaywrightError as exc:
             if "not an <input>" not in str(exc) or shown_as:
                 raise
             # A custom dropdown or combobox button: open it and type, as a person would
             # (many of them search or jump as you type).
-            page.click(sel, timeout=10_000)
+            loc.click(timeout=10_000)
             self._settle(page)
             page.keyboard.type(text, delay=30)
             self._settle(page)
@@ -622,11 +887,11 @@ class BrowserSession:
         return self._state(action=f"typed {shown} into {desc}")
 
     def select(self, element_id: str, option: str) -> PageState:
-        page, sel, desc = self._target(element_id)
+        page, loc, desc = self._target(element_id)
         try:
-            page.select_option(sel, label=option, timeout=5_000)
+            loc.select_option(label=option, timeout=5_000)
         except PlaywrightError:
-            page.select_option(sel, value=option, timeout=5_000)
+            loc.select_option(value=option, timeout=5_000)
         self._settle(page)
         return self._state(action=f"selected {option!r} in {desc}")
 
@@ -634,10 +899,10 @@ class BrowserSession:
         page, src, desc = self._target(source_id)
         if target_id:
             _, dst, tdesc = self._target(target_id)
-            page.drag_and_drop(src, dst, timeout=10_000)
+            src.drag_to(dst, timeout=10_000)
             action = f"dragged {desc} onto {tdesc}"
         else:
-            box = page.locator(src).bounding_box()
+            box = src.bounding_box()
             if box is None:
                 raise UnknownElementError(f"{source_id} has no position on screen.")
             x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
@@ -652,8 +917,8 @@ class BrowserSession:
     def scroll(self, element_id: str | None = None, dy: int = 600) -> PageState:
         page = self._ensure()
         if element_id:
-            page, sel, desc = self._target(element_id)
-            page.locator(sel).scroll_into_view_if_needed(timeout=10_000)
+            page, loc, desc = self._target(element_id)
+            loc.scroll_into_view_if_needed(timeout=10_000)
             action = f"scrolled to {desc}"
         else:
             page.mouse.wheel(0, dy)
@@ -662,8 +927,8 @@ class BrowserSession:
         return self._state(action=action)
 
     def upload(self, element_id: str, files: list[Path]) -> PageState:
-        page, sel, desc = self._target(element_id)
-        page.set_input_files(sel, [str(f) for f in files], timeout=10_000)
+        page, loc, desc = self._target(element_id)
+        loc.set_input_files([str(f) for f in files], timeout=10_000)
         self._settle(page)
         names = ", ".join(f.name for f in files)
         return self._state(action=f"chose file(s) {names} in {desc}")
