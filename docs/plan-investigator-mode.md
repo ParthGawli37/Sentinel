@@ -99,6 +99,7 @@ code. What it can do on its own:
 1. **Start without asking the site kind?** Recommended: yes, look-only for everyone, ask
    the kind only when you go deeper.
 2. **Limits:** 40 pages/screens and 20 minutes OK, or different?
+
 ## Not in this slice
 
 - Typing test data into forms on its own (that is `/auto` after the one yes).
