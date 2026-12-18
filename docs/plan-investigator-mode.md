@@ -1,4 +1,4 @@
-# Plan: Investigate by default (paste a URL or drop an APK, Sentinel checks if it works)
+# Plan: The investigator trait (Sentinel checks on its own whether an app works)
 
 - Status: draft, waiting for Parth's OK (18 Dec 2026)
 - Builds on: ADR-013 (guided chat), ADR-018 (autonomous mode), ADR-022 (page health),
@@ -10,6 +10,24 @@
 or the app and it starts investigating whether it works or not. Don't add a separate
 mode, make it the default. The less technical commands the better. It is an agent, not
 an LLM chatbot: it should work on its own, fix defects/bugs."
+
+## It is a personality trait, not a mode
+
+Parth (18 Dec): "It's not a mode, it's a personality trait." Being an investigator is
+part of who Sentinel is, next to "senior QA with 10 years of experience". It shows up
+everywhere, not only on a pasted URL:
+
+- **Given a URL or an APK**: it starts checking whether it works (below).
+- **During any run** (explore, QA, a plain-words task): when it notices something odd
+  on the way, such as a console error, a failed call, a broken layout or a dead link,
+  it records it as a finding instead of ignoring it because it was not the task.
+- **After any failure**: it re-checks it on its own before reporting it, and digs one
+  step further (does it fail on reload, on another page, at phone width?).
+- **When it answers**: it suggests what it thinks is most suspicious to look at next,
+  rather than waiting for orders.
+
+In code this is the shared persona in both system prompts (`orchestrator/agent.py`,
+`services/chat.py`) plus the behaviour below; no setting, no command.
 
 ## Today vs. after this slice
 
