@@ -1,4 +1,4 @@
-# Plan: Investigator mode (paste a URL or drop an APK, Sentinel checks if it works)
+# Plan: Investigate by default (paste a URL or drop an APK, Sentinel checks if it works)
 
 - Status: draft, waiting for Parth's OK (18 Dec 2026)
 - Builds on: ADR-013 (guided chat), ADR-018 (autonomous mode), ADR-022 (page health),
@@ -7,7 +7,9 @@
 ## What Parth asked
 
 "Instead of waiting for orders, a QA personality like an investigator: just give the URL
-or the app and it starts investigating whether it works or not."
+or the app and it starts investigating whether it works or not. Don't add a separate
+mode, make it the default. The less technical commands the better. It is an agent, not
+an LLM chatbot: it should work on its own, fix defects/bugs."
 
 ## Today vs. after this slice
 
@@ -52,12 +54,26 @@ or the app and it starts investigating whether it works or not."
   stops and reports what it covered. **Esc** stops it any time; `/auto resume`
   continues (it is saved as an autonomous job, ADR-018).
 
-## How you turn it on or off
+## No mode, no command
 
-- On by default. `/settings investigator off` brings back today's behaviour (first look
-  plus options). Plain words work too: "stop investigating on paste".
-- "Investigate" or "check if it works" in plain words runs it again on the current
+- This is simply what Sentinel does when it gets a URL or an APK. There is no setting
+  and no new command to learn.
+- "Check it again" or "is it working now?" in plain words runs it again on the current
   project.
+- The same investigator habit carries on after any run: when something fails, Sentinel
+  re-checks it on its own (replay without the model, ADR-011) before reporting it,
+  instead of waiting to be told.
+
+## "Fix defects"
+
+Sentinel tests the app from the outside, like a tester. It cannot change the app's own
+code. What it can do on its own:
+- **Find, confirm and report** each defect with steps, screenshots and a re-check
+  (this plan).
+- **Fix its own tests**: when a page changes and a saved step breaks, find the element
+  again and update the step (self-heal, Stage A step A4).
+- Fixing the app's source code would need the app's code repo and is a different
+  product; not planned unless Parth wants it.
 
 ## Build steps (about one session)
 
@@ -65,20 +81,24 @@ or the app and it starts investigating whether it works or not."
    verdict, saved as an auto job so Esc/resume work. Reuses page health, explore map,
    popups, Android adapter; no new dependency.
 2. Verdict + findings from stored records; report through the existing report service.
-3. Chat: URL paste and APK drop call it when the setting is on; site-kind question moved
-   to "go deeper" options; `/settings investigator on|off`; plain-words intent.
+3. Chat: URL paste and APK drop always call it; site-kind question moved to "go
+   deeper" options; plain-words "check it again"; automatic re-check of failures.
 4. Tests: headless service test for the new path, fake browser/ADB runs for each
    verdict (works / problems / broken / login wall / limit reached), recorded model
    responses only. All gates (ruff, pyright strict, import-linter, pytest ≥ 80%).
 5. New ADR (next free number) and README update.
 
+## Decided
+
+- No separate mode: it is the default (Parth, 18 Dec).
+
 ## Questions for Parth (my recommendation first)
 
 1. **Start without asking the site kind?** Recommended: yes, look-only for everyone, ask
-   the kind only when you go deeper. (Other choice: keep the kind question first, then
-   investigate.)
+   the kind only when you go deeper.
 2. **Limits:** 40 pages/screens and 20 minutes OK, or different?
-3. **On by default** with `/settings investigator off` to turn it off. OK?
+3. **"Fix defects"**: find, confirm and report them, plus fix its own broken test steps
+   (recommended), or did you mean changing the app's code?
 
 ## Not in this slice
 
