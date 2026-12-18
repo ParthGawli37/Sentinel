@@ -91,15 +91,14 @@ code. What it can do on its own:
 ## Decided
 
 - No separate mode: it is the default (Parth, 18 Dec).
+- "Fix defects" = find, confirm and report them, plus self-heal its own broken test
+  steps. The app's code is never changed (Parth, 18 Dec).
 
 ## Questions for Parth (my recommendation first)
 
 1. **Start without asking the site kind?** Recommended: yes, look-only for everyone, ask
    the kind only when you go deeper.
 2. **Limits:** 40 pages/screens and 20 minutes OK, or different?
-3. **"Fix defects"**: find, confirm and report them, plus fix its own broken test steps
-   (recommended), or did you mean changing the app's code?
-
 ## Not in this slice
 
 - Typing test data into forms on its own (that is `/auto` after the one yes).
