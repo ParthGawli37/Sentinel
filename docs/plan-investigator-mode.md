@@ -71,7 +71,9 @@ an LLM chatbot: it should work on its own, fix defects/bugs."
 ## No mode, no command
 
 - This is simply what Sentinel does when it gets a URL or an APK. There is no setting
-  and no new command to learn.
+  and no new command to learn (Parth: "light on commands").
+- The verdict and next steps are written in plain words, and the options are picked by
+  number; no /command is shown to the person in this flow.
 - "Check it again" or "is it working now?" in plain words runs it again on the current
   project.
 - The same investigator habit carries on after any run: when something fails, Sentinel
