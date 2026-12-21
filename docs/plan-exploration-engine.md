@@ -16,6 +16,12 @@ gets no run status; re-checks still get no token). The R slice will be based on
 total across roles, and a role that was cut short makes the whole result
 "not finished", never "works".
 
+PR #14 then moved to `8e91544`, which adds the locator map and self-heal (ADR-030,
+Stage A4: `workspace/locators.py`, a locators table, replays by saved locator). So A4
+is no longer a separate step before X1: `ElementKey` in `exploration/state.py` uses the
+saved locators directly. Remaining Stage A prerequisites for X: A0 (merge), A2
+(migrations) and A3 (network write-blocking).
+
 ---
 
 ## 1. Short answer
