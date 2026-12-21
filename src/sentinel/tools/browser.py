@@ -8,14 +8,28 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, HttpUrl
+from pydantic import BaseModel, Field, HttpUrl, create_model
+from pydantic.json_schema import SkipJsonSchema
 
-from sentinel.adapters.browser.playwright_adapter import BrowserSession, Element, PageState
+from sentinel.adapters.browser.playwright_adapter import (
+    BrowserSession,
+    Element,
+    PageState,
+    UnknownElementError,
+)
 from sentinel.policy.engine import Permission
 from sentinel.policy.risk import assess, assess_click, assess_url
 from sentinel.tools.common import ScreenTracker
 from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
 from sentinel.workspace.knowledge import KnowledgeStore
+from sentinel.workspace.locators import (
+    LocatorStore,
+    best,
+    clean,
+    find,
+    heal_note,
+    used_line,
+)
 from sentinel.workspace.logins import SiteLogin
 
 
@@ -101,6 +115,7 @@ def browser_tools(
     screen: ScreenTracker,
     uploads: Path | None = None,
     login: Callable[[], SiteLogin | None] | None = None,
+    locators: LocatorStore | None = None,
 ) -> list[ToolSpec]:
     """``login`` returns the project's saved test login (or None): ``browser_login``
     types it without the model ever seeing the password."""
@@ -147,6 +162,12 @@ def browser_tools(
 
     def page_output(state: PageState, ctx: ToolContext, note: str) -> ToolOutput:
         screen.capture = capture
+        if locators is not None:  # the locator map (ADR-030): every element seen
+            locators.seen(
+                _path(state.url).split("?", 1)[0],
+                [(element_name(e), e.loc) for e in state.elements],
+                ctx.task_id,
+            )
         knowledge.record_page(
             url=state.url,
             title=state.title,
@@ -433,7 +454,74 @@ def browser_tools(
     if login is None or login() is None:
         # Offered only when a login is saved, so the model never reaches for it in vain.
         specs = [spec for spec in specs if spec.name != "browser_login"]
-    return [_with_words(spec, session) for spec in specs]
+    return [_with_words(_with_locators(spec, session, locators), session) for spec in specs]
+
+
+# Arguments that name an element on the page (they get locators, and are healed).
+ELEMENT_FIELDS = (
+    "element", "target", "username_element", "password_element", "submit_element",
+    "role_element",
+)  # fmt: skip
+AtMap = dict[str, dict[str, str]]
+
+
+def _with_locators(spec: ToolSpec, session: BrowserSession, store: LocatorStore | None) -> ToolSpec:
+    """Save the locators of the elements an action uses, and add them to the step's
+    observation. A replay passes them back as ``at``: the element is then found by its
+    locators, strongest first, and a fallback that works is reported as healed."""
+    fields = [f for f in ELEMENT_FIELDS if f in spec.input_model.model_fields]
+    if not fields:
+        return spec
+    model = create_model(
+        spec.input_model.__name__,
+        __base__=spec.input_model,
+        at=(SkipJsonSchema[AtMap | None], None),
+    )
+    inner = spec.handler
+
+    def handler(a: Any, ctx: ToolContext) -> ToolOutput:
+        state = session.last_state
+        page = _path(state.url).split("?", 1)[0] if state is not None else ""
+        notes: list[str] = []
+        at: AtMap = getattr(a, "at", None) or {}
+        if at and state is not None:
+            candidates = [clean(e.loc) for e in state.elements]
+            updates: dict[str, str] = {}
+            for field, saved in at.items():
+                if field not in fields or not saved:
+                    continue
+                hit = find(saved, candidates)
+                if hit is None:
+                    raise UnknownElementError(
+                        f"Could not find the element again on '{state.title}': none of its "
+                        f"locators matches this page (best was {best(saved)})."
+                    )
+                el = state.elements[hit[0]]
+                updates[field] = el.id
+                note = heal_note(saved, hit[1])
+                if note:
+                    notes.append(note)
+                    if store is not None:
+                        store.healed(page, element_name(el), note)
+            a = a.model_copy(update=updates)
+        used: AtMap = {}
+        for field in fields:
+            eid = getattr(a, field, None)
+            el = state.element(str(eid)) if state is not None and eid else None
+            if el is None:
+                continue
+            locs = clean(el.loc)
+            if locs:
+                used[field] = locs
+                if store is not None:
+                    store.used(page, element_name(el), locs, ctx.task_id)
+        out = inner(a, ctx)
+        extra = [*notes, used_line(used)] if used else notes
+        if extra:
+            out.observation = out.observation + "\n" + "\n".join(extra)
+        return out
+
+    return replace(spec, input_model=model, handler=handler)
 
 
 _KIND = {"a": "link", "button": "button", "select": "dropdown", "textarea": "text box"}

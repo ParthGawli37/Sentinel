@@ -8,7 +8,7 @@ section{border:1px solid #dde3ea;border-radius:10px;padding:1rem 1.4rem;margin:1
 h2{margin-top:0} dt{font-weight:600;margin-top:.6rem} dd{margin-left:1rem}
 img{max-width:100%;border:1px solid #ccd;border-radius:6px;margin-top:.6rem}
 table{border-collapse:collapse;width:100%} td,th{border:1px solid #dde3ea;padding:.3rem .5rem;text-align:left}
-.opens{background:#e8f6ec} .error{background:#fde8e8} .not-seen{color:#99a}
+.opens,.strong{background:#e8f6ec} .medium{background:#fff6dd} .weak{background:#fde8e8} code{font-size:.85em} .error{background:#fde8e8} .not-seen{color:#99a}
 </style></head><body>
 <h1>Site guide: {{ g.project }}</h1>
 <p class="muted">Written by Sentinel from what it saw while checking the site
@@ -20,6 +20,15 @@ page; check it with your team.</p>
 <table><tr><th>Page</th>{% for r in g.roles %}<th>{{ r }}</th>{% endfor %}</tr>
 {% for row in g.access %}<tr><td>{{ row.title }} <span class="muted">{{ row.path }}</span></td>
 {% for r in g.roles %}{% set c = row.cells.get(r, 'not seen') %}<td class="{{ c.replace(' ', '-') }}">{{ c }}</td>{% endfor %}</tr>
+{% endfor %}</table></section>
+{% endif %}
+{% if g.weak %}
+<section><h2>Elements that are hard to find again</h2>
+<p>Sentinel used these but could find them only by their text or position, so a small
+change to the page can break a test. Ask the developers to add a <code>data-testid</code>.
+The full map is in <a href="locators.xlsx">locators.xlsx</a>.</p>
+<table><tr><th>Page</th><th>Element</th><th>Found by</th></tr>
+{% for l in g.weak %}<tr><td>{{ l.page }}</td><td>{{ l.element }}</td><td><code>{{ l.best }}</code></td></tr>
 {% endfor %}</table></section>
 {% endif %}
 {% for e in g.entries %}
@@ -34,6 +43,10 @@ page; check it with your team.</p>
 {% if e.actions %}<dt>Buttons</dt><dd>{{ e.actions | join(', ') }}</dd>{% endif %}
 {% if e.rules %}<dt>Rules seen</dt><dd><ul>{% for r in e.rules %}<li>{{ r }}</li>{% endfor %}</ul></dd>{% endif %}
 </dl>
+{% if e.locators %}<details><summary>How Sentinel finds the elements here ({{ e.locators | length }})</summary>
+<table><tr><th>Element</th><th>Best locator</th><th>Strength</th><th>Used</th></tr>
+{% for l in e.locators %}<tr><td>{{ l.element }}</td><td><code>{{ l.best }}</code>{% if l.healed %}<br><span class="muted">{{ l.healed }}</span>{% endif %}</td><td class="{{ l.strength }}">{{ l.strength }}</td><td>{{ l.uses }}</td></tr>
+{% endfor %}</table></details>{% endif %}
 {% if e.screenshot %}<img src="{{ e.screenshot }}" alt="{{ e.module }}">{% endif %}
 </section>
 {% else %}

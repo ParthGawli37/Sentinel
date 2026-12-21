@@ -39,6 +39,7 @@ from sentinel.tools.common import ScreenTracker, common_tools
 from sentinel.tools.contract import Toolkit
 from sentinel.workspace.keys import KeyringStore, KeyStore, MemoryKeyStore
 from sentinel.workspace.knowledge import KnowledgeStore
+from sentinel.workspace.locators import LocatorStore
 from sentinel.workspace.logins import LoginStore, SessionCookies
 from sentinel.workspace.profiles import Project, ProjectStore
 from sentinel.workspace.settings import SettingsStore
@@ -61,6 +62,7 @@ class Services:
     chat: ChatService
     logs: LogService
     resume: ResumeService
+    guide: GuideService
 
 
 def build_services(
@@ -139,6 +141,7 @@ def build_services(
                 screen,
                 project.root / "uploads",
                 login=lambda: logins.get(project.profile.name, project.role),
+                locators=LocatorStore(project.db),
             ),
             *common_tools(
                 screen,
@@ -157,7 +160,9 @@ def build_services(
                 serial=env.get("ANDROID_SERIAL") or None,
                 on_empty=connect_bluestacks(bluestacks()),
             )
-            specs[0:0] = android_tools(adb, targets, knowledge, screen)
+            specs[0:0] = android_tools(
+                adb, targets, knowledge, screen, locators=LocatorStore(project.db)
+            )
         return Toolkit(specs=specs, closers=[session.close])
 
     reports = ReportService(home, pdf=lambda html, pdf: print_pdf(str(html), str(pdf), channel))
@@ -224,6 +229,7 @@ def build_services(
         chat=chat,
         logs=LogService(home, all_secrets),
         resume=ResumeService(home),
+        guide=guide,
     )
 
 

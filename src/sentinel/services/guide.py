@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from sentinel.evidence.store import EvidenceItem, EvidenceStore
 from sentinel.history.store import HistoryStore, StepRecord
-from sentinel.reporting.guide import AccessRow, GuideEntry, SiteGuide, render_guide
+from sentinel.reporting.guide import AccessRow, GuideEntry, LocatorRow, SiteGuide, render_guide
 from sentinel.services.investigate import (
     INVESTIGATE_MARK,
     RoleRun,
@@ -24,6 +24,7 @@ from sentinel.services.investigate import (
 )
 from sentinel.services.tasks import role_of
 from sentinel.workspace.knowledge import KnowledgeStore, Workflow
+from sentinel.workspace.locators import LocatorRecord, LocatorStore, Strength
 from sentinel.workspace.profiles import Project, ProjectStore
 
 
@@ -44,11 +45,17 @@ class GuideService:
 
         return self._with(project_name, write)
 
+    def locators(self, project_name: str, page: str = "") -> list[LocatorRecord]:
+        """The locator map (ADR-030): every element seen, how to find it, how strong."""
+        return self._with(project_name, lambda p: LocatorStore(p.db).all(page))
+
     def _build(self, p: Project) -> tuple[SiteGuide, dict[str, bytes]]:
         history = HistoryStore(p.db, p.log_dir)
         evidence = EvidenceStore(p.evidence_dir, p.db)
         flows = KnowledgeStore(p.db).workflows()
         roles, access = _access(history, p.profile.roles)
+        records = LocatorStore(p.db).all()
+        rows = [_row(r) for r in records]
         entries: list[GuideEntry] = []
         shots: dict[str, bytes] = {}
         for i, flow in enumerate(flows, 1):
@@ -77,6 +84,7 @@ class GuideService:
                     rules=flow.rules,
                     roles=list(dict.fromkeys(whom)),
                     screenshot=name,
+                    locators=[x for x in rows if page and x.page == page and x.uses],
                 )
             )
         guide = SiteGuide(
@@ -85,6 +93,8 @@ class GuideService:
             entries=entries,
             roles=roles,
             access=access,
+            locators=rows,
+            weak=[_row(r) for r in records if r.uses and r.strength is Strength.WEAK],
         )
         return guide, shots
 
@@ -94,6 +104,18 @@ class GuideService:
             return fn(project)
         finally:
             project.close()
+
+
+def _row(r: LocatorRecord) -> LocatorRow:
+    return LocatorRow(
+        page=r.page,
+        element=r.name,
+        best=r.best,
+        strength=r.strength.value,
+        uses=r.uses,
+        healed=r.healed,
+        all="\n".join(f"{k} = {v}" for k, v in r.locators.items()),
+    )
 
 
 def _access(history: HistoryStore, roles: list[str]) -> tuple[list[str], list[AccessRow]]:

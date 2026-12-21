@@ -250,7 +250,8 @@ them to keep track for the map."
 
 ## Locators, recorded into the map
 
-This is Stage A4 (plan-stage-a.md, approved 17 Dec, not built yet), pulled in here:
+This is Stage A4 (plan-stage-a.md, approved 17 Dec), pulled in here. Built 21 Dec as
+ADR-030 (P1, Parth picked "locator map first"):
 
 - For every element Sentinel uses or sees, it saves a locator record: page, element
   name, best locator (test id, id, name), fallbacks (role + label, text, CSS, XPath)

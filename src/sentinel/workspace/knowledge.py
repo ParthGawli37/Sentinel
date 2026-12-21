@@ -289,6 +289,7 @@ class KnowledgeStore:
         self._db.execute("DELETE FROM notes")
         self._db.execute("DELETE FROM workflows")
         self._db.execute("DELETE FROM nav_items")
+        self._db.execute("DELETE FROM locators")  # the locator map (ADR-030)
 
     def prompt_context(self, limit: int = 25) -> str:
         """A compact summary for the model's system prompt."""
