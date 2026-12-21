@@ -12,6 +12,7 @@ from sentinel.adapters.android.adb import AdbClient, find_adb
 from sentinel.adapters.android.bluestacks import BlueStacks, find_bluestacks
 from sentinel.adapters.api.http import HttpAdapter
 from sentinel.adapters.browser.playwright_adapter import BrowserSession, print_pdf
+from sentinel.core.errors import SentinelError
 from sentinel.core.paths import sentinel_home
 from sentinel.llm.client import LLMClient
 from sentinel.ports.contracts import ProgressEvent, ProgressSink
@@ -20,6 +21,7 @@ from sentinel.services.auto import AutoService
 from sentinel.services.chat import ChatService
 from sentinel.services.demo import DemoService
 from sentinel.services.devices import DeviceService, connect_bluestacks
+from sentinel.services.guide import GuideService
 from sentinel.services.investigate import InvestigateService
 from sentinel.services.knowledge import KnowledgeService
 from sentinel.services.logs import LogService
@@ -125,7 +127,7 @@ def build_services(
         knowledge = KnowledgeStore(project.db)
         screen = ScreenTracker()
         hosts = [urlsplit(t.url).hostname or "" for t in project.profile.targets]
-        cookies = SessionCookies(keys, project.profile.name, hosts)
+        cookies = SessionCookies(keys, project.profile.name, hosts, project.role)
         hide = headless if headless is not None else not SettingsStore(home).load().show_browser
         session = BrowserSession(
             channel=channel, headless=hide, cookies=cookies, downloads=project.root / "downloads"
@@ -136,7 +138,7 @@ def build_services(
                 knowledge,
                 screen,
                 project.root / "uploads",
-                login=lambda: logins.get(project.profile.name),
+                login=lambda: logins.get(project.profile.name, project.role),
             ),
             *common_tools(
                 screen,
@@ -169,7 +171,7 @@ def build_services(
         planner=planner,
         tools=tools,
         secrets=providers.secrets(),
-        project_secrets=lambda name: [s.password] if (s := logins.get(name)) else [],
+        project_secrets=lambda name: logins.passwords(name, _roles(home, name)),
         reporter=lambda project, task: Path(reports.build(project, task).html),
     )
     findings = FindingsService(home)
@@ -177,8 +179,13 @@ def build_services(
     schedules = ScheduleService(home, tasks, on_run=refresh_summary)
     demo = DemoService(home)
     auto = AutoService(home, tasks, qa)
+    guide = GuideService(home)
     investigate = InvestigateService(
-        home, tasks, qa, reporter=lambda project, task: Path(reports.build(project, task).html)
+        home,
+        tasks,
+        qa,
+        reporter=lambda project, task: Path(reports.build(project, task).html),
+        guide=guide.build,
     )
     chat = ChatService(
         home,
@@ -194,10 +201,11 @@ def build_services(
         auto=auto,
         devices=devices,
         investigate=investigate,
+        guide=guide,
     )
 
     def all_secrets() -> list[str]:
-        saved = [s.password for p in ProjectStore(home).list() if (s := logins.get(p.name))]
+        saved = [pw for p in ProjectStore(home).list() for pw in logins.passwords(p.name, p.roles)]
         return [*providers.secrets(), *saved]
 
     return Services(
@@ -217,3 +225,10 @@ def build_services(
         logs=LogService(home, all_secrets),
         resume=ResumeService(home),
     )
+
+
+def _roles(home: Path, project: str) -> list[str]:
+    try:
+        return ProjectStore(home).get(project).roles
+    except SentinelError:
+        return []

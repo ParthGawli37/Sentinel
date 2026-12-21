@@ -186,6 +186,8 @@ CREATE TABLE IF NOT EXISTS audit (
 ADDED_COLUMNS = [
     ("test_cases", "scenario", "TEXT NOT NULL DEFAULT ''"),
     ("test_cases", "ref", "TEXT NOT NULL DEFAULT ''"),
+    ("workflows", "roles", "TEXT NOT NULL DEFAULT '[]'"),  # ADR-033: whom
+    ("workflows", "rules", "TEXT NOT NULL DEFAULT '[]'"),  # rules and messages seen
 ]
 
 

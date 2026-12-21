@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Site guide: {{ g.project }}</title>
+<style>
+body{font-family:Segoe UI,Arial,sans-serif;margin:2rem auto;max-width:960px;color:#1d2433;line-height:1.5}
+h1{margin-bottom:.2rem} .muted{color:#667} nav a{margin-right:.8rem}
+section{border:1px solid #dde3ea;border-radius:10px;padding:1rem 1.4rem;margin:1.2rem 0}
+h2{margin-top:0} dt{font-weight:600;margin-top:.6rem} dd{margin-left:1rem}
+img{max-width:100%;border:1px solid #ccd;border-radius:6px;margin-top:.6rem}
+table{border-collapse:collapse;width:100%} td,th{border:1px solid #dde3ea;padding:.3rem .5rem;text-align:left}
+.opens{background:#e8f6ec} .error{background:#fde8e8} .not-seen{color:#99a}
+</style></head><body>
+<h1>Site guide: {{ g.project }}</h1>
+<p class="muted">Written by Sentinel from what it saw while checking the site
+({{ g.generated_at[:16].replace('T', ' ') }} UTC). "Why" is Sentinel's reading of the
+page; check it with your team.</p>
+{% if g.entries %}<nav>{% for e in g.entries %}<a href="#m{{ loop.index }}">{{ e.module }}</a>{% endfor %}</nav>{% endif %}
+{% if g.access %}
+<section><h2>Who can open what</h2>
+<table><tr><th>Page</th>{% for r in g.roles %}<th>{{ r }}</th>{% endfor %}</tr>
+{% for row in g.access %}<tr><td>{{ row.title }} <span class="muted">{{ row.path }}</span></td>
+{% for r in g.roles %}{% set c = row.cells.get(r, 'not seen') %}<td class="{{ c.replace(' ', '-') }}">{{ c }}</td>{% endfor %}</tr>
+{% endfor %}</table></section>
+{% endif %}
+{% for e in g.entries %}
+<section id="m{{ loop.index }}"><h2>{{ e.module }}</h2>
+<dl>
+<dt>What</dt><dd>{{ e.module }}{% if e.url %} <span class="muted">{{ e.url }}</span>{% endif %}</dd>
+{% if e.purpose %}<dt>Why</dt><dd>{{ e.purpose }}</dd>{% endif %}
+{% if e.steps %}<dt>How</dt><dd><ol>{% for s in e.steps %}<li>{{ s }}</li>{% endfor %}</ol></dd>{% endif %}
+<dt>Whom</dt><dd>{{ e.roles | join(', ') if e.roles else 'Not known yet: save a login for each role and Sentinel checks it as each one.' }}</dd>
+{% if e.tabs %}<dt>Tabs and sub-pages</dt><dd>{{ e.tabs | join(', ') }}</dd>{% endif %}
+{% if e.fields %}<dt>Fields and filters</dt><dd>{{ e.fields | join(', ') }}</dd>{% endif %}
+{% if e.actions %}<dt>Buttons</dt><dd>{{ e.actions | join(', ') }}</dd>{% endif %}
+{% if e.rules %}<dt>Rules seen</dt><dd><ul>{% for r in e.rules %}<li>{{ r }}</li>{% endfor %}</ul></dd>{% endif %}
+</dl>
+{% if e.screenshot %}<img src="{{ e.screenshot }}" alt="{{ e.module }}">{% endif %}
+</section>
+{% else %}
+<p>Nothing learned yet. Paste the site's address and Sentinel checks it and writes this guide.</p>
+{% endfor %}
+</body></html>

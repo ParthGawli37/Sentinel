@@ -44,6 +44,7 @@ from sentinel.runtime.demo_server import DemoServer
 from sentinel.services.auto import AutoService, split_features, summary
 from sentinel.services.demo import DemoService
 from sentinel.services.devices import DeviceService
+from sentinel.services.guide import GuideService
 from sentinel.services.investigate import InvestigateService, Investigation, Verdict, describe
 from sentinel.services.providers import ProviderService
 from sentinel.services.qa import ImportSummary, QaRunResult, QAService
@@ -85,12 +86,18 @@ Reply with ONE JSON object and nothing else:
   "Release 1.4" Cart; "run TC-03 and TC-07 of Smoke" -> /suite run "Smoke" TC-03 TC-07;
   "what suites do I have" -> /suite; "show me the browser" -> /browser show; "run in
   the background" -> /browser hide; "use my file C:\\QA\\cases.xlsx" -> /import PATH;
-  "run my imported cases with your fixes" -> /runfile fixed; "explore the menu again"
+  "run my imported cases with your fixes" -> /runfile fixed; "add a Tenant login" ->
+  /login Tenant; "show me the site guide" -> /guide; "explore the menu again"
   -> /explore remap; "start exploring over" -> /explore restart; "run TC-02" ->
   /runcases TC-02; "test login and cart on autopilot" -> /auto login, cart.
   Allowed: /suite, /import, /runfile, /runcases, /runall, /browser, /explore, /workflows,
-  /auto, /export, /findings, /cases, /status, /report, /summary, /approve.
+  /auto, /export, /findings, /cases, /status, /report, /summary, /approve, /guide,
+  /login.
 Nothing runs until the person confirms, so propose freely.
+You are also the site's guide. When asked how to do something, who can do it, or why a
+page is there, answer from "Site guide" below: the steps as a numbered list, the roles
+that can do it, and where it is in the menu. If the guide does not say, say so and offer
+to check the site again.
 Sentinel itself saves test scenarios (TS) and test cases (TC) as Excel or Word files:
 for that, offer /export excel or /export word; never make a task to export.
 
@@ -124,7 +131,10 @@ Steps of the latest run:
 {steps}
 
 What Sentinel knows about the app:
-{knowledge}"""
+{knowledge}
+
+Site guide (what, why, how, whom):
+{guide}"""
 
 EXPLORE_PROMPT = """Map how people use this app: {area}.
 Work module by module through the main navigation (menu, sidebar, top bar):
@@ -166,7 +176,7 @@ The browser keeps the login from earlier runs; log in only if a login form is sh
 SAID_COMMANDS = {
     "suite", "suites", "import", "runfile", "runcases", "runall", "browser", "explore",
     "workflows", "auto", "export", "findings", "cases", "status", "report", "summary",
-    "approve",
+    "approve", "guide", "login",
 }  # fmt: skip
 SAID_NEEDS_YES = {"runcases", "runall", "explore"}
 
@@ -246,7 +256,7 @@ HELP = """Paste a site URL or drop an app file: I check on my own whether it wor
 Then ask anything, or say what to test.
 Pick a numbered option by typing its number.
 Commands:
-  /login              save a test login for this site (password hidden)
+  /login [ROLE]       save a test login (password hidden); one per role: /login Tenant
   /projects           your projects
   /open NAME          switch to a project
   /demo               start the built-in demo site here
@@ -499,7 +509,9 @@ class ChatService:
         auto: AutoService | None = None,
         devices: DeviceService | None = None,
         investigate: InvestigateService | None = None,
+        guide: GuideService | None = None,
     ) -> None:
+        self._guide = guide
         self._devices = devices
         self._investigate = investigate
         self._projects = ProjectStore(home)
@@ -578,31 +590,62 @@ class ChatService:
             raise ConfigError("Key settings are not available here.")
         self._providers.set_key(provider, value)
 
-    def save_login(self, project_name: str, username: str, password: str) -> None:
-        """Keep a test-account login for a project in the OS keyring (rule 8)."""
+    def save_login(
+        self, project_name: str, username: str, password: str, role: str = "", pick: str = ""
+    ) -> None:
+        """Keep a test-account login for a project in the OS keyring (rule 8). With a
+        ``role``, it is one of several role logins (ADR-033); ``pick`` is the option to
+        choose in the site's role dropdown, when it differs from the role's name."""
         if self._logins is None:
             raise ConfigError("Saved logins are not available here.")
-        self._projects.get(project_name)
+        profile = self._projects.get(project_name)
         if not username.strip() or not password:
             raise ConfigError("Both a user name and a password are needed.")
-        self._logins.set(project_name, username.strip(), password)
+        role = " ".join(role.split())
+        self._logins.set(project_name, username.strip(), password, role, pick)
+        if role and role not in profile.roles:
+            profile.roles.append(role)
+            self._projects.update(profile)
 
-    def forget_login(self, project_name: str) -> bool:
-        return bool(self._logins and project_name and self._logins.delete(project_name))
+    def forget_login(self, project_name: str, role: str = "") -> bool:
+        if not (self._logins and project_name):
+            return False
+        role = " ".join(role.split())
+        done = self._logins.delete(project_name, role)
+        profile = self._projects.get(project_name)
+        if role and role in profile.roles:
+            profile.roles.remove(role)
+            self._projects.update(profile)
+            done = True
+        return done
+
+    def roles(self, project_name: str) -> list[str]:
+        """Roles with a saved login, in the order they were added."""
+        return self._projects.get(project_name).roles if project_name else []
 
     def login_line(self, project_name: str) -> str:
-        """What the screen says about the saved test login; never the password."""
-        saved = self._logins.get(project_name) if self._logins and project_name else None
-        if saved is None:
+        """What the screen says about the saved test logins; never a password."""
+        if not (self._logins and project_name):
             return "No saved login yet: type /login to save a test account."
-        return f"Saved login: {saved.username} (password saved, hidden). /login to change it."
+        saved = self._logins.get(project_name)
+        lines = [f"{saved.username} (password saved, hidden)"] if saved else []
+        for role in self.roles(project_name):
+            got = self._logins.get(project_name, role)
+            if got is not None:
+                lines.append(f"{role}: {got.username} (password saved, hidden)")
+        if not lines:
+            return "No saved login yet: type /login to save a test account."
+        if len(lines) == 1 and saved:
+            return f"Saved login: {lines[0]}. /login to change it."
+        return "Saved logins: " + "; ".join(lines) + ". /login ROLE to add or change one."
 
     def _has_secret(self, session: ChatSession, text: str) -> bool:
         if _PASSWORD.search(text):
             return True
-        saved = self._logins.get(session.project) if self._logins and session.project else None
-        return bool(saved and saved.password and len(saved.password) >= 4
-                    and saved.password in text)  # fmt: skip
+        if not (self._logins and session.project):
+            return False
+        saved = self._logins.passwords(session.project, self.roles(session.project))
+        return any(len(pw) >= 4 and pw in text for pw in saved)
 
     def _login_status(self, session: ChatSession) -> ChatReply:
         line = self.login_line(session.project)
@@ -617,7 +660,11 @@ class ChatService:
         return ChatReply(kind="answer", text=line, options=options)
 
     def has_login(self, project_name: str) -> bool:
-        return bool(self._logins and project_name and self._logins.get(project_name))
+        if not (self._logins and project_name):
+            return False
+        return bool(self._logins.get(project_name)) or any(
+            self._logins.get(project_name, r) for r in self.roles(project_name)
+        )
 
     def projects(self) -> list[ProjectInfo]:
         out: list[ProjectInfo] = []
@@ -803,10 +850,12 @@ class ChatService:
         command = " ".join(intent.command.strip().split())
         verb = command.split(" ", 1)[0].lstrip("/").lower()
         if verb in ("login", "logout"):
+            typed = command if verb == "login" else "/login"
             return ChatReply(
                 kind="answer",
-                text="Type /login: the password is typed hidden and kept in your keyring.",
-                options=[ChatOption(label="Save the login", command="/login", recommended=True)],
+                text=f"Type {typed}: the password is typed hidden and kept in your keyring."
+                + ("" if " " in typed else " For one role, type /login ROLE (e.g. /login Tenant)."),
+                options=[ChatOption(label="Save the login", command=typed, recommended=True)],
             )
         if not command.startswith("/") or verb not in SAID_COMMANDS:
             return ChatReply(kind="answer", text="I could not tell what to do. Try /help.")
@@ -1909,6 +1958,13 @@ class ChatService:
         match name:
             case "investigate" | "check":
                 return self._check(session, sink, cancel)
+            case "guide":
+                if self._guide is None:
+                    raise ConfigError("The site guide is not available here.")
+                return done(
+                    f"Site guide (what, why, how, whom): {self._guide.build(project)}",
+                    [ChatOption(label="Check the site again", command="/investigate")],
+                )
             case "login":
                 return done(
                     "Type /login in the terminal: it asks for the user name and a hidden "
@@ -2040,14 +2096,46 @@ class ChatService:
                 return done(f"Unknown command /{name}. Type /help.")
 
     # -- context from records ----------------------------------------------------------
+    def _guide_text(self, project_name: str, limit: int = 6000) -> str:
+        """The site guide in short lines for the model (ADR-033)."""
+        if self._guide is None:
+            return "(none)"
+        g = self._guide.guide(project_name)
+        lines: list[str] = []
+        for e in g.entries:
+            lines.append(f"## {e.module}" + (f" ({e.url})" if e.url else ""))
+            if e.purpose:
+                lines.append(f"Why: {e.purpose}")
+            lines += [f"{i}. {s}" for i, s in enumerate(e.steps, 1)]
+            lines.append("Whom: " + (", ".join(e.roles) or "not known yet"))
+            if e.rules:
+                lines.append("Rules seen: " + "; ".join(e.rules))
+        if g.access:
+            lines.append("Who can open what: " + ", ".join(g.roles))
+            for row in g.access:
+                cells = ", ".join(f"{r} {c}" for r, c in row.cells.items())
+                lines.append(f"- {row.title} ({row.path}): {cells}")
+        text = "\n".join(lines)
+        return (
+            (text[:limit] + "\n(more in the site guide file)")
+            if len(text) > limit
+            else (text or "(nothing learned yet)")
+        )
+
     def context(self, project_name: str) -> str:
+        guide = self._guide_text(project_name)
+        roles = self.roles(project_name)
+
         def build(p: Project) -> str:
             history = HistoryStore(p.db, p.log_dir)
             recent = history.list(1)
             steps = history.steps(recent[0].id)[-15:] if recent else []
             return SYSTEM_PROMPT.format(
                 project=p.profile.name,
-                login="yes (the agent logs in with browser_login)"
+                login=(
+                    "yes (the agent logs in with browser_login)"
+                    + (f"; one per role: {', '.join(roles)}" if roles else "")
+                )
                 if self.has_login(p.profile.name)
                 else "none (the person can add one with /login)",
                 targets="\n".join(f"- {t.name}: {t.url} ({t.env.value})" for t in p.profile.targets)
@@ -2064,6 +2152,7 @@ class ChatService:
                 )
                 or "(none)",
                 knowledge=KnowledgeStore(p.db).prompt_context(),
+                guide=guide,
             )
 
         return self._with(project_name, build)

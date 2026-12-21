@@ -68,6 +68,11 @@ class LoginArgs(BaseModel):
     submit_element: str | None = Field(
         default=None, description="Element ID of the log-in button to click afterwards."
     )
+    role_element: str | None = Field(
+        default=None,
+        description="Element ID of the role dropdown, when the login form asks for a role. "
+        "Sentinel picks the saved role.",
+    )
 
 
 class RightClickArgs(BaseModel):
@@ -250,9 +255,20 @@ def browser_tools(
                 "type /login in the chat.",
                 ok=False,
             )
+        role_note = ""
+        choice = saved.pick or saved.role
+        if a.role_element and choice:
+            try:
+                session.select(a.role_element, choice)
+                role_note = f', picked the role "{choice}"'
+            except Exception:  # a custom dropdown: the model picks it by clicking
+                role_note = (
+                    f'. The role list is not a plain dropdown: open it and click "{choice}" '
+                    "yourself before logging in"
+                )
         session.fill(a.username_element, saved.username, shown_as="the saved user name")
         state = session.fill(a.password_element, saved.password, shown_as="the saved password")
-        note = "typed the saved user name and the saved password"
+        note = "typed the saved user name and the saved password" + role_note
         signed_in = True
         if a.submit_element:
             before = session.current_url

@@ -142,7 +142,10 @@ code. What it can do on its own:
 
 ---
 
-# Part 2 (draft, 21 Dec 2026): investigator + guide
+# Part 2 (21 Dec 2026): investigator + guide
+
+Status: G0, G1 and G2 approved (Parth picked "role logins + learn + ask first") and built
+as ADR-033. G3 and G4 come after his review.
 
 Parth: "being an investigator + a guide for the site, so it learns the what, why, how
 and whom about the site and helps a user or manual tester successfully navigate the

@@ -60,8 +60,17 @@ class WorkflowArgs(BaseModel):
         default_factory=list[str], description="Form fields, filters and table columns."
     )
     actions: list[str] = Field(default_factory=list[str], description="Buttons and actions.")
+    roles: list[str] = Field(
+        default_factory=list[str],
+        description="Who uses it: the role you are signed in as, and any roles the page "
+        "names (e.g. 'only Admin can approve').",
+    )
+    rules: list[str] = Field(
+        default_factory=list[str],
+        description="Rules you saw: required fields, limits, formats and the messages shown.",
+    )
 
-    @field_validator("steps", "tabs", "fields", "actions", mode="before")
+    @field_validator("steps", "tabs", "fields", "actions", "roles", "rules", mode="before")
     @classmethod
     def _lists(cls, value: object) -> object:
         """A list sent as one string: split it into lines (or commas when one line)."""
