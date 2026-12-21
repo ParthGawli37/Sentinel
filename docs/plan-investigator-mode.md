@@ -139,3 +139,57 @@ code. What it can do on its own:
 
 - Typing test data into forms on its own (that is `/auto` after the one yes).
 - Comparing roles (planned in plan-test-modes.md).
+
+---
+
+# Part 2 (draft, 21 Dec 2026): investigator + guide
+
+Parth: "being an investigator + a guide for the site, so it learns the what, why, how
+and whom about the site and helps a user or manual tester successfully navigate the
+site and its workflows."
+
+Same trait, second half: what Sentinel learns while investigating, it can teach.
+
+## What it learns (saved per page and per workflow, in the project)
+
+| | Meaning | Where it comes from |
+|---|---|---|
+| **What** | The modules, pages and workflows, in the app's menu order | the menu map it already reads (ADR-016) |
+| **Why** | What each one is for in the users' day ("raise a maintenance bill for a flat") | page wording, headings, help text; marked "guessed" until a person confirms |
+| **How** | Step by step: where to click, which fields, what you see after, the rules it saw (required fields, error messages) | the steps it actually took, with one screenshot per step |
+| **Whom** | Which roles use it and which roles cannot see it | the saved login's role now; every role once per-role logins exist (plan-test-modes) |
+
+Today `save_workflow` already keeps purpose, steps, tabs, fields and buttons. This adds
+"whom", the rules seen, a screenshot per step and a "confirmed by a person" mark.
+
+## How it helps (plain words, no new commands)
+
+1. **Site guide file.** After investigating, Sentinel writes a guide: one page per
+   workflow with what / why / how / whom and the step screenshots (HTML, also Word via
+   the existing templates). A new manual tester can read it on day one.
+2. **Ask it.** "How do I add a tenant?", "who can approve a bill?", "why is this page
+   here?" are answered from what it learned, with the steps. If it does not know, it
+   says so and offers to find out.
+3. **Show me.** "Show me how to add a tenant": in a browser you can watch, Sentinel
+   does the workflow step by step, saying each step in plain words. Look-only rules
+   still hold: it stops before anything that saves on a site whose kind is not set.
+4. **Guide me.** "Guide me through adding a tenant": you click yourself in the browser
+   Sentinel opened. After each of your steps it reads the page and says the next step,
+   or "that is the wrong page, go back to Tenants". At the end it says whether the
+   workflow worked, so a manual test run is guided and its result is recorded.
+5. **What to test.** Each workflow in the guide lists what a tester should check there
+   (positive, negative, edge cases), from the senior-QA persona.
+
+## Order (my recommendation)
+
+- **G1** learn what/why/how/whom while investigating + the guide file.
+- **G2** answer questions from it.
+- **G3** "show me".
+- **G4** "guide me" (watches your clicks; the hardest part, done last).
+
+G1 and G2 together are about one session; G3 and G4 one more.
+
+## Not in this part
+
+- Videos of the workflows (screenshots only).
+- All 12 roles at once: "whom" fills in role by role as logins are saved.
