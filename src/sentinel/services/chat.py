@@ -607,6 +607,27 @@ class ChatService:
             profile.roles.append(role)
             self._projects.update(profile)
 
+    def unnamed_login(self, project_name: str) -> str:
+        """The user name of a login saved before role logins (no role), or ''."""
+        if not (self._logins and project_name):
+            return ""
+        saved = self._logins.get(project_name)
+        return saved.username if saved else ""
+
+    def name_login(self, project_name: str, role: str, pick: str = "") -> bool:
+        """Keep the login saved without a role as the login for ``role`` (ADR-033): its
+        password and browser session move over, nothing is typed again."""
+        if self._logins is None:
+            return False
+        role = " ".join(role.split())
+        if self._logins.give_role(project_name, role, pick) is None:
+            return False
+        profile = self._projects.get(project_name)
+        if role not in profile.roles:
+            profile.roles.append(role)
+            self._projects.update(profile)
+        return True
+
     def forget_login(self, project_name: str, role: str = "") -> bool:
         if not (self._logins and project_name):
             return False
@@ -636,8 +657,17 @@ class ChatService:
         if not lines:
             return "No saved login yet: type /login to save a test account."
         if len(lines) == 1 and saved:
-            return f"Saved login: {lines[0]}. /login to change it."
-        return "Saved logins: " + "; ".join(lines) + ". /login ROLE to add or change one."
+            return (
+                f"Saved login: {lines[0]}. /login to change it, or /login ROLE (e.g. "
+                "/login Super Admin) to say which role it is."
+            )
+        line = "Saved logins: " + "; ".join(lines) + ". /login ROLE to add or change one."
+        if saved:  # a login without a role is not used for the per-role checks
+            line += (
+                f" The login {saved.username} has no role yet: type /login ROLE to say "
+                "which one it is."
+            )
+        return line
 
     def _has_secret(self, session: ChatSession, text: str) -> bool:
         if _PASSWORD.search(text):

@@ -59,6 +59,20 @@ class LoginStore:
         found = [self.get(project), *(self.get(project, r) for r in roles)]
         return [s.password for s in found if s is not None]
 
+    def give_role(self, project: str, role: str, pick: str = "") -> SiteLogin | None:
+        """Make the site's one login (saved before role logins) the login for ``role``,
+        with its browser session; the password is not typed again. None if there is
+        none, or the role already has its own login."""
+        old = self.get(project)
+        if old is None or not role.strip() or self.get(project, role) is not None:
+            return None
+        self.set(project, old.username, old.password, role, pick or old.pick)
+        cookies = self._keys.get(cookie_name(project))
+        if cookies:
+            self._keys.set(cookie_name(project, role), cookies)
+        self.delete(project)
+        return self.get(project, role)
+
     def delete(self, project: str, role: str = "") -> bool:
         """Remove the saved login and the browser session that came with it."""
         self._keys.delete(cookie_name(project, role))

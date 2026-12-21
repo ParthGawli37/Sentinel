@@ -77,6 +77,22 @@ def test_chat_login_is_asked_hidden_and_never_echoed(
     assert "Both a user name and a password are needed." in out.output
 
 
+def test_chat_login_role_keeps_the_login_saved_before(
+    home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
+    _with_fake(monkeypatch, home, http, FakeLLM([]))
+    out = runner.invoke(
+        cli.app,
+        ["chat", "-p", "demo"],
+        input="/login\nroot\nfake-pass-7\n/login Super Admin\n\n\n/logout Super Admin\n/exit\n",
+    )
+    assert out.exit_code == 0, out.output
+    assert "Use the login already saved (root) as Super Admin?" in out.output
+    assert "Kept as the Super Admin login." in out.output and "fake-pass-7" not in out.output
+    assert "Super Admin: root" in " ".join(out.output.split())
+
+
 def test_version() -> None:
     result = runner.invoke(cli.app, ["version"])
     assert result.exit_code == 0 and __version__ in result.output

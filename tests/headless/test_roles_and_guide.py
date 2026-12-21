@@ -193,3 +193,31 @@ def test_said_login_keeps_the_role(tmp_path: Path) -> None:
     empty = GuideService(tmp_path).guide("shop")
     assert empty.entries == [] and empty.access == []
     assert "Nothing learned yet" in Path(GuideService(tmp_path).build("shop")).read_text("utf-8")
+
+
+def test_login_saved_before_roles_is_kept_as_a_role(tmp_path: Path) -> None:
+    """A login saved with plain /login becomes a role's login without typing it again."""
+    ProjectStore(tmp_path).create(
+        ProjectProfile(
+            name="shop", targets=[Target(name="default", url=SITE + "/", env=EnvClass.STAGING)]
+        )
+    )
+    keys = MemoryKeyStore()
+    chat = _build(tmp_path, FakeLLM([]), keys, [])
+    chat.save_login("shop", "root@shop.test", "root-pass-1")
+    keys.set("cookies:shop", '[{"name": "sid"}]')
+    assert chat.unnamed_login("shop") == "root@shop.test"
+    assert "/login ROLE (e.g. /login Super Admin)" in chat.login_line("shop")
+    assert chat.name_login("shop", " Super  Admin ", pick="Super Admin")
+    assert chat.roles("shop") == ["Super Admin"] and chat.unnamed_login("shop") == ""
+    moved = LoginStore(keys).get("shop", "Super Admin")
+    assert moved is not None and moved.password == "root-pass-1"  # noqa: S105
+    assert keys.get("cookies:shop:super-admin") and not keys.get("cookies:shop")
+    assert not keys.get("login:shop")
+    assert "Super Admin: root@shop.test" in chat.login_line("shop")
+    assert not chat.name_login("shop", "Super Admin")  # nothing left to move
+
+    # A plain login next to role logins: the screen says it has no role yet.
+    chat.save_login("shop", "old@shop.test", "old-pass-1")
+    assert "old@shop.test has no role yet" in chat.login_line("shop")
+    assert not chat.name_login("shop", "Super Admin")  # that role already has one

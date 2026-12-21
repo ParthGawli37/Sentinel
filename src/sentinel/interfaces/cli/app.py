@@ -1490,11 +1490,14 @@ def _picks(text: str, count: int) -> list[int]:
     return numbers if all(1 <= n <= count for n in numbers) else []
 
 
-def _ask_line(label: str, *, secret: bool = False) -> str:
+def _ask_line(label: str, *, secret: bool = False, optional: bool = False) -> str:
     """One answer typed here. A password shows a * for each character typed, so you can
-    see it is being taken, but never the characters themselves."""
+    see it is being taken, but never the characters themselves. ``optional``: Enter
+    alone is an answer."""
     if sys.stdin.isatty() and sys.stdout.isatty():
         return pt_prompt(f"{label}: ", is_password=secret)
+    if optional:
+        return str(typer.prompt(label, default="", show_default=False, hide_input=secret))
     return typer.prompt(label, hide_input=secret)
 
 
@@ -1514,13 +1517,32 @@ def _login(services: Services, project: str, *, forget: bool, role: str = "") ->
         "typed into the site's login form. For another role, type /login ROLE "
         "(e.g. /login Tenant).[/]"
     )
+    old = services.chat.unnamed_login(project) if role else ""
+    if old and not any(r.lower() == role.lower() for r in services.chat.roles(project)):
+        try:
+            keep = _ask_line(
+                f"Use the login already saved ({old}) as {role}? [Y/n]", optional=True
+            ).strip()
+            if keep.lower() in ("", "y", "yes"):
+                pick = _ask_line(
+                    f"Role to choose in the site's login list (Enter for '{role}')", optional=True
+                ).strip()
+                services.chat.name_login(project, role, pick)
+                console.print(
+                    f"[green]Kept as the {role} login.[/] No password typed again. "
+                    f"{services.chat.login_line(project)}"
+                )
+                return
+        except (typer.Abort, EOFError, KeyboardInterrupt):
+            console.print("\nNot saved.")
+            return
     try:
         username = _ask_line("User name (email or mobile number)").strip()
         password = _ask_line("Password (shown as *)", secret=True)
         pick = ""
         if role:
             pick = _ask_line(
-                f"Role to choose in the site's login list (Enter for '{role}')"
+                f"Role to choose in the site's login list (Enter for '{role}')", optional=True
             ).strip()
         services.chat.save_login(project, username, password, role, pick)
     except (typer.Abort, EOFError, KeyboardInterrupt):
