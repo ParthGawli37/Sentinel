@@ -55,3 +55,30 @@ login IDs of different roles."
 
 - A site with several roles gets a who-can-open-what table and role findings from one
   paste, once the role logins are saved.
+
+## Update 21 Dec 2026: logins and roles in plain words, options that change
+
+Parth: fewer /commands to remember, more natural language, and "the options are always
+the same".
+
+- **Old login kept as a role.** `/login ROLE` offers to reuse the login saved with plain
+  `/login` (password and browser session move over, nothing typed again).
+- **Logins in plain words**, without the model: "save a login for Society Manager",
+  "add the tenant login", "remove the owner login" open the hidden prompt for that
+  role; "use the same login for Admin as Super Admin" copies a saved login.
+- **A login written in one line** ("society manager /login uid - x@y.com pwd - 1234…",
+  "owner user name - 99…, password - …") is caught first thing in the turn: saved to
+  the keyring, never sent to the model, never kept in the chat history (a placeholder
+  is), redrawn on screen with the password as *, and taken out of the up-arrow history.
+  It needs a user marker (uid, user name, id, email, mobile) or an email, then the
+  password marker; questions and test sentences ("check a wrong password abc123
+  shows an error") are not taken. /login stays the recommended way.
+- **Loose role names**: "tenant" means "Resident Tenant" when only one role fits;
+  never a guess between two. "check it as tenant" checks that role only
+  (`/investigate ROLE`); "log in as Admin and …" runs the task as that role.
+- **Options change**: the model's suggestions and empty option lists are varied from
+  turn to turn. The best option stays; options shown in the last turns are swapped for
+  next steps from the records (roles not checked, findings not re-checked, modules
+  without test cases, the menu not explored). A command's own next steps (import,
+  suites) stay as they are. The welcome screen is built the same way.
+- /commands written inside a sentence are understood as part of the request.

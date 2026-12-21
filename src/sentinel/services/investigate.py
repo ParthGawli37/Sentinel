@@ -287,6 +287,7 @@ class InvestigateService:
         app: str = "",
         max_pages: int = MAX_PAGES,
         minutes: float = MAX_MINUTES,
+        as_role: str = "",
     ) -> Investigation:
         """Investigate the project's site (or its Android app when ``app`` names it).
         With several role logins saved, the site is checked once as each role, each in
@@ -297,6 +298,8 @@ class InvestigateService:
             app = profile.name
         url = web[0].url if web else ""
         roles = [] if app else list(profile.roles)
+        if as_role in roles:  # "check it as Tenant": that role only
+            roles = [as_role]
         passes = roles or [""]
         share = len(passes)
         pages_each = max_pages if share == 1 else max(10, max_pages // share)

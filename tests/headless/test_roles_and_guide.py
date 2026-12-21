@@ -13,6 +13,7 @@ from sentinel.policy import EnvClass, Permission
 from sentinel.ports import ApprovalDecision, ApprovalRequest, ProgressSink, RecordingProgressSink
 from sentinel.reporting.findings import FindingStore
 from sentinel.services import ChatService, FindingsService, QAService, ReportService, TaskService
+from sentinel.services.chat import LoginAsk, mask_inline_login, parse_inline_login
 from sentinel.services.guide import GuideService
 from sentinel.services.investigate import InvestigateService
 from sentinel.services.tasks import role_of
@@ -189,7 +190,11 @@ def test_said_login_keeps_the_role(tmp_path: Path) -> None:
     chat = _build(tmp_path, llm, MemoryKeyStore(), [])
     session = chat.start("shop")
     got = chat.turn(session, "add a Tenant login", approvals=_Yes(), sink=RecordingProgressSink())
-    assert got.text.startswith("Type /login Tenant:") and got.options[0].command == "/login Tenant"
+    assert got.login == LoginAsk(role="Tenant")  # understood without the model
+    said = chat.turn(
+        session, "I'd like Tenant access", approvals=_Yes(), sink=RecordingProgressSink()
+    )
+    assert said.login == LoginAsk(role="Tenant")  # the model said /login Tenant
     empty = GuideService(tmp_path).guide("shop")
     assert empty.entries == [] and empty.access == []
     assert "Nothing learned yet" in Path(GuideService(tmp_path).build("shop")).read_text("utf-8")
@@ -221,3 +226,140 @@ def test_login_saved_before_roles_is_kept_as_a_role(tmp_path: Path) -> None:
     chat.save_login("shop", "old@shop.test", "old-pass-1")
     assert "old@shop.test has no role yet" in chat.login_line("shop")
     assert not chat.name_login("shop", "Super Admin")  # that role already has one
+
+
+def _shop(tmp_path: Path) -> None:
+    ProjectStore(tmp_path).create(
+        ProjectProfile(
+            name="shop", targets=[Target(name="default", url=SITE + "/", env=EnvClass.STAGING)]
+        )
+    )
+
+
+def test_logins_in_plain_words_and_loose_role_names(tmp_path: Path) -> None:
+    _shop(tmp_path)
+    keys = MemoryKeyStore()
+    chat = _build(tmp_path, FakeLLM([]), keys, [])
+    for role in ("Super Admin", "Admin", "Society Manager", "Resident Owner", "Resident Tenant"):
+        chat.save_login("shop", f"{role.lower().replace(' ', '.')}@shop.test", "pw-1234", role)
+    match = chat.match_role
+    assert match("shop", "admin") == "Admin" and match("shop", "SUPER  admin") == "Super Admin"
+    assert (
+        match("shop", "tenant") == "Resident Tenant" and match("shop", "owner") == "Resident Owner"
+    )
+    assert match("shop", "society mgr") == ""  # never a guess
+    assert match("shop", "soc manager") == "Society Manager"
+    assert match("shop", "resident") == "" and match("shop", "") == ""
+
+    ask = chat.login_ask
+    assert ask("shop", "save a login for Society Manager") == LoginAsk(role="Society Manager")
+    assert ask("shop", "please add the tenant login") == LoginAsk(role="Resident Tenant")
+    assert ask("shop", "add a login for gate keeper") == LoginAsk(role="Gate Keeper")
+    assert ask("shop", "save my login") == LoginAsk()
+    assert ask("shop", "remove the owner login") == LoginAsk(role="Resident Owner", forget=True)
+    assert ask("shop", "is the admin login saved?") is None
+    assert ask("shop", "add a product to the cart") is None
+
+    session = chat.start("shop")
+    reply = chat.turn(
+        session, "save login for society manager", approvals=_Yes(), sink=RecordingProgressSink()
+    )
+    assert reply.login == LoginAsk(role="Society Manager") and "hidden" in reply.text
+
+    # Same login, another role: copied, nothing typed.
+    same = chat.turn(
+        session,
+        "use the same login for Accounts as super admin",
+        approvals=_Yes(),
+        sink=RecordingProgressSink(),
+    )
+    assert "Saved: Accounts uses the Super Admin login" in same.text
+    copied = LoginStore(keys).get("shop", "Accounts")
+    assert copied is not None and copied.username == "super.admin@shop.test"
+    assert chat.same_login("shop", "same login for Admin as nobody") is None
+
+
+def test_options_change_from_turn_to_turn(tmp_path: Path) -> None:
+    _shop(tmp_path)
+    keys = MemoryKeyStore()
+    answers = [
+        '{"type": "answer", "text": "Hi.", "options": [{"label": "Show findings", '
+        '"command": "/findings", "recommended": true}, {"label": "Status", "command": "/status"}]}'
+    ] * 3
+    chat = _build(tmp_path, FakeLLM(answers), keys, [])  # type: ignore[arg-type]
+    chat.save_login("shop", "t@shop.test", "pw-1234", "Tenant")
+    session = chat.start("shop")
+    first = chat.welcome(session)
+    commands = [o.command for o in first.options]
+    assert commands[0] == "/investigate Tenant" and sum(o.recommended for o in first.options) == 1
+    a = chat.turn(session, "hello", approvals=_Yes(), sink=RecordingProgressSink())
+    b = chat.turn(session, "hello again", approvals=_Yes(), sink=RecordingProgressSink())
+    assert a.options[0].command == b.options[0].command == "/findings"  # the best one stays
+    assert [o.command for o in a.options] != [o.command for o in b.options]
+    assert "/status" not in [o.command for o in b.options]  # shown just before
+
+
+def test_check_as_one_role_in_words(tmp_path: Path) -> None:
+    _shop(tmp_path)
+    keys = MemoryKeyStore()
+    seen: list[str] = []
+    llm = FakeLLM(
+        ['{"type": "investigate", "role": "tenant", "why": "asked"}', *_pass("Tenant")]  # type: ignore[list-item]
+    )
+    chat = _build(tmp_path, llm, keys, seen)
+    chat.save_login("shop", "a@shop.test", "pw-admin-1", "Admin")
+    chat.save_login("shop", "t@shop.test", "pw-tenant-1", "Resident Tenant")
+    session = chat.start("shop")
+    ProjectStore(tmp_path).update(
+        ProjectStore(tmp_path)
+        .get("shop")
+        .model_copy(
+            update={"targets": [Target(name="default", url=SITE + "/", env=EnvClass.STAGING)]}
+        )
+    )
+    reply = chat.turn(session, "chek tenant pls", approvals=_Yes(), sink=RecordingProgressSink())
+    assert reply.kind == "investigate", reply.text
+    runs = chat._tasks.list("shop")  # type: ignore[attr-defined]
+    assert [role_of(t.instruction) for t in runs if "Investigate" in t.instruction] == [
+        "Resident Tenant"
+    ]
+    nobody = chat.turn(
+        session, "/investigate gatekeeper", approvals=_Yes(), sink=RecordingProgressSink()
+    )
+    assert "No saved login for the role 'gatekeeper'" in nobody.text
+
+
+def test_a_login_written_in_one_line_never_reaches_the_model(tmp_path: Path) -> None:
+    _shop(tmp_path)
+    keys = MemoryKeyStore()
+    llm = FakeLLM([])
+    chat = _build(tmp_path, llm, keys, [])
+    chat.save_login("shop", "sm@shop.test", "pw-1234", "Society Manager")
+    session = chat.start("shop")
+    line = "use this society manager /login uid - demo@gmail.com pwd-12345678"
+    reply = chat.turn(session, line, approvals=_Yes(), sink=RecordingProgressSink())
+    assert "Saved the login for Society Manager: demo@gmail.com, password ********" in reply.text
+    saved = LoginStore(keys).get("shop", "Society Manager")
+    assert saved is not None and saved.username == "demo@gmail.com"
+    assert saved.password == "12345678"  # noqa: S105
+    assert llm.requests == []  # nothing went to the model
+    project = ProjectStore(tmp_path).open("shop")
+    try:
+        from sentinel.history.cases import CaseStore
+
+        kept = " ".join(m.text for m in CaseStore(project.db).messages(session.id))
+    finally:
+        project.close()
+    assert "12345678" not in kept and "not kept here" in kept
+    assert mask_inline_login(line).endswith("pwd-********")
+    new = chat.turn(
+        session, "resident owner user name - 9988776655, password - Abc@1234",
+        approvals=_Yes(), sink=RecordingProgressSink(),
+    )  # fmt: skip
+    assert "Saved the login for Resident Owner: 9988776655" in new.text
+    for words in (
+        "is the password saved?",
+        "test login with wrong password abc123",
+        "check that a user with a wrong password abc123 sees an error",
+    ):
+        assert parse_inline_login(words) is None, words

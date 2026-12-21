@@ -357,7 +357,7 @@ def test_paste_url_pick_site_type_first_look_and_options(tmp_path: Path) -> None
     ready = say(site.options[0].command)
     assert ready.project == "shop" and session.project == "shop"
     assert "A shop with a cart page." in ready.text and "A small shop." in ready.text
-    assert [o.command for o in ready.options] == ["/qa cart", "/run Open every page"]
+    assert [o.command for o in ready.options][:2] == ["/qa cart", "/run Open every page"]
     assert ready.options[0].recommended and not ready.options[1].recommended
     look = chat._tasks.list("shop")[0]  # type: ignore[attr-defined]
     assert look.instruction.startswith("First look at") and "(read-only)" in look.instruction
@@ -374,7 +374,7 @@ def test_paste_url_pick_site_type_first_look_and_options(tmp_path: Path) -> None
     assert "shop: https://shop.test" in say("/projects").text
     assert say("/open nope").kind == "error"
     opened = say("/open example")
-    assert opened.project == "example" and opened.options[0].command == "/suggest"
+    assert opened.project == "example" and "/suggest" in [o.command for o in opened.options]
 
 
 def test_demo_schedule_and_case_options(tmp_path: Path) -> None:
@@ -959,7 +959,6 @@ def test_plain_words_work_like_the_commands(shop: Path) -> None:
             *run,
             said("/runcases TC-02"),
             *run,
-            said("/login"),
             said("/verify fd_1"),  # not allowed from plain words
             said("/explore remap"),  # asks first; refused here
             said("/suite"),
@@ -980,7 +979,7 @@ def test_plain_words_work_like_the_commands(shop: Path) -> None:
     again = say("run TC-02 again")
     assert len(yes.asked) == 2 and yes.asked[1].action == "run /runcases TC-02"
     assert "1 of 1 passed" in again.text
-    assert say("save my login").options[0].command == "/login"
+    assert say("save my login").login is not None  # asked at the hidden prompt, no model
     assert "could not tell" in say("verify fd_1").text
     assert say("read the menu again", no).text == "OK, not running it."
     listed = say("what suites do I have?")

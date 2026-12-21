@@ -20,6 +20,7 @@ from prompt_toolkit import prompt as pt_prompt
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.formatted_text import HTML
+from prompt_toolkit.history import InMemoryHistory
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.markup import escape as escape_markup
@@ -48,7 +49,14 @@ from sentinel.services import (
     build_services,
 )
 from sentinel.services.auto import summary as auto_summary
-from sentinel.services.chat import SKILLS, ChatOption, ChatReply, command_hints
+from sentinel.services.chat import (
+    SKILLS,
+    ChatOption,
+    ChatReply,
+    command_hints,
+    mask_inline_login,
+    parse_inline_login,
+)
 from sentinel.services.qa import QaRunResult
 from sentinel.services.resume import Unfinished
 
@@ -1225,6 +1233,21 @@ def _read_line(prompt: str, session: PromptSession[str] | None) -> str:
     return session.prompt(HTML(f"<ansicyan><b>{escape(prompt)}&gt;</b></ansicyan> "))
 
 
+def _hide_typed_password(text: str, prompt: str, session: PromptSession[str] | None) -> None:
+    """A login typed in one line: redraw that line with the password as *, and take it
+    out of the up-arrow history, so it is not on screen or recalled later."""
+    if sys.stdout.isatty():
+        sys.stdout.write("\x1b[1A\x1b[2K")
+        sys.stdout.flush()
+        console.print(f"[bold cyan]{prompt}>[/] {escape_markup(mask_inline_login(text))}")
+    if session is not None:
+        kept = InMemoryHistory()
+        for line in session.history.get_strings():
+            if line.strip() != text:
+                kept.append_string(line)
+        session.history = kept
+
+
 def _prompt_session() -> PromptSession[str] | None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return None
@@ -1588,6 +1611,8 @@ def _chat_loop(
             try:
                 console.print()
                 text = _read_line(f"you{where}", typing).strip()
+                if parse_inline_login(text) is not None:
+                    _hide_typed_password(text, f"you{where}", typing)
             except (EOFError, KeyboardInterrupt):
                 console.print("\nBye.")
                 return
@@ -1599,7 +1624,7 @@ def _chat_loop(
                 console.print(f"[dim]-> {options[n - 1].label}[/]")
             for command in commands:
                 verb, _, role = command.partition(" ")
-                if verb.lower() in ("/login", "/logout"):
+                if verb.lower() in ("/login", "/logout") and parse_inline_login(command) is None:
                     _login(
                         services,
                         session.project,
@@ -1626,6 +1651,10 @@ def _chat_loop(
                     console.print(reply.text)
                     return
                 options = _show_reply(reply)
+                if reply.login is not None:  # asked in plain words: ask it here, hidden
+                    _login(
+                        services, session.project, forget=reply.login.forget, role=reply.login.role
+                    )
     finally:
         services.chat.stop_demo()
 

@@ -310,14 +310,14 @@ def test_bare_sentinel_start_screen_setup_and_numbers(
 ) -> None:
     runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
     _with_fake(monkeypatch, home, http, FakeLLM([]))
-    # provider 1, empty key (skipped), then pick option 1 (open demo), then 2 (status)
-    out = runner.invoke(cli.app, [], input="1\n\n1\n2\n9\n/exit\n")
+    # provider 1, empty key (skipped), then pick option 1 (open demo), then /status
+    out = runner.invoke(cli.app, [], input="1\n\n1\n/status\n9\n/exit\n")
     assert out.exit_code == 0, out.output
     assert "███" in out.output and "No model key is saved" in out.output
     assert "Skipped" in out.output and "Add a key first" in out.output
     assert "-> Open demo (https://demo.test)" in out.output
     assert "Project demo. No saved login yet" in out.output and "What should I do?" in out.output
-    assert "No runs yet." in out.output
+    assert "No runs yet." in out.output and "1) Save a test login" in out.output
     assert "★ recommended" in out.output and "Bye." in out.output
 
 
