@@ -29,6 +29,7 @@ class ToolSchema(BaseModel):
 class Usage(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
+    estimated: bool = False  # counted from text length (provider sent no usage)
 
 
 class Completion(BaseModel):

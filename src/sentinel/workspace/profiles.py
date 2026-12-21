@@ -15,18 +15,49 @@ from sentinel.storage.db import Database
 _NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 
 
+_GENERIC = {
+    "www", "web", "app", "apps", "api", "apis", "stg", "stage", "staging", "dev", "test",
+    "qa", "uat", "prod", "beta", "demo", "com", "net", "org", "in", "io", "co", "uk",
+    "cloud", "server", "backend", "v1", "v2",
+}  # fmt: skip
+
+
+def _words(host: str) -> set[str]:
+    parts = re.split(r"[.-]", host.lower())
+    return {w for w in parts if len(w) >= 4 and w not in _GENERIC}
+
+
+def same_app(api_host: str, site_host: str) -> bool:
+    """True when an API host plainly belongs to the same app as the site, e.g.
+    api.stg.example-shop.in for example-shop-staging.web.app (a shared name word)."""
+    return any(
+        a.startswith(b) or b.startswith(a) for a in _words(api_host) for b in _words(site_host)
+    )
+
+
 class Target(BaseModel):
     """Something Sentinel may act on, with its environment class."""
 
     name: str
     url: str
     env: EnvClass
+    apk: str | None = None  # Android targets (url android://<package>): APK to install
+    # The whole site (every page on this host), not only paths under ``url``. Sites
+    # added in the chat are site-wide: after a login the app moves to other paths.
+    site_wide: bool = False
+    # False while the person has not said what kind of site or build it is: Sentinel
+    # only investigates it look-only (ADR-032) and asks before anything more.
+    kind_confirmed: bool = True
 
     def matches(self, url: str) -> bool:
         mine, theirs = urlsplit(self.url), urlsplit(url)
         if (mine.scheme, mine.netloc.lower()) != (theirs.scheme, theirs.netloc.lower()):
             return False
-        return theirs.path.startswith(mine.path.rstrip("/")) or not mine.path.strip("/")
+        return (
+            self.site_wide
+            or theirs.path.startswith(mine.path.rstrip("/"))
+            or not mine.path.strip("/")
+        )
 
 
 class ProjectProfile(BaseModel):
@@ -34,6 +65,9 @@ class ProjectProfile(BaseModel):
     description: str = ""
     targets: list[Target] = Field(default_factory=list[Target])
     allow_cloud_images: bool = False  # ADR-007
+    # Roles with a saved login, in the order they were added (ADR-033). Names only: the
+    # logins themselves are in the keyring.
+    roles: list[str] = Field(default_factory=list[str])
 
     def env_for(self, url: str) -> EnvClass:
         """Environment class of a URL; anything not in a target is unclassified."""
@@ -50,6 +84,7 @@ class Project:
         self.root = root
         self.profile = profile
         self.db = Database(root / "project.db")
+        self.role = ""  # the role this run signs in as ("" = the site's one login)
 
     @property
     def evidence_dir(self) -> Path:

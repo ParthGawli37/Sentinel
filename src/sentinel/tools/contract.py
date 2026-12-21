@@ -27,6 +27,20 @@ class ToolOutput:
     observation: str
     ok: bool = True
     artifacts: list[Artifact] = field(default_factory=list[Artifact])
+    # Called with the stored evidence IDs once evidence is written (e.g. to link a finding).
+    on_stored: Callable[[list[str]], None] | None = None
+
+
+@dataclass
+class Toolkit:
+    """The tools for one task, plus anything to clean up when the task ends."""
+
+    specs: list[ToolSpec]
+    closers: list[Callable[[], None]] = field(default_factory=list[Callable[[], None]])
+
+    def close(self) -> None:
+        for close in self.closers:
+            close()
 
 
 @dataclass(frozen=True)
@@ -43,3 +57,9 @@ class ToolSpec:
     permission: Permission
     target: Callable[[Any], str]
     handler: Callable[[Any, ToolContext], ToolOutput]
+    # A stronger permission this call needs, with the reason (ADR-024): e.g. a click on
+    # a "Delete" button needs Delete, not just Execute. None: ``permission`` is enough.
+    risk: Callable[[Any], tuple[Permission, str] | None] | None = None
+    # What this call does in plain words, and where (page address, element locator), for
+    # the screen and approvals (ADR-026). None: the wording table in ``tools.wording``.
+    describe: Callable[[Any], tuple[str, str]] | None = None

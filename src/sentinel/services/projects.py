@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from sentinel.core.errors import ConfigError
 from sentinel.policy.engine import EnvClass
 from sentinel.workspace.profiles import ProjectProfile, ProjectStore, Target
 
@@ -25,10 +26,18 @@ class ProjectService:
             ProjectProfile(name=name, description=description, targets=targets)
         )
 
-    def add_target(self, project: str, *, name: str, url: str, env: EnvClass) -> ProjectProfile:
+    def add_target(
+        self, project: str, *, name: str, url: str, env: EnvClass, apk: str | None = None
+    ) -> ProjectProfile:
+        """Add or replace a target. Android apps use ``android://<package>`` plus an APK."""
+        if apk is not None:
+            path = Path(apk).expanduser().resolve()
+            if not path.is_file():
+                raise ConfigError(f"APK not found: {path}")
+            apk = str(path)
         profile = self._store.get(project)
         profile.targets = [t for t in profile.targets if t.name != name]
-        profile.targets.append(Target(name=name, url=url, env=env))
+        profile.targets.append(Target(name=name, url=url, env=env, apk=apk))
         self._store.update(profile)
         return profile
 

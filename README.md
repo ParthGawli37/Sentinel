@@ -4,47 +4,202 @@ A local, terminal-first QA agent. Give it a task in plain language; it drives a 
 
 Status: early development. See [the week-one plan](docs/plan-week1.md) and [the blueprint](docs/blueprint.md).
 
-## Quick start (Windows, PowerShell)
+![A Sentinel task report: verdict, charts, run timeline and findings with screenshots](docs/images/report.png)
+
+## Quick start (Windows)
 
 Needs [uv](https://docs.astral.sh/uv/) (`winget install astral-sh.uv`). uv installs Python 3.12 for you.
 
-```powershell
+```bat
 git clone https://github.com/ParthGawli37/sentinel.git
 cd sentinel
 uv sync
 uv run sentinel doctor
 ```
 
+Then make `sentinel` a command you can run from any terminal (once):
+
+```bat
+install.bat
+```
+
+Now open a new terminal and type **`sentinel`**. It updates itself, checks your key and models (and asks for anything missing), shows the start screen and opens the chat. Paste a site URL (Sentinel starts checking it at once), pick a numbered option (★ is Sentinel's recommendation) or type your own idea. `sentinel --no-update` skips the update.
+
+Without the installer, run it from this folder with `uv run sentinel`. Later, to get the newest version by hand: `git pull` then `uv sync`. Close any window still running `sentinel` (for example `demo-site` or `watch`) first; otherwise `uv sync` fails with "os error 32" because `sentinel.exe` is in use.
+
+## Try it on the built-in demo site (Windows cmd)
+
+Sentinel ships a tiny practice shop with bugs planted on purpose (a missing page, a broken search, a login message that says "undefined", a broken image). It uses Microsoft Edge, which every Windows PC has, so there is nothing else to install.
+
+1. Save your NIM key once. It goes into Windows Credential Manager, not a file. You paste it at a hidden prompt:
+
+   ```bat
+   uv run sentinel keys set nim
+   uv run sentinel keys list
+   ```
+
+   (A `NVIDIA_API_KEY` environment variable also works; the keyring is checked first.)
+
+2. Choose the model (pick a Nemotron model whose card says it supports tool calling):
+
+   ```bat
+   uv run sentinel models list nim --contains nemotron
+   uv run sentinel models use actor nim:<model-id>
+   uv run sentinel models use planner nim:<model-id>
+   uv run sentinel models show
+   ```
+
+   The planner writes the plan; the actor runs the steps. Skip the planner line to use the actor for both.
+
+3. Start the demo site in this window and leave it running:
+
+   ```bat
+   uv run sentinel demo-site
+   ```
+
+4. In a **second** cmd window (`cd sentinel` first), run a task. Add `--headed` to watch the browser:
+
+   ```bat
+   uv run sentinel run "Explore the demo site: open every page in the header, try the product search and log in with a wrong password. Record every bug you find." -p demo-site --headed
+   ```
+
+5. Open the HTML report path printed at the end. Then review what it found:
+
+   ```bat
+   uv run sentinel findings list -p demo-site
+   uv run sentinel findings verify <finding-id> -p demo-site
+   uv run sentinel report <task-id> -p demo-site --pdf
+   uv run sentinel knowledge show -p demo-site
+   ```
+
+Run the same task again and Sentinel starts with what it learned (pages it has seen, notes it saved). After a few runs, see the trend across all of them:
+
+```bat
+uv run sentinel summary -p demo-site
+```
+
+![The project summary: findings per run, outcomes, and which issues are new, still open or not seen](docs/images/summary.png)
+
+## Try it on a public practice site
+
+Sentinel can drive forms, dropdowns, checkboxes, alerts and prompts, hover menus, double-click, drag and drop, sliders, file upload and Shadow DOM. A public automation-practice page is a good place to see that. The site's address lives only in your local project, never in this repository.
+
+```bat
+uv run sentinel project create practice --url https://testautomationpractice.blogspot.com/ --env local
+mkdir "%LOCALAPPDATA%\Sentinel\projects\practice\uploads"
+echo hello> "%LOCALAPPDATA%\Sentinel\projects\practice\uploads\hello.txt"
+uv run sentinel run "Fill the form with test data, pick a country, try all three alert buttons, hover Point Me, double-click Copy Text, upload hello.txt and check the Shadow DOM section. Record anything that does not work." -p practice --headed --allow write
+uv run sentinel report TASK-ID -p practice --pdf
+```
+
+`--env local` lets clicks and typing run without asking each time. Uploads are a write, so they need `--allow write`, and only files in the project's `uploads` folder can be chosen.
+
 `sentinel doctor` lists what your machine has and what each capability still needs.
 
-## First task
+## Test an Android app (emulator)
 
-1. Put your model key in an environment variable (never in a file in this repo). In PowerShell:
-   `setx NVIDIA_API_KEY "nvapi-..."` then open a new terminal. Groq (`GROQ_API_KEY`) and OpenRouter (`OPENROUTER_API_KEY`) work the same way; Ollama needs no key.
+Sentinel drives Android through ADB. No Appium is needed.
+
+**Easiest: drag the APK into Sentinel.** Type `sentinel`, drag the `.apk` file from Downloads into the window and press Enter. Sentinel reads the app's name and package from the file, asks once what kind of build it is (test build, live app or your own local build), then finds a phone or emulator, installs the app, opens it and takes a read-only first look. You get the usual numbered options.
+
+- **BlueStacks 5** is set up for you: Sentinel uses the ADB that comes with BlueStacks, asks once to turn on ADB in BlueStacks' settings (BlueStacks restarts), starts BlueStacks when it is closed and connects to it every time. If the settings file can't be changed, turn on ADB yourself in BlueStacks: Settings > Advanced > Android Debug Bridge.
+- **Android Studio emulator**: start a virtual device in Device Manager before you drop the APK. Sentinel finds ADB in `%LOCALAPPDATA%\Android\Sdk\platform-tools`.
+- **A phone**: plug it in with USB debugging on.
+
+`sentinel devices` lists what Sentinel can see (it connects to a running BlueStacks first).
+
+Without the chat:
+
+```bat
+uv run sentinel project create notes-app
+uv run sentinel project target -p notes-app app android://com.example.notes --apk C:\path\to\app.apk --env local
+uv run sentinel run "Install and open the app, sign up with a test account, then log out and log in again. Record any crash or error." -p notes-app
+```
+
+Sentinel installs the APK, launches the app, reads each screen (elements are `a1`, `a2`...), taps and types, watches logcat for errors and crashes, and records findings with screenshots. If more than one device is connected, set `ANDROID_SERIAL` to the one to use. A project can have both web and Android targets.
+
+## Run unattended (24/7)
+
+Schedule tasks, then leave `sentinel watch` running. Each run is headless: anything that would need your approval is **denied**, so grant what a schedule may do with `--allow`. Every run writes its normal report and refreshes the project summary (`reports\summary\index.html`), and a schedule pauses itself after 3 failed runs in a row (for example an expired key or a site that's down).
+
+```bat
+uv run sentinel schedule add "Open every page in the header and record any errors" -p demo-site --every 60
+uv run sentinel schedule add "Log in and out with the test account" -p notes-app --every 120 --allow execute
+uv run sentinel schedule list
+uv run sentinel watch
+```
+
+`sentinel watch` first marks tasks a crash left running as interrupted, then checks for due schedules every 30 seconds. Ctrl+C stops it after the current step. Use `schedule pause`, `resume` and `remove` to manage schedules.
+
+To start it automatically when you log in to Windows (adjust the folder):
+
+```bat
+schtasks /Create /SC ONLOGON /TN "Sentinel watch" /TR "cmd /c cd /d C:\path\to\sentinel && uv run sentinel watch"
+```
+
+## Chat with Sentinel
+
+Type `sentinel` (or `uv run sentinel chat -p demo-site` for one project). Paste a URL (or drop an .apk) and Sentinel checks on its own whether it works: it opens it, walks every page or screen look-only, looks for code, UI and mechanism defects, re-checks what it found and gives a verdict (works / works with problems / broken) with a report. It asks what kind of site it is (test, live or on your PC) only before doing more than look. "Is it working now?" checks again. For a site with several roles, save one login per role with `/login ROLE` (e.g. `/login Tenant`): Sentinel then checks the site as each role and shows who can open what. Everything it learns goes into a site guide (`reports/guide/site-guide.html`: what each part is, why it is there, how to use it, whom it is for), and you can ask it "how do I…?" or "who can…?". Sentinel also keeps a locator map of every element it uses (test id, id, role + label, text, CSS, XPath): re-checks find elements by it, a step whose element changed is repaired and reported as "healed", and `reports/guide/locators.xlsx` lists the weak locators to ask developers for test ids. Type `/demo` to start the built-in practice site in the same terminal.
+
+Ask questions in plain words ("what failed last time?", "why did step 3 fail?") and Sentinel answers from its stored runs, findings and test cases. Ask it to do something ("check the login page", "write test cases for search") and it shows what it will run and waits for your yes. Type `/help` for quick commands such as `/status`, `/findings`, `/verify fd_x`, `/report`, `/summary`, `/cases`, `/approve all`, `/qa AREA` and `/exit`. To learn a whole app, type `/explore`: Sentinel first reads the whole menu into an ordered map, then goes through it top to bottom (each module's sub-menus right after it), ticks each item off, writes each module's workflow to `reports/workflows.md` as it goes, picks up at the first item not ticked (`/explore remap` reads the menu again, `/explore restart` starts over), and then offers positive and negative test cases per module. Site needs a login? Type `/login`: the password is typed hidden, kept in your OS keyring and only ever typed into the site's login form (never sent to the model). `/logout` removes it. To lock your approved cases for a release, type `/suite save "Release 1.4"`: the suite keeps its own copy in a fixed order (module in menu order, then scenario, then case). `/suite run "Release 1.4"` runs it all, `/suite run "Release 1.4" Cart` one module, `/suite run "Release 1.4" TC-07` one case; `/suite` shows each suite's last result and `/suite export NAME excel|word` saves it with results. `--resume` continues the last chat. Ctrl+C stops the current run.
+
+## QA workflow: test cases, runs, re-checks
+
+Sentinel works like a tester: look around, write test cases, run them, check failures again, report.
+
+```bat
+uv run sentinel qa design "login and search" -p demo-site
+uv run sentinel cases list -p demo-site
+uv run sentinel cases show TC-01 -p demo-site
+uv run sentinel cases approve all -p demo-site
+uv run sentinel qa run -p demo-site
+```
+
+Or all at once, with one approval prompt after the cases are written: `uv run sentinel qa full "login and search" -p demo-site` (`--auto` skips the prompt).
+
+- In the chat, `/qa AREA` plans the scenarios and writes the cases, then offers: run them all (one yes for the whole run), save them as Excel, or save them as a Word document. On test and local sites, a run you started clicks and types without asking per step; live (production) sites stay look-only. When a prompt does appear, answer `a` to allow the same kind of action on that site for the rest of the session.
+- Each failed case is **re-checked without the model**: Sentinel repeats the same clicks and typing and looks for the same error. If it shows again the finding becomes **verified**; if not, the case is marked *not reproduced* (likely flaky).
+- The QA report (`reports\qa_...\index.html`) shows pass rate, results by priority and each case with links to its run, plus `PROJECT-test-run.xlsx`, a professional workbook (cover, summary, modules, scenarios, cases, defects).
+- The start screen lists the main /commands ("skills") by job: Start, Learn the app, Test, Results. Type one instead of a long message; plain sentences still work. `/help` lists every command. While typing, `/` shows every skill and `/a` the ones starting with a.
+- Watch it work: `/browser show` opens a browser window you can follow live; `/browser hide` runs it in the background again. Sentinel remembers the choice.
+- Your own test cases: drag your Excel, CSV or Word file into the window (or `/import`). Headings can have any names, the heading row can be anywhere, and step-by-step workflow sheets (one step per row) work too; if nothing fits, the model reads the headings. Sentinel reads them in your order, reviews them like a senior QA (weak steps, results that cannot fail, duplicates, missing negative cases), then asks once: run with its fixes or as written. Pass/Fail goes into a copy of your file.
+- Hands-off: `/auto login, PIM, leave` (or `sentinel auto "login, PIM, leave" -p PROJECT`) learns, designs, runs and saves each feature after one yes, retries trouble on its own and moves on if a stage stays blocked. Ctrl+C stops it; `/auto resume` continues. Add `--every 60` to rerun the cases every hour and see only what changed.
+- `/export excel` or `/export word` (or asking in words) saves `reports\PROJECT-test-cases.xlsx` or `.docx`. Both are filled into saved templates in `%LOCALAPPDATA%\Sentinel\templates`: restyle those once (logo, colours, wording) and only the data changes after that.
+- `sentinel cases edit TC-02 --priority low`, `cases retire`, `cases export`, `qa report`, and `qa recheck fd_x` (re-check any finding).
+
+## Your own app
+
+1. Save your model key in the OS keyring: `uv run sentinel keys set nim` (also `groq`, `openrouter`; Ollama needs no key). Environment variables (`NVIDIA_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`) work too. Never put a key in a file in this repo.
 2. Pick the model chain Sentinel uses. Find an ID, then set it (later IDs are fallbacks):
 
-   ```powershell
+   ```bat
    uv run sentinel models list nim --contains nemotron
    uv run sentinel models use actor nim:<model-id> groq:<model-id>
    ```
 
-   Choose a model whose card says it supports tool calling.
+   Choose a model whose card says it supports tool calling. Switching models is quiet: if a model has not started answering within its usual time, Sentinel also asks a backup and uses the first good answer, preferring models of equal or better skill; a model that is down is skipped and rejoins by itself when it answers again. Add backups in one go with `sentinel models use backup nim:ID1 nim:ID2` (or `--add`), Sentinel ranks models itself: `sentinel models test` gives each one a short skills test (new models take it in the background at start), real runs adjust the score, and `sentinel models rank` shows tier, score and speed. `sentinel models tier nim:ID N` overrides a tier by hand; `N = 0` goes back to the measured one.
 3. Create a project for the app you want to test, then run a task:
 
-   ```powershell
+   ```bat
    uv run sentinel project create demo --url https://example.com --env staging
    uv run sentinel run "Check that the home page loads and has a title" -p demo
    ```
 
-Sentinel shows its plan, each step and the evidence it saved, and asks before anything the project's permissions don't already allow. Then:
+Sentinel shows its plan, each step and the evidence it saved, and asks before anything the project's permissions don't already allow (on a `staging` target, clicking and typing ask each time; add `--allow execute` to approve them for the whole task). Then:
 
 | Command | What it does |
 | --- | --- |
 | `sentinel status -p demo` | Recent tasks |
 | `sentinel show <task> -p demo` | Plan, steps, decisions and evidence (with SHA-256) |
-| `sentinel logs <task> -p demo` | Execution log |
+| `sentinel logs <task> -p demo` | Execution log of one run (also as a readable `<task>.log` in the project's `logs` folder) |
+| `sentinel logs` | Sentinel's own log, `sentinel.log` (in chat: `/logs`, `/logs open`, `/debug on`) |
 | `sentinel recover -p demo` | Mark tasks left running by a crash as interrupted |
-| `sentinel providers` | Which provider keys are set |
+| `sentinel report <task> -p demo --pdf` | Rebuild the HTML report, plus a PDF |
+| `sentinel findings list/verify/reject` | Review findings; only a person marks them verified |
+| `sentinel knowledge show/note/forget -p demo` | What Sentinel remembers about the app |
+| `sentinel summary -p demo` | One report across all runs: trend, new / open / not-seen issues |
+| `sentinel keys set/list/remove` | Provider keys in Windows Credential Manager |
+| `sentinel providers` | Which provider keys are set, and from where |
 
 Data lives in `%LOCALAPPDATA%\Sentinel` (override with `SENTINEL_HOME`), never in this repository.
 
