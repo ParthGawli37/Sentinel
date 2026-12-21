@@ -27,9 +27,21 @@ their items, and show greyed-out rows ("Loading", "No results").
 - **Typing into an open picker** types into its search box: the button is not clicked
   again (it is blocked while the list is open).
 
+- **Wait for a list that loads after its popup opens.** Checked on Parth's staging
+  site (21 Dec, with the staging test login he gave): the society picker opens with its
+  search box only and fills in the societies about 2 s later. Sentinel read the page in
+  between, saw no societies, and the model clicked the top bar behind the picker, which
+  the picker blocks: that was the failure in his log. Now, after an action, while an
+  open popup says it is loading or shows a search box with nothing under it, Sentinel
+  waits (up to 5 s) for the list.
+- **The site's top bar is not a popup**, also when it spans only the part beside the
+  side menu; a floating panel the open popup hid (aria-hidden) is not one either.
+
 ## Consequences
 
 - Fewer wasted steps; the reason goes into findings ("Society list shows only
   Loading").
 - A mouse click at a place is still a real click through `tools.invoke()` and policy.
-- Test: tests/browser/test_blocked_clicks.py (a Radix + cmdk style picker).
+- Test: tests/browser/test_blocked_clicks.py (a Radix + cmdk style picker, and one that
+  loads its list late). On staging: picked "Smoke Society"; typed "Demo Sunrise" into
+  the picker and picked it; the Audit Trail page then loaded with no failed calls.

@@ -104,3 +104,49 @@ def test_page_behind_an_open_popup_says_why(session: BrowserSession, page_url: s
     s = session.click(_by(s.elements, "Select society").id)
     with pytest.raises(ClickBlockedError, match="popup"):
         session.click(_by(s.elements, "Reports").id)
+
+
+LATE = """<!DOCTYPE html><html><head><title>App</title><style>
+  header { position: fixed; top: 0; left: 240px; right: 0; height: 48px; z-index: 40;
+           background: #eee; }
+  .wrap { position: fixed; top: 60px; left: 20px; z-index: 50; background: #fff; }
+</style></head><body>
+<header><button>Toggle sidebar</button><button>Notifications</button></header>
+<main style="margin-top: 60px">
+<button id="t" aria-expanded="false">Select society</button><p id="out">none</p></main>
+<script>
+  document.getElementById('t').addEventListener('click', () => {
+    const main = document.querySelector('main');
+    document.querySelector('header').setAttribute('aria-hidden', 'true');
+    const wrap = document.createElement('div');
+    wrap.setAttribute('data-radix-popper-content-wrapper', '');
+    wrap.className = 'wrap';
+    wrap.innerHTML = '<div role="menu"><input placeholder="Search societies"></div>';
+    document.body.append(wrap);
+    setTimeout(() => {  // the list comes from the server a moment later
+      const menu = wrap.querySelector('[role=menu]');
+      for (const n of ['Smoke Society', 'Green Acres']) {
+        const i = document.createElement('div');
+        i.setAttribute('role', 'menuitem'); i.textContent = n;
+        i.addEventListener('click', () => { document.getElementById('out').textContent = n;
+                                             wrap.remove(); });
+        menu.append(i);
+      }
+    }, 1500);
+  });
+</script></body></html>"""
+
+
+def test_a_list_that_loads_after_the_popup_opens_is_waited_for(
+    session: BrowserSession, tmp_path: Path
+) -> None:
+    f = tmp_path / "late.html"
+    f.write_text(LATE, encoding="utf-8")
+    s = session.goto(f.as_uri())
+    assert not _by(s.elements, "Toggle sidebar").popup  # the site's top bar is not a popup
+    s = session.click(_by(s.elements, "Select society").id)
+    smoke = _by(s.elements, "Smoke Society")
+    assert smoke.popup
+    assert not any(e.label == "Notifications" for e in s.elements)  # hidden behind the popup
+    s = session.click(smoke.id)
+    assert "Smoke Society" in s.text

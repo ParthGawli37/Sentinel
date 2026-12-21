@@ -254,8 +254,12 @@ _TAG_ELEMENTS_JS = r"""
     if (covers && (backdrop === null || z >= backdrop.z)) backdrop = {el, z};
     floating.push({el, z, r, covers});
   }
-  const isBar = (r) => (r.width >= vw * 0.9 && r.height < vh * 0.25) ||
-                       (r.height >= vh * 0.9 && r.width < vw * 0.35 && r.left <= 1);
+  // The site's own top bar, bottom bar or side menu, also when it spans only the part
+  // of the window beside the side menu.
+  const isBar = (r) => (r.width >= vw * 0.5 && r.height < vh * 0.25 &&
+                        (r.top <= 2 || r.bottom >= vh - 2)) ||
+                       (r.height >= vh * 0.9 && r.width < vw * 0.35 &&
+                        (r.left <= 1 || r.right >= vw - 1));
   const layers = Array.from(document.querySelectorAll(popupSel));
   // A panel holds a choice (two or more things to click); a lone floating button (a chat
   // bubble, "back to top") is not a popup.
@@ -263,6 +267,8 @@ _TAG_ELEMENTS_JS = r"""
                           clickables.filter(c => el.contains(c)).length;
   for (const f of floating) {
     if (choices(f.el) < 2) continue;
+    // A real popup hides the rest of the page from assistive tech: a bar it hid is not one.
+    if (f.el.closest('[aria-hidden="true"], [inert]')) continue;
     if (backdrop ? f.z >= backdrop.z : !isBar(f.r) && !f.covers) layers.push(f.el);
   }
   layers.sort((a, b) => {
@@ -393,6 +399,25 @@ _WHY_BLOCKED_JS = r"""(el) => {
   }
   const noPointer = st.pointerEvents === 'none';
   return {disabled, hidden, inView, hits, cover, noPointer, x, y};
+}"""
+
+# What is in the open popups now: things to click (not counting search boxes), whether
+# one has a search box, and whether it says it is loading. null when none is open.
+_POPUP_ITEMS_JS = r"""() => {
+  const layers = document.querySelectorAll('[data-radix-popper-content-wrapper], [role=listbox],' +
+    ' [role=menu], [role=dialog], [cmdk-root], .cdk-overlay-pane, .MuiPopover-root,' +
+    ' .ant-select-dropdown, .select2-dropdown, .ng-dropdown-panel, .el-popper');
+  if (!layers.length) return null;
+  let n = 0, search = false, loading = false;
+  for (const l of layers) {
+    n += l.querySelectorAll('a[href], button, [role=option], [role=menuitem], [cmdk-item],' +
+                            ' li, [role=button]').length;
+    search = search || !!l.querySelector('input:not([type=hidden])');
+    loading = loading || !!l.querySelector('[aria-busy=true], .animate-spin, [class*=skeleton],' +
+                                           ' [class*=spinner], [class*=loading]') ||
+              /\bloading\b/i.test((l.innerText || '').slice(0, 200));
+  }
+  return {n, search, loading};
 }"""
 
 _FOCUS_POPUP_SEARCH_JS = """() => {
@@ -1082,6 +1107,34 @@ class BrowserSession:
         except PlaywrightError:
             if not page.is_closed():
                 raise
+        self._wait_for_popup_items(page)
+
+    @staticmethod
+    def _wait_for_popup_items(page: Page) -> None:
+        """A dropdown that has just opened often loads its list afterwards (a society
+        picker shows its search box first, then the societies from the server). While
+        it says it is loading, or shows a search box with nothing under it, wait up to
+        5 s for the list, then until it stops changing."""
+        last = -1
+        for _ in range(17):
+            try:
+                got = page.evaluate(_POPUP_ITEMS_JS)
+            except PlaywrightError:
+                return
+            if not isinstance(got, dict):
+                return  # no popup open
+            info = cast(dict[str, Any], got)
+            count = int(info.get("n") or 0)
+            empty = (bool(info.get("loading")) and count <= 2) or (
+                bool(info.get("search")) and count == 0
+            )
+            if not empty and count == last:
+                return
+            last = count
+            try:
+                page.wait_for_timeout(300)
+            except PlaywrightError:
+                return
 
     def click(self, element_id: str) -> PageState:
         page, loc, desc = self._target(element_id)
