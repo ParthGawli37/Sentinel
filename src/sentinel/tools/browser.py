@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -116,9 +117,11 @@ def browser_tools(
     uploads: Path | None = None,
     login: Callable[[], SiteLogin | None] | None = None,
     locators: LocatorStore | None = None,
+    paced: bool = False,
 ) -> list[ToolSpec]:
     """``login`` returns the project's saved test login (or None): ``browser_login``
-    types it without the model ever seeing the password."""
+    types it without the model ever seeing the password. ``paced`` ("guide me",
+    ADR-034) adds ``wait_for_person``: the person does each step, Sentinel watches."""
 
     def risky_element(element_id: str) -> tuple[Permission, str] | None:
         """A click that deletes, pays or sends needs more than Execute (ADR-024). Judged
@@ -451,6 +454,8 @@ def browser_tools(
             read,
         ),
     ]
+    if paced:
+        specs.append(person_tool(session, page_output))
     if login is None or login() is None:
         # Offered only when a login is saved, so the model never reaches for it in vain.
         specs = [spec for spec in specs if spec.name != "browser_login"]
@@ -550,6 +555,57 @@ def element_locator(el: Element) -> str:
 def _path(url: str) -> str:
     parts = urlsplit(url)
     return (parts.path or "/") + (f"?{parts.query}" if parts.query else "") if url else ""
+
+
+class PersonArgs(BaseModel):
+    say: str = Field(
+        description="The next step for the person, in plain words: what to click or type, "
+        "named by the words on screen and where it is (for example: Click 'Bills' in the "
+        "left menu)."
+    )
+
+
+# "Guide me" (ADR-034): how long to wait for the person, and how often to look.
+PERSON_WAIT_S = 180.0
+PERSON_POLL_S = 1.0
+
+
+def _signature(state: PageState) -> tuple[str, ...]:
+    return (state.url, state.title, *(f"{e.tag}:{e.label}" for e in state.elements))
+
+
+def person_tool(
+    session: BrowserSession, page_output: Callable[[PageState, ToolContext, str], ToolOutput]
+) -> ToolSpec:
+    """Tell the person the next step and wait until the page changes (they clicked,
+    opened a page, a dialog appeared), then return the page as it is now."""
+
+    def wait(a: PersonArgs, ctx: ToolContext) -> ToolOutput:
+        before = _signature(session.read())
+        deadline = time.monotonic() + PERSON_WAIT_S
+        while time.monotonic() < deadline and not ctx.cancel.cancelled:
+            time.sleep(PERSON_POLL_S)
+            if _signature(session.read()) != before:
+                time.sleep(PERSON_POLL_S)  # let the page settle
+                return page_output(session.read(), ctx, "the person acted; the page now")
+        if ctx.cancel.cancelled:
+            return ToolOutput(observation="Stopped: the person ended the guided run.")
+        return ToolOutput(
+            observation=f"The page did not change for {int(PERSON_WAIT_S)} seconds after: "
+            f"{a.say}. Say the step again more clearly, or record the case as blocked."
+        )
+
+    return ToolSpec(
+        "wait_for_person",
+        "Guide me: tell the person the next step (they do it themselves in the open "
+        "browser), then wait until the page changes and see what they did. Never click "
+        "or type for them, except logging in with browser_login.",
+        PersonArgs,
+        Permission.READ,
+        lambda _a: session.current_url,
+        wait,
+        describe=lambda a: (f"Your turn: {a.say}", _path(session.current_url)),
+    )
 
 
 def _with_words(spec: ToolSpec, session: BrowserSession) -> ToolSpec:

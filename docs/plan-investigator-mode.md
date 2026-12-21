@@ -223,7 +223,9 @@ G1 and G2 together are about one session; G3 and G4 one more.
 
 ---
 
-# Part 3 (draft, 21 Dec 2026): paste "what to test", then guide or automate
+# Part 3 (21 Dec 2026): paste "what to test", then guide or automate
+
+Status: P1 built as ADR-030; P2 and P3 approved ("yes") and built as ADR-034.
 
 Parth: "After pasting a WhatsApp message on what to test, it can guide the user on the
 manual workflow or automate it and do it itself, and it should use locators and record

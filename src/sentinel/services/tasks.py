@@ -121,6 +121,7 @@ class TaskService:
         extra_tools: ExtraTools | None = None,
         report: bool = True,
         role: str = "",
+        paced: bool = False,
     ) -> TaskResult:
         """Run one task with the agent. ``extra_tools`` adds tools for this task only
         (the QA workflow uses it for ``save_test_case`` and ``case_result``). ``role``
@@ -128,6 +129,7 @@ class TaskService:
         instruction starts with "[as ROLE]" so a re-check replays as the same role."""
         project = self._projects.open(project_name)
         project.role = role.strip()
+        project.paced = paced
         if project.role:
             instruction = f"[as {project.role}] {instruction}"
         self._mask_for(project.profile.name)

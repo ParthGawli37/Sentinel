@@ -142,6 +142,7 @@ def build_services(
                 project.root / "uploads",
                 login=lambda: logins.get(project.profile.name, project.role),
                 locators=LocatorStore(project.db),
+                paced=project.paced,
             ),
             *common_tools(
                 screen,

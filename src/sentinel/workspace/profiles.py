@@ -85,6 +85,7 @@ class Project:
         self.profile = profile
         self.db = Database(root / "project.db")
         self.role = ""  # the role this run signs in as ("" = the site's one login)
+        self.paced = False  # "guide me": the person does the steps (ADR-034)
 
     @property
     def evidence_dir(self) -> Path:

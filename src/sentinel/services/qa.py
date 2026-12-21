@@ -78,6 +78,28 @@ text exactly and citing evidence IDs. If it failed, also call `record_finding` w
 the same evidence. Then call `finish` (passed = true only if the case passed)."""
 
 
+GUIDE_SUFFIX = """
+
+Guide me: the person does these steps themselves in the browser on their screen; you
+watch and tell them what to do. Open the start page and, if a login form appears, log
+in with browser_login. Then, for each step, call `wait_for_person` with the next step
+in plain words, naming the button or link by its words on screen and where it is.
+After each one, look at the page: if it is what the step should give, go on to the next
+step; if they went somewhere else, tell them with `wait_for_person` how to get back
+(for example: That is the Notices page; click 'Bills' in the left menu instead).
+Never click or type for them. At the end compare the page with the expected result,
+call `case_result` (passed, failed or blocked, citing evidence IDs), then `finish`."""
+
+
+class GuidedApprovals:
+    """Guide me: Sentinel only looks and logs in; the person does every click."""
+
+    def request(self, request: ApprovalRequest) -> ApprovalDecision:
+        if request.action in ("browser_login", "browser_open", "browser_read"):
+            return ApprovalDecision.ALLOW
+        return ApprovalDecision.DENY
+
+
 class DesignResult(BaseModel):
     task_id: str
     status: TaskStatus
@@ -486,6 +508,26 @@ class QAService:
             project_name, selected, approvals, sink, grants, cancel, recheck, max_steps
         )
 
+    def guide(
+        self,
+        project_name: str,
+        case_id: str,
+        *,
+        sink: ProgressSink,
+        cancel: CancellationToken | None = None,
+    ) -> QaRunResult:
+        """Guide me (ADR-034): the person does the case's steps in the open browser;
+        Sentinel says each next step, checks the page after it, and records the result
+        like any case run. Sentinel itself only looks and logs in."""
+        case = self.case(project_name, case_id)
+        batch = new_id("qa")
+        view = self._run_case(
+            project_name, case, batch, GuidedApprovals(), sink, [],
+            cancel or CancellationToken(), 80, paced=True,
+        )  # fmt: skip
+        files = self.report(project_name, batch)
+        return QaRunResult(batch=batch, runs=[view], report=files[0], excel=files[1])
+
     def _execute(
         self,
         project_name: str,
@@ -542,17 +584,21 @@ class QAService:
         grants: list[Permission],
         cancel: CancellationToken,
         max_steps: int,
+        *,
+        paced: bool = False,
     ) -> CaseRunView:
         outcome = CaseOutcome()
         result = self._tasks.run(
             project_name,
-            case.as_instruction() + EXECUTE_SUFFIX,
+            case.as_instruction() + (GUIDE_SUFFIX if paced else EXECUTE_SUFFIX),
             approvals=approvals,
             sink=sink,
             grants=grants,
             cancel=cancel,
             max_steps=max_steps,
             extra_tools=lambda _p: result_tools(outcome),
+            role=case.role,
+            paced=paced,
         )
         if outcome.status is not None:
             status, actual = outcome.status, outcome.actual

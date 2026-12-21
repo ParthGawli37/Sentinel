@@ -25,7 +25,7 @@ from sentinel.core.errors import ConfigError, NotFoundError, ProviderError, Sent
 from sentinel.core.ids import new_id
 from sentinel.core.plain import clean_text
 from sentinel.history.auto import JobStatus
-from sentinel.history.cases import CaseStatus, CaseStore, ChatMessage
+from sentinel.history.cases import CaseStatus, CaseStore, ChatMessage, Priority, TestCase
 from sentinel.history.store import HistoryStore, TaskStatus
 from sentinel.history.suites import Suite, SuiteStore
 from sentinel.llm.client import LLMClient
@@ -86,6 +86,15 @@ Reply with ONE JSON object and nothing else:
 - {{"type": "recheck", "finding": "fd_...", "why": "..."}} to re-check a finding.
 - {{"type": "investigate", "why": "..."}} when they ask whether the app works, to check
   it (again), or "is it working now?". Sentinel checks it on its own, look-only.
+- {{"type": "steps", "title": "...", "role": "...", "area": "...", "steps": ["..."],
+  "expected": "...", "case": ""}} when the person pastes or writes what to test, for
+  example a WhatsApp message from a colleague ("pls check bill generation for A-101 as
+  society manager"), a list of steps, or "test that a tenant can raise a complaint".
+  Write it as a short test: steps a person follows in the app, in order, using the
+  site guide for where things are, and the expected result. "role" is the saved role
+  it is done as. To change the test just written (see "Test written from a message"),
+  give its id in "case" and the whole new list of steps. Sentinel then offers: do it
+  for me, show me, guide me. Ask in an "answer" when it does not say what to test.
 - {{"type": "command", "command": "/...", "why": "..."}} when what they ask is one of
   Sentinel's own commands said in words. Examples: "lock these cases as Release 1.4"
   -> /suite save "Release 1.4"; "run the Release 1.4 suite, only Cart" -> /suite run
@@ -153,7 +162,10 @@ Site guide (what, why, how, whom):
 {guide}
 
 Options shown lately (offer different ones):
-{shown}"""
+{shown}
+
+Test written from a message (the person may want it changed):
+{draft}"""
 
 EXPLORE_PROMPT = """Map how people use this app: {area}.
 Work module by module through the main navigation (menu, sidebar, top bar):
@@ -195,12 +207,14 @@ The browser keeps the login from earlier runs; log in only if a login form is sh
 SAID_COMMANDS = {
     "suite", "suites", "import", "runfile", "runcases", "runall", "browser", "explore",
     "workflows", "auto", "export", "findings", "cases", "status", "report", "summary",
-    "approve", "guide", "login",
+    "approve", "guide", "login", "do", "show", "steps", "guideme",
 }  # fmt: skip
 SAID_NEEDS_YES = {"runcases", "runall", "explore"}
 
 # Commands that do more than look: a site checked on its own is asked its kind first.
-_RUN_COMMANDS = {"run", "qa", "explore", "auto", "runall", "runcases", "runfile", "schedule"}
+_RUN_COMMANDS = {
+    "run", "qa", "explore", "auto", "runall", "runcases", "runfile", "schedule", "do", "show",
+}  # fmt: skip
 _KIND_WORDS = {
     EnvClass.STAGING: "a test or staging site. I click and type only in runs you start",
     EnvClass.PRODUCTION: "a live site. I only look, never change anything",
@@ -353,6 +367,8 @@ Then ask anything, or say what to test.
 Pick a numbered option by typing its number.
 Commands:
   /login [ROLE]       save a test login (password hidden); one per role: /login Tenant
+  (paste a message)   "pls check bill generation as society manager": I write the test,
+                      then do it for you (/do TC), show you (/show TC) or guide you
   /projects           your projects
   /open NAME          switch to a project
   /demo               start the built-in demo site here
@@ -438,7 +454,7 @@ def command_hints() -> list[tuple[str, str]]:
 
 Kind = Literal[
     "answer", "task", "qa", "explore", "recheck", "command", "site", "exit", "error",
-    "investigate",
+    "investigate", "steps", "guide",
 ]  # fmt: skip
 
 ALLOWED_OPTION_COMMANDS = (
@@ -528,7 +544,7 @@ class ChatOption(BaseModel):
 
 
 class Intent(BaseModel):
-    type: Literal["answer", "task", "qa", "explore", "recheck", "command", "investigate"]
+    type: Literal["answer", "task", "qa", "explore", "recheck", "command", "investigate", "steps"]
     text: str = ""
     command: str = ""
     instruction: str = ""
@@ -536,6 +552,10 @@ class Intent(BaseModel):
     finding: str = ""
     why: str = ""
     role: str = ""  # "as Tenant": the saved role login the work signs in as (ADR-033)
+    title: str = ""  # "steps": the test written from a pasted message (ADR-034)
+    steps: list[str] = []
+    expected: str = ""
+    case: str = ""  # "steps": the test case to change instead of a new one
     options: list[ChatOption] = []
 
 
@@ -764,6 +784,113 @@ class ChatService:
         if said and not role:
             role = said if forget else _title(said)
         return LoginAsk(role=role, forget=forget)
+
+    def _steps(self, session: ChatSession, intent: Intent, said_role: str) -> ChatReply:
+        """A pasted "what to test" message, written as a test case (ADR-034). It runs only
+        when the person picks do it for me, show me or guide me."""
+        steps = [" ".join(st.split()) for st in intent.steps if st.strip()]
+        if not steps:
+            return ChatReply(
+                kind="answer",
+                text=intent.text or "What should I test? Paste the message or the steps.",
+            )
+        title = " ".join((intent.title or steps[0]).split())[:120]
+        role = intent.role
+        fields: dict[str, object] = {
+            "title": title,
+            "steps": steps,
+            "expected": intent.expected.strip() or "Each step works as described.",
+            "area": intent.area.strip() or "From a message",
+            "role": role,
+            "preconditions": f"Signed in as {role}" if role else "",
+        }
+
+        def write(p: Project) -> TestCase:
+            store = CaseStore(p.db)
+            if intent.case:
+                with contextlib.suppress(NotFoundError):
+                    return store.update(store.get(intent.case).id, **fields)
+            return store.add(
+                title=title,
+                area=str(fields["area"]),
+                priority=Priority.MEDIUM,
+                steps=steps,
+                expected=str(fields["expected"]),
+                preconditions=str(fields["preconditions"]),
+                scenario="From a message",
+                role=role,
+            )
+
+        case = self._with(session.project, write)
+        who = f" as {case.role}" if case.role else ""
+        lines = [f"Test {case.id}: {case.title}{who}"]
+        lines += [f"  {i}. {st}" for i, st in enumerate(case.steps, 1)]
+        lines.append(f"  Expected: {case.expected}")
+        options = [
+            ChatOption(label="Do it for me", command=f"/do {case.id}", recommended=True),
+            ChatOption(label="Show me (watch it in the browser)", command=f"/show {case.id}"),
+            ChatOption(label="Guide me (I click, you tell me the next step)",
+                       command=f"/guideme {case.id}"),
+            ChatOption(label="Change the steps", command=f"/steps {case.id}"),
+        ]  # fmt: skip
+        missing = said_role.strip() and not role
+        if missing:
+            lines.append(
+                f"There is no saved login for '{said_role.strip()}' yet, so it would use the "
+                "site's own login."
+            )
+            options.insert(
+                0,
+                ChatOption(
+                    label=f"Save a {_title(said_role)} login first",
+                    command=f"/login {_title(said_role)}",
+                    recommended=True,
+                ),
+            )
+            options[1] = options[1].model_copy(update={"recommended": False})
+        return ChatReply(kind="answer", text="\n".join(lines), options=options[:4])
+
+    def _do_case(
+        self,
+        session: ChatSession,
+        case_id: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+        *,
+        show: bool,
+    ) -> ChatReply:
+        """Do it for me / show me: one yes, then run the case as its role; the result is
+        kept like every case run (pass or fail with evidence)."""
+        if not case_id:
+            raise ConfigError("Which test? For example /do TC-05.")
+        case = self._qa.case(session.project, case_id)
+        who = f" as {case.role}" if case.role else ""
+        answer = approvals.request(
+            ApprovalRequest(
+                action=("show me " if show else "do ") + f"{case.id}{who}",
+                target=case.title,
+                permission="review",
+                reason="it clicks, types test data and saves on the site",
+            )
+        )
+        if answer is not ApprovalDecision.ALLOW:
+            return ChatReply(kind="command", text="OK, not running it.")
+        if case.status is not CaseStatus.APPROVED:
+            self._qa.set_status(session.project, [case.id], CaseStatus.APPROVED)
+        was = self.show_browser()
+        if show and not was:
+            self.show_browser(True)
+        try:
+            run = self._qa.run(
+                session.project, approvals=approvals, sink=sink, grants=grants, cancel=cancel,
+                case_ids=[case.id],
+            )  # fmt: skip
+        finally:
+            if show and not was:
+                self.show_browser(False)
+        return self._next(session, sink, _qa_reply(run))
 
     def _inline_login(self, session: ChatSession, said: str, user: str, pw: str) -> ChatReply:
         role = self.match_role(session.project, said) or _title(said)
@@ -1140,7 +1267,10 @@ class ChatService:
             )
         if intent.type == "command":
             return self._said_command(session, intent, approvals, sink, grants, cancel)
+        said_role = intent.role
         intent.role = self.match_role(session.project, intent.role)
+        if intent.type == "steps":
+            return self._steps(session, intent, said_role)
         if intent.type == "investigate":
             return self._check(session, sink, cancel, role=intent.role)
         return self._act(session, intent, approvals, sink, grants, cancel)
@@ -2269,6 +2399,29 @@ class ChatService:
         if runs and not self._kind_known(project):
             return self._kind_question(session, text)
         match name:
+            case "do" | "show":
+                return self._do_case(
+                    session, arg.strip(), approvals, sink, grants, cancel, show=name == "show"
+                )
+            case "guideme":
+                case = self._qa.case(project, arg.strip() or "")
+                was = self.show_browser()
+                self.show_browser(True)
+                try:
+                    run = self._qa.guide(project, case.id, sink=sink, cancel=cancel)
+                finally:
+                    self.show_browser(was)
+                return self._next(session, sink, _qa_reply(run))
+            case "steps":
+                case = self._qa.case(project, arg.strip() or "")
+                who = f" as {case.role}" if case.role else ""
+                body = "\n".join(f"  {i}. {st}" for i, st in enumerate(case.steps, 1))
+                return done(
+                    f"Test {case.id}: {case.title}{who}\n{body}\n  Expected: {case.expected}\n"
+                    "Tell me what to change in your own words (for example 'add a step to "
+                    "download the bill'), and I rewrite it.",
+                    [ChatOption(label="Do it for me", command=f"/do {case.id}", recommended=True)],
+                )
             case "investigate" | "check":
                 role = self.match_role(project, arg)
                 if arg.strip() and not role:
@@ -2476,6 +2629,7 @@ class ChatService:
                 knowledge=KnowledgeStore(p.db).prompt_context(),
                 guide=guide,
                 shown="\n".join(f"- {c}" for c in shown[-12:]) or "(none)",
+                draft=_draft(p),
             )
 
         return self._with(project_name, build)
@@ -2554,6 +2708,17 @@ def _suite_lines(suite: Suite) -> list[str]:
 
 def _title(words: str) -> str:
     return " ".join(w[:1].upper() + w[1:] for w in words.split())
+
+
+def _draft(p: Project) -> str:
+    """The latest test written from a pasted message, for changes in plain words."""
+    drafts = [c for c in CaseStore(p.db).list() if c.scenario == "From a message"]
+    if not drafts:
+        return "(none)"
+    c = drafts[-1]
+    steps = "; ".join(f"{i}. {st}" for i, st in enumerate(c.steps, 1))
+    who = f" as {c.role}" if c.role else ""
+    return f"{c.id}: {c.title}{who}. Steps: {steps}. Expected: {c.expected}"
 
 
 def _login_reply(ask: LoginAsk) -> ChatReply:
