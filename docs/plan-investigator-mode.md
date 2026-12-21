@@ -180,8 +180,31 @@ Today `save_workflow` already keeps purpose, steps, tabs, fields and buttons. Th
 5. **What to test.** Each workflow in the guide lists what a tester should check there
    (positive, negative, edge cases), from the senior-QA persona.
 
+## Several logins, one per role (Parth, 21 Dec)
+
+Many sites give each role a different level of access. Today Sentinel keeps one test
+login per site. This adds (same design as plan-test-modes.md, so it is built once):
+
+- **One saved login per role.** `/login` asks "which role is this?" (Admin, Tenant,
+  Society Manager...). Each is kept in the keyring as `login:<project>:<role>`; the
+  password is typed hidden, never in chat. Plain words work: "add a Tenant login".
+  If the site picks the role from a dropdown at sign-in, the login remembers which
+  option to pick. One account with several roles = several saved logins.
+- **Investigate as each role.** With several logins saved, the investigation walks the
+  site once per role (each role in its own browser session, so they never mix up) and
+  saves a separate menu map for each.
+- **Who can see and do what.** From those maps it builds an access table: module by
+  role, "sees it", "can open it", "cannot see it". Anything odd is a finding with
+  evidence, e.g. a Tenant who can open Admin pages, or a page that shows an error only
+  for one role. When the site has a Roles & Permissions page (set by a Super Admin),
+  Sentinel reads it as the expected table and reports where the real access differs.
+- **The guide's "whom"** comes from this table, so "who can approve a bill?" has a real
+  answer.
+- Look-only rules are the same for every role.
+
 ## Order (my recommendation)
 
+- **G0** several logins per role + investigate as each role + access table.
 - **G1** learn what/why/how/whom while investigating + the guide file.
 - **G2** answer questions from it.
 - **G3** "show me".
@@ -192,4 +215,5 @@ G1 and G2 together are about one session; G3 and G4 one more.
 ## Not in this part
 
 - Videos of the workflows (screenshots only).
-- All 12 roles at once: "whom" fills in role by role as logins are saved.
+- Test cases that need two roles in one flow (e.g. Tenant raises, Manager approves):
+  that is plan-test-modes.md, and it reuses these role logins.
