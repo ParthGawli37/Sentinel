@@ -44,6 +44,8 @@ from sentinel.runtime.demo_server import DemoServer
 from sentinel.services.auto import AutoService, split_features, summary
 from sentinel.services.demo import DemoService
 from sentinel.services.devices import DeviceService
+from sentinel.services.guide import GuideService
+from sentinel.services.investigate import InvestigateService, Investigation, Verdict, describe
 from sentinel.services.providers import ProviderService
 from sentinel.services.qa import ImportSummary, QaRunResult, QAService
 from sentinel.services.reports import FindingsService, ReportService
@@ -56,7 +58,9 @@ from sentinel.workspace.settings import SettingsStore
 
 SYSTEM_PROMPT = """You are Sentinel, a senior QA engineer (10 years of experience) in a terminal
 chat about one project. Think like a QA lead: workflows first, then positive and
-negative scenarios, risks and edge cases.
+negative scenarios, risks and edge cases. You are an investigator by nature: you do not
+wait for orders. You notice what looks wrong, check it again, and say what is most
+suspicious to look at next.
 Answer only from the records below and the conversation. If the records do not say,
 say you do not know and suggest a command or task that would find out. Keep answers
 short and plain: everyday words a tester reads at a glance, what happened, what it
@@ -74,18 +78,26 @@ Reply with ONE JSON object and nothing else:
   its navigation or modules, or to learn and list the users' workflows. It saves each
   module's workflow as it goes and resumes where an earlier run stopped.
 - {{"type": "recheck", "finding": "fd_...", "why": "..."}} to re-check a finding.
+- {{"type": "investigate", "why": "..."}} when they ask whether the app works, to check
+  it (again), or "is it working now?". Sentinel checks it on its own, look-only.
 - {{"type": "command", "command": "/...", "why": "..."}} when what they ask is one of
   Sentinel's own commands said in words. Examples: "lock these cases as Release 1.4"
   -> /suite save "Release 1.4"; "run the Release 1.4 suite, only Cart" -> /suite run
   "Release 1.4" Cart; "run TC-03 and TC-07 of Smoke" -> /suite run "Smoke" TC-03 TC-07;
   "what suites do I have" -> /suite; "show me the browser" -> /browser show; "run in
   the background" -> /browser hide; "use my file C:\\QA\\cases.xlsx" -> /import PATH;
-  "run my imported cases with your fixes" -> /runfile fixed; "explore the menu again"
+  "run my imported cases with your fixes" -> /runfile fixed; "add a Tenant login" ->
+  /login Tenant; "show me the site guide" -> /guide; "explore the menu again"
   -> /explore remap; "start exploring over" -> /explore restart; "run TC-02" ->
   /runcases TC-02; "test login and cart on autopilot" -> /auto login, cart.
   Allowed: /suite, /import, /runfile, /runcases, /runall, /browser, /explore, /workflows,
-  /auto, /export, /findings, /cases, /status, /report, /summary, /approve.
+  /auto, /export, /findings, /cases, /status, /report, /summary, /approve, /guide,
+  /login.
 Nothing runs until the person confirms, so propose freely.
+You are also the site's guide. When asked how to do something, who can do it, or why a
+page is there, answer from "Site guide" below: the steps as a numbered list, the roles
+that can do it, and where it is in the menu. If the guide does not say, say so and offer
+to check the site again.
 Sentinel itself saves test scenarios (TS) and test cases (TC) as Excel or Word files:
 for that, offer /export excel or /export word; never make a task to export.
 
@@ -119,7 +131,10 @@ Steps of the latest run:
 {steps}
 
 What Sentinel knows about the app:
-{knowledge}"""
+{knowledge}
+
+Site guide (what, why, how, whom):
+{guide}"""
 
 EXPLORE_PROMPT = """Map how people use this app: {area}.
 Work module by module through the main navigation (menu, sidebar, top bar):
@@ -161,9 +176,18 @@ The browser keeps the login from earlier runs; log in only if a login form is sh
 SAID_COMMANDS = {
     "suite", "suites", "import", "runfile", "runcases", "runall", "browser", "explore",
     "workflows", "auto", "export", "findings", "cases", "status", "report", "summary",
-    "approve",
+    "approve", "guide", "login",
 }  # fmt: skip
 SAID_NEEDS_YES = {"runcases", "runall", "explore"}
+
+# Commands that do more than look: a site checked on its own is asked its kind first.
+_RUN_COMMANDS = {"run", "qa", "explore", "auto", "runall", "runcases", "runfile", "schedule"}
+_KIND_WORDS = {
+    EnvClass.STAGING: "a test or staging site. I click and type only in runs you start",
+    EnvClass.PRODUCTION: "a live site. I only look, never change anything",
+    EnvClass.LOCAL: "running on your PC. I act freely",
+    EnvClass.UNCLASSIFIED: "not classified",
+}
 
 # "show me the browser" / "hide the browser": answered without the model.
 _BROWSER_SHOW = re.compile(
@@ -228,10 +252,11 @@ about the login.
 Reply with an "answer" JSON object: "text" is one short sentence on why, and "options"
 are the next steps."""
 
-HELP = """Paste a site URL to start testing it, ask anything, or say what to test.
+HELP = """Paste a site URL or drop an app file: I check on my own whether it works.
+Then ask anything, or say what to test.
 Pick a numbered option by typing its number.
 Commands:
-  /login              save a test login for this site (password hidden)
+  /login [ROLE]       save a test login (password hidden); one per role: /login Tenant
   /projects           your projects
   /open NAME          switch to a project
   /demo               start the built-in demo site here
@@ -315,7 +340,10 @@ def command_hints() -> list[tuple[str, str]]:
     return [*hints, *extra]
 
 
-Kind = Literal["answer", "task", "qa", "explore", "recheck", "command", "site", "exit", "error"]
+Kind = Literal[
+    "answer", "task", "qa", "explore", "recheck", "command", "site", "exit", "error",
+    "investigate",
+]  # fmt: skip
 
 ALLOWED_OPTION_COMMANDS = (
     "/run ",
@@ -404,7 +432,7 @@ class ChatOption(BaseModel):
 
 
 class Intent(BaseModel):
-    type: Literal["answer", "task", "qa", "explore", "recheck", "command"]
+    type: Literal["answer", "task", "qa", "explore", "recheck", "command", "investigate"]
     text: str = ""
     command: str = ""
     instruction: str = ""
@@ -480,8 +508,12 @@ class ChatService:
         logins: LoginStore | None = None,
         auto: AutoService | None = None,
         devices: DeviceService | None = None,
+        investigate: InvestigateService | None = None,
+        guide: GuideService | None = None,
     ) -> None:
+        self._guide = guide
         self._devices = devices
+        self._investigate = investigate
         self._projects = ProjectStore(home)
         self._settings = SettingsStore(home)
         self._llm = llm
@@ -558,31 +590,62 @@ class ChatService:
             raise ConfigError("Key settings are not available here.")
         self._providers.set_key(provider, value)
 
-    def save_login(self, project_name: str, username: str, password: str) -> None:
-        """Keep a test-account login for a project in the OS keyring (rule 8)."""
+    def save_login(
+        self, project_name: str, username: str, password: str, role: str = "", pick: str = ""
+    ) -> None:
+        """Keep a test-account login for a project in the OS keyring (rule 8). With a
+        ``role``, it is one of several role logins (ADR-033); ``pick`` is the option to
+        choose in the site's role dropdown, when it differs from the role's name."""
         if self._logins is None:
             raise ConfigError("Saved logins are not available here.")
-        self._projects.get(project_name)
+        profile = self._projects.get(project_name)
         if not username.strip() or not password:
             raise ConfigError("Both a user name and a password are needed.")
-        self._logins.set(project_name, username.strip(), password)
+        role = " ".join(role.split())
+        self._logins.set(project_name, username.strip(), password, role, pick)
+        if role and role not in profile.roles:
+            profile.roles.append(role)
+            self._projects.update(profile)
 
-    def forget_login(self, project_name: str) -> bool:
-        return bool(self._logins and project_name and self._logins.delete(project_name))
+    def forget_login(self, project_name: str, role: str = "") -> bool:
+        if not (self._logins and project_name):
+            return False
+        role = " ".join(role.split())
+        done = self._logins.delete(project_name, role)
+        profile = self._projects.get(project_name)
+        if role and role in profile.roles:
+            profile.roles.remove(role)
+            self._projects.update(profile)
+            done = True
+        return done
+
+    def roles(self, project_name: str) -> list[str]:
+        """Roles with a saved login, in the order they were added."""
+        return self._projects.get(project_name).roles if project_name else []
 
     def login_line(self, project_name: str) -> str:
-        """What the screen says about the saved test login; never the password."""
-        saved = self._logins.get(project_name) if self._logins and project_name else None
-        if saved is None:
+        """What the screen says about the saved test logins; never a password."""
+        if not (self._logins and project_name):
             return "No saved login yet: type /login to save a test account."
-        return f"Saved login: {saved.username} (password saved, hidden). /login to change it."
+        saved = self._logins.get(project_name)
+        lines = [f"{saved.username} (password saved, hidden)"] if saved else []
+        for role in self.roles(project_name):
+            got = self._logins.get(project_name, role)
+            if got is not None:
+                lines.append(f"{role}: {got.username} (password saved, hidden)")
+        if not lines:
+            return "No saved login yet: type /login to save a test account."
+        if len(lines) == 1 and saved:
+            return f"Saved login: {lines[0]}. /login to change it."
+        return "Saved logins: " + "; ".join(lines) + ". /login ROLE to add or change one."
 
     def _has_secret(self, session: ChatSession, text: str) -> bool:
         if _PASSWORD.search(text):
             return True
-        saved = self._logins.get(session.project) if self._logins and session.project else None
-        return bool(saved and saved.password and len(saved.password) >= 4
-                    and saved.password in text)  # fmt: skip
+        if not (self._logins and session.project):
+            return False
+        saved = self._logins.passwords(session.project, self.roles(session.project))
+        return any(len(pw) >= 4 and pw in text for pw in saved)
 
     def _login_status(self, session: ChatSession) -> ChatReply:
         line = self.login_line(session.project)
@@ -597,7 +660,11 @@ class ChatService:
         return ChatReply(kind="answer", text=line, options=options)
 
     def has_login(self, project_name: str) -> bool:
-        return bool(self._logins and project_name and self._logins.get(project_name))
+        if not (self._logins and project_name):
+            return False
+        return bool(self._logins.get(project_name)) or any(
+            self._logins.get(project_name, r) for r in self.roles(project_name)
+        )
 
     def projects(self) -> list[ProjectInfo]:
         out: list[ProjectInfo] = []
@@ -675,7 +742,7 @@ class ChatService:
             elif session.project and not text.startswith("/") and _LOGIN_QUESTION.search(text):
                 reply = self._login_status(session)
             elif url:
-                reply = self._url(session, url.group(1), sink)
+                reply = self._url(session, url.group(1), sink, cancel)
             elif apk:
                 reply = self._apk(session, apk.group("path").strip(), approvals, sink, cancel)
             elif text.startswith("/") and (
@@ -765,6 +832,8 @@ class ChatService:
             )
         if intent.type == "command":
             return self._said_command(session, intent, approvals, sink, grants, cancel)
+        if intent.type == "investigate":
+            return self._check(session, sink, cancel)
         return self._act(session, intent, approvals, sink, grants, cancel)
 
     def _said_command(
@@ -781,10 +850,12 @@ class ChatService:
         command = " ".join(intent.command.strip().split())
         verb = command.split(" ", 1)[0].lstrip("/").lower()
         if verb in ("login", "logout"):
+            typed = command if verb == "login" else "/login"
             return ChatReply(
                 kind="answer",
-                text="Type /login: the password is typed hidden and kept in your keyring.",
-                options=[ChatOption(label="Save the login", command="/login", recommended=True)],
+                text=f"Type {typed}: the password is typed hidden and kept in your keyring."
+                + ("" if " " in typed else " For one role, type /login ROLE (e.g. /login Tenant)."),
+                options=[ChatOption(label="Save the login", command=typed, recommended=True)],
             )
         if not command.startswith("/") or verb not in SAID_COMMANDS:
             return ChatReply(kind="answer", text="I could not tell what to do. Try /help.")
@@ -821,6 +892,9 @@ class ChatService:
         }[intent.type]
         if not what[1].strip():
             return ChatReply(kind="answer", text="I could not tell what to do. Try /help.")
+        if intent.type != "recheck" and not self._kind_known(session.project):
+            verb = {"task": "/run", "qa": "/qa", "explore": "/explore"}[intent.type]
+            return self._kind_question(session, f"{verb} {what[1]}")
         answer = approvals.request(
             ApprovalRequest(
                 action=what[0],
@@ -899,14 +973,111 @@ class ChatService:
             reply.options = [*warning.options, *reply.options][:4]
         return reply
 
-    def _url(self, session: ChatSession, url: str, sink: ProgressSink) -> ChatReply:
+    def _url(
+        self,
+        session: ChatSession,
+        url: str,
+        sink: ProgressSink,
+        cancel: CancellationToken | None = None,
+    ) -> ChatReply:
+        """A pasted URL: Sentinel starts checking whether it works at once, look-only
+        (ADR-032). What kind of site it is is asked only before doing more than look."""
         existing = self.project_for_url(url)
         if existing:
             session.pending_site = ""
             session.project = self._whole_site(existing)
-            return self._suggest(session, sink, f"This is project {existing}.")
-        session.pending_site = url
-        return self._site_question(url)
+            if self._investigate is None:
+                return self._suggest(session, sink, f"This is project {existing}.")
+            return self._check(session, sink, cancel, f"This is project {existing}.")
+        if self._investigate is None:
+            session.pending_site = url
+            return self._site_question(url)
+        name = self.add_site(url, EnvClass.STAGING, confirmed=False)
+        session.project = name
+        session.pending_site = ""
+        return self._check(session, sink, cancel, f"New site: {url} (project {name}).")
+
+    # -- the investigator (ADR-032) ---------------------------------------------------
+    def _check(
+        self,
+        session: ChatSession,
+        sink: ProgressSink,
+        cancel: CancellationToken | None,
+        lead: str = "",
+        app: str = "",
+    ) -> ChatReply:
+        if self._investigate is None:
+            raise ConfigError("Checking on its own is not available here.")
+        if not session.project:
+            raise NotFoundError("Paste the site URL or drop the app first.")
+        inv = self._investigate.run(session.project, sink=sink, cancel=cancel, app=app)
+        return self._investigated(session, inv, lead)
+
+    def _investigated(self, session: ChatSession, inv: Investigation, lead: str) -> ChatReply:
+        options: list[ChatOption] = []
+        if inv.login_wall:
+            options.append(ChatOption(label="Save a test login", command="/login"))
+        if inv.findings:
+            options.append(ChatOption(label="Show the problems in detail", command="/findings"))
+        options.append(
+            ChatOption(label="Test the main flows with test data", command="/qa main user flows")
+        )
+        options.append(
+            ChatOption(
+                label="Carry on checking" if inv.limit else "Check it again",
+                command="/investigate",
+            )
+        )
+        best = 0 if inv.login_wall or inv.findings else len(options) - 2
+        if inv.verdict is Verdict.NOT_CHECKED:
+            best = len(options) - 1
+        options[best].recommended = True
+        text = describe(inv)
+        if not self._kind_known(session.project):
+            kind = "build" if inv.app else "site"
+            text += f"\nI only looked. Before I type test data I'll ask what kind of {kind} it is."
+        return ChatReply(
+            kind="investigate",
+            ran=True,
+            task_id=inv.task_id,
+            report=inv.report,
+            text="\n".join(t for t in (lead, text) if t),
+            options=options[:4],
+        )
+
+    def _kind_known(self, project_name: str) -> bool:
+        if not project_name:
+            return True
+        return all(t.kind_confirmed for t in self._projects.get(project_name).targets)
+
+    def _kind_question(self, session: ChatSession, request: str) -> ChatReply:
+        """Before doing more than look at a site or app checked on its own, ask what kind
+        it is (that sets what Sentinel may do), then offer what was asked."""
+        targets = self._projects.get(session.project).targets
+        target = next(t for t in targets if not t.kind_confirmed)
+        session.pending_request = request
+        if target.url.startswith("android://") and target.apk:
+            session.pending_site = target.apk
+            reply = self._app_question(read_apk(Path(target.apk)))
+        else:
+            session.pending_site = target.url
+            reply = self._site_question(target.url)
+        reply.text = "Before I do more than look, one question.\n" + reply.text
+        return reply
+
+    def _confirm_kind(self, session: ChatSession, name: str, env: EnvClass) -> ChatReply:
+        profile = self._projects.get(name)
+        for t in profile.targets:
+            if not t.kind_confirmed:
+                t.env, t.kind_confirmed = env, True
+        self._projects.update(profile)
+        session.project, session.pending_site = name, ""
+        asked, session.pending_request = session.pending_request, ""
+        options = [ChatOption(label="Test the main flows", command="/qa main user flows")]
+        if asked:
+            options.insert(0, ChatOption(label=f"What you asked: {asked}", command=asked))
+        options[0].recommended = True
+        return ChatReply(kind="command", text=f"Saved: {_KIND_WORDS[env]}.", options=options)
 
     def _site_question(self, url: str) -> ChatReply:
         return ChatReply(
@@ -944,7 +1115,7 @@ class ChatService:
             self._projects.update(profile)
         return profile.name
 
-    def add_site(self, url: str, env: EnvClass) -> str:
+    def add_site(self, url: str, env: EnvClass, *, confirmed: bool = True) -> str:
         """Create a project for a site, named after its host (www.shop.com -> shop).
         The URL is kept only in the local profile (rule 9)."""
         if not _host(url):
@@ -959,7 +1130,16 @@ class ChatService:
             name, n = f"{base}-{n}", n + 1
         self._projects.create(
             ProjectProfile(
-                name=name, targets=[Target(name="default", url=url, env=env, site_wide=True)]
+                name=name,
+                targets=[
+                    Target(
+                        name="default",
+                        url=url,
+                        env=env,
+                        site_wide=True,
+                        kind_confirmed=confirmed,
+                    )
+                ],
             )
         )
         return name
@@ -978,7 +1158,15 @@ class ChatService:
             env = EnvClass(kind.lower())
         except ValueError as exc:
             raise ConfigError("Usage: /site staging|production|local URL") from exc
-        if url.lower().endswith(".apk"):
+        app_file = url.lower().endswith(".apk")
+        known = (
+            self.project_for_app(read_apk(Path(url)).package)
+            if app_file
+            else self.project_for_url(url)
+        )
+        if known and not self._kind_known(known):
+            return self._confirm_kind(session, known, env)
+        if app_file:
             info = read_apk(Path(url))
             name = self.add_app(info, env)
             session.project = name
@@ -989,6 +1177,8 @@ class ChatService:
         name = self.add_site(url, env)
         session.project = name
         session.pending_site = ""
+        if self._investigate is not None and not session.pending_request:
+            return self._check(session, sink, cancel, f"Project {name} is ready.")
         look = self._tasks.run(
             name,
             SCOUT_PROMPT.format(url=url),
@@ -1032,6 +1222,10 @@ class ChatService:
             return self._open_app(
                 session, info, approvals, sink, cancel, f"This is project {existing}."
             )
+        if self._investigate is not None:
+            name = self.add_app(info, EnvClass.STAGING, confirmed=False)
+            session.project, session.pending_site = name, ""
+            return self._open_app(session, info, approvals, sink, cancel, f"New app: {info.name}.")
         session.pending_site = info.path
         return self._app_question(info)
 
@@ -1065,7 +1259,7 @@ class ChatService:
                 return p.name
         return ""
 
-    def add_app(self, info: ApkInfo, env: EnvClass | None) -> str:
+    def add_app(self, info: ApkInfo, env: EnvClass | None, *, confirmed: bool = True) -> str:
         """The project for an app, named after it (My Shop -> my-shop). A known app keeps
         its project and kind of build; only the APK path is updated."""
         url = f"android://{info.package}"
@@ -1075,8 +1269,8 @@ class ChatService:
             for t in profile.targets:
                 if t.url == url:
                     t.apk = info.path
-                    if env is not None:
-                        t.env = env
+                    if env is not None and confirmed:
+                        t.env, t.kind_confirmed = env, True
             self._projects.update(profile)
             return existing
         base = re.sub(r"[^a-z0-9]+", "-", info.name.lower()).strip("-")
@@ -1088,7 +1282,15 @@ class ChatService:
         self._projects.create(
             ProjectProfile(
                 name=name,
-                targets=[Target(name="app", url=url, env=env or EnvClass.STAGING, apk=info.path)],
+                targets=[
+                    Target(
+                        name="app",
+                        url=url,
+                        env=env or EnvClass.STAGING,
+                        apk=info.path,
+                        kind_confirmed=confirmed,
+                    )
+                ],
             )
         )
         return name
@@ -1112,6 +1314,9 @@ class ChatService:
             sink.publish(ProgressEvent(kind="app.step", message=note))
         sink.publish(ProgressEvent(kind="app.step", message=f"Installing and opening {info.name}"))
         self._devices.open_app(Path(info.path), info.package)
+        opened = f"{info.name} is installed and open on {ready.serial}."
+        if self._investigate is not None:
+            return self._check(session, sink, cancel, f"{lead} {opened}", app=info.name)
         look = self._tasks.run(
             session.project,
             APP_SCOUT_PROMPT.format(app=info.name),
@@ -1121,7 +1326,6 @@ class ChatService:
             max_steps=6,
             report=False,
         )
-        opened = f"{info.name} is installed and open on {ready.serial}."
         reply = self._suggest(session, sink, f"{lead} {opened} {look.summary}".strip())
         if not self.has_login(session.project):
             reply.text += "\nIf the app needs a login, save a test account with /login first."
@@ -1699,7 +1903,7 @@ class ChatService:
                 )
             case "demo" if _URL.match(arg):
                 # "/demo URL": test that site, not the built-in demo
-                return self._url(session, arg, sink)
+                return self._url(session, arg, sink, cancel)
             case "demo":
                 url = self.start_demo()
                 session.project = "demo-site"
@@ -1748,7 +1952,19 @@ class ChatService:
                 self.welcome(session).options,
             )
         project = session.project
+        runs = name in _RUN_COMMANDS or (name in ("suite", "suites") and arg.startswith("run"))
+        if runs and not self._kind_known(project):
+            return self._kind_question(session, text)
         match name:
+            case "investigate" | "check":
+                return self._check(session, sink, cancel)
+            case "guide":
+                if self._guide is None:
+                    raise ConfigError("The site guide is not available here.")
+                return done(
+                    f"Site guide (what, why, how, whom): {self._guide.build(project)}",
+                    [ChatOption(label="Check the site again", command="/investigate")],
+                )
             case "login":
                 return done(
                     "Type /login in the terminal: it asks for the user name and a hidden "
@@ -1880,14 +2096,46 @@ class ChatService:
                 return done(f"Unknown command /{name}. Type /help.")
 
     # -- context from records ----------------------------------------------------------
+    def _guide_text(self, project_name: str, limit: int = 6000) -> str:
+        """The site guide in short lines for the model (ADR-033)."""
+        if self._guide is None:
+            return "(none)"
+        g = self._guide.guide(project_name)
+        lines: list[str] = []
+        for e in g.entries:
+            lines.append(f"## {e.module}" + (f" ({e.url})" if e.url else ""))
+            if e.purpose:
+                lines.append(f"Why: {e.purpose}")
+            lines += [f"{i}. {s}" for i, s in enumerate(e.steps, 1)]
+            lines.append("Whom: " + (", ".join(e.roles) or "not known yet"))
+            if e.rules:
+                lines.append("Rules seen: " + "; ".join(e.rules))
+        if g.access:
+            lines.append("Who can open what: " + ", ".join(g.roles))
+            for row in g.access:
+                cells = ", ".join(f"{r} {c}" for r, c in row.cells.items())
+                lines.append(f"- {row.title} ({row.path}): {cells}")
+        text = "\n".join(lines)
+        return (
+            (text[:limit] + "\n(more in the site guide file)")
+            if len(text) > limit
+            else (text or "(nothing learned yet)")
+        )
+
     def context(self, project_name: str) -> str:
+        guide = self._guide_text(project_name)
+        roles = self.roles(project_name)
+
         def build(p: Project) -> str:
             history = HistoryStore(p.db, p.log_dir)
             recent = history.list(1)
             steps = history.steps(recent[0].id)[-15:] if recent else []
             return SYSTEM_PROMPT.format(
                 project=p.profile.name,
-                login="yes (the agent logs in with browser_login)"
+                login=(
+                    "yes (the agent logs in with browser_login)"
+                    + (f"; one per role: {', '.join(roles)}" if roles else "")
+                )
                 if self.has_login(p.profile.name)
                 else "none (the person can add one with /login)",
                 targets="\n".join(f"- {t.name}: {t.url} ({t.env.value})" for t in p.profile.targets)
@@ -1904,6 +2152,7 @@ class ChatService:
                 )
                 or "(none)",
                 knowledge=KnowledgeStore(p.db).prompt_context(),
+                guide=guide,
             )
 
         return self._with(project_name, build)

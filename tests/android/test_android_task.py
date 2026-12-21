@@ -132,3 +132,56 @@ def test_unknown_android_target(android_home: Path) -> None:
     result = tasks.run("notes", "x", approvals=HeadlessApprovalPort(), sink=RecordingProgressSink())
     step = tasks.detail("notes", result.task_id).steps[0]
     assert step.decision == "deny"  # android://unknown is unclassified, so it is refused
+
+
+def test_android_taps_save_locators_and_a_replay_heals(
+    android_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-030: the LOG IN button is found again by its text when its class changes."""
+    from sentinel.workspace.locators import LocatorStore
+    from tests.android import fake_adb
+
+    def tools(project: Project) -> Toolkit:
+        screen = ScreenTracker()
+        knowledge = KnowledgeStore(project.db)
+        adb = AdbClient(adb="adb", run=fake)
+        return Toolkit(
+            [
+                *android_tools(
+                    adb,
+                    project.profile.targets,
+                    knowledge,
+                    screen,
+                    settle=lambda: None,
+                    locators=LocatorStore(project.db),
+                ),
+                finish_tool(),
+            ]
+        )
+
+    llm = FakeLLM(
+        [
+            "1. launch\n2. log in",
+            call("android_launch", app="app"),
+            call("android_tap", element="a4"),
+            call("finish", summary="Tapped.", passed=True),
+        ]
+    )
+    fake = FakeAdb(crash_after_login=False)
+    tasks = TaskService(android_home, llm=lambda _s: llm, tools=tools)
+    run = tasks.run(
+        "notes", "Log in", approvals=HeadlessApprovalPort(), sink=RecordingProgressSink()
+    )
+    tap = next(s for s in tasks.detail("notes", run.task_id).steps if s.tool == "android_tap")
+    assert 'Locators used: {"element":{"role":"Button:LOG IN","text":"LOG IN"}}' in tap.observation
+
+    old = 'text="LOG IN" class="android.widget.Button"'
+    monkeypatch.setattr(
+        fake_adb,
+        "LOGIN_XML",
+        fake_adb.LOGIN_XML.replace(old, old.replace("Button", "MaterialButton")),
+    )
+    healed = tasks.replay(
+        "notes", run.task_id, approvals=HeadlessApprovalPort(), sink=RecordingProgressSink()
+    )
+    assert healed.completed and "1 step(s) healed" in healed.summary, healed.summary

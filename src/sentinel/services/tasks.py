@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
@@ -119,10 +120,16 @@ class TaskService:
         max_steps: int = 20,
         extra_tools: ExtraTools | None = None,
         report: bool = True,
+        role: str = "",
     ) -> TaskResult:
         """Run one task with the agent. ``extra_tools`` adds tools for this task only
-        (the QA workflow uses it for ``save_test_case`` and ``case_result``)."""
+        (the QA workflow uses it for ``save_test_case`` and ``case_result``). ``role``
+        signs in with that role's saved login and session (ADR-033); the task's
+        instruction starts with "[as ROLE]" so a re-check replays as the same role."""
         project = self._projects.open(project_name)
+        project.role = role.strip()
+        if project.role:
+            instruction = f"[as {project.role}] {instruction}"
         self._mask_for(project.profile.name)
         toolkit: Toolkit | None = None
         try:
@@ -196,6 +203,7 @@ class TaskService:
             history = HistoryStore(project.db, project.log_dir, self._redact)
             tee = _Tee(sink, history, self._redact)
             original = history.steps(source_task)
+            project.role = role_of(history.get(source_task).instruction)
             if not original:
                 raise NotFoundError(f"Task {source_task} has no recorded steps to replay.")
             task_id = new_id("task")
@@ -297,3 +305,12 @@ def _classifier(project: Project) -> Callable[[str], EnvClass]:
         return EnvClass.UNCLASSIFIED
 
     return classify
+
+
+_AS_ROLE = re.compile(r"^\[as ([^\]]+)\] ")
+
+
+def role_of(instruction: str) -> str:
+    """The role a task ran as ("" for the site's one login)."""
+    m = _AS_ROLE.match(instruction)
+    return m.group(1) if m else ""

@@ -194,6 +194,7 @@ class AdbClient:
         self._run = run or _subprocess_runner
         self._on_empty = on_empty  # e.g. connect to BlueStacks when nothing is attached
         self._elements: dict[str, UiElement] = {}
+        self.last_package = ""  # the app on the latest screen read
 
     def _exe(self) -> str:
         if self._adb is None:
@@ -278,8 +279,9 @@ class AdbClient:
         elements = parse_ui(self._text("exec-out", "cat", _DUMP_PATH))
         self._elements = {e.id: e for e in elements}
         errors, crashed = self.log_errors()
+        self.last_package = self.foreground()
         return ScreenState(
-            package=self.foreground(), elements=elements, errors=errors, crashed=crashed
+            package=self.last_package, elements=elements, errors=errors, crashed=crashed
         )
 
     def screenshot(self) -> bytes:
@@ -287,6 +289,10 @@ class AdbClient:
         if not data.startswith(b"\x89PNG"):
             raise AdbError("screencap did not return a PNG")
         return data
+
+    def elements(self) -> list[UiElement]:
+        """The elements of the latest screen read, in order."""
+        return list(self._elements.values())
 
     def element(self, element_id: str) -> UiElement:
         try:

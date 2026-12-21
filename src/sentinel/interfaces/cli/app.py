@@ -1498,23 +1498,31 @@ def _ask_line(label: str, *, secret: bool = False) -> str:
     return typer.prompt(label, hide_input=secret)
 
 
-def _login(services: Services, project: str, *, forget: bool) -> None:
-    """Ask for a test login here, so the password never goes through the chat."""
+def _login(services: Services, project: str, *, forget: bool, role: str = "") -> None:
+    """Ask for a test login here, so the password never goes through the chat.
+    ``/login Tenant`` saves the login for that role (ADR-033)."""
     if not project:
         console.print("Paste the site's URL first, then type /login.")
         return
     if forget:
-        done = services.chat.forget_login(project)
+        done = services.chat.forget_login(project, role)
         console.print("Saved login removed." if done else "No saved login for this site.")
         return
+    who = f" as {role}" if role else ""
     console.print(
-        f"[dim]Test account for {project}. It is kept in your OS keyring and only typed "
-        "into the site's login form.[/]"
+        f"[dim]Test account for {project}{who}. It is kept in your OS keyring and only "
+        "typed into the site's login form. For another role, type /login ROLE "
+        "(e.g. /login Tenant).[/]"
     )
     try:
         username = _ask_line("User name (email or mobile number)").strip()
         password = _ask_line("Password (shown as *)", secret=True)
-        services.chat.save_login(project, username, password)
+        pick = ""
+        if role:
+            pick = _ask_line(
+                f"Role to choose in the site's login list (Enter for '{role}')"
+            ).strip()
+        services.chat.save_login(project, username, password, role, pick)
     except (typer.Abort, EOFError, KeyboardInterrupt):
         console.print("\nNot saved.")
         return
@@ -1568,8 +1576,14 @@ def _chat_loop(
             for n in picks:
                 console.print(f"[dim]-> {options[n - 1].label}[/]")
             for command in commands:
-                if command.lower() in ("/login", "/logout"):
-                    _login(services, session.project, forget=command.lower() == "/logout")
+                verb, _, role = command.partition(" ")
+                if verb.lower() in ("/login", "/logout"):
+                    _login(
+                        services,
+                        session.project,
+                        forget=verb.lower() == "/logout",
+                        role=role.strip().strip("\"'"),
+                    )
                     continue
                 if _logs_command(services, command):
                     continue

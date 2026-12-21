@@ -135,6 +135,17 @@ CREATE TABLE IF NOT EXISTS workflows (
     task_id TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS locators (
+    page TEXT NOT NULL,
+    name TEXT NOT NULL,
+    locators TEXT NOT NULL,
+    strength TEXT NOT NULL,
+    uses INTEGER NOT NULL DEFAULT 0,
+    healed TEXT NOT NULL DEFAULT '',
+    last_task TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (page, name)
+);
 CREATE TABLE IF NOT EXISTS nav_items (
     seq INTEGER PRIMARY KEY,
     label TEXT NOT NULL,
@@ -186,6 +197,8 @@ CREATE TABLE IF NOT EXISTS audit (
 ADDED_COLUMNS = [
     ("test_cases", "scenario", "TEXT NOT NULL DEFAULT ''"),
     ("test_cases", "ref", "TEXT NOT NULL DEFAULT ''"),
+    ("workflows", "roles", "TEXT NOT NULL DEFAULT '[]'"),  # ADR-033: whom
+    ("workflows", "rules", "TEXT NOT NULL DEFAULT '[]'"),  # rules and messages seen
 ]
 
 
@@ -212,6 +225,13 @@ class Database:
     def execute(self, sql: str, params: Sequence[Any] = ()) -> None:
         with self._cursor() as cur:
             cur.execute(sql, params)
+
+    def execute_many(self, sql: str, rows: Sequence[Sequence[Any]]) -> None:
+        """One statement for many rows, in one transaction."""
+        if not rows:
+            return
+        with self._cursor() as cur:
+            cur.executemany(sql, rows)
 
     def query(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
         with self._cursor() as cur:

@@ -139,6 +139,36 @@ _TAG_ELEMENTS_JS = r"""
                 el.closest('label');
     return lab && shown(lab, popup) ? lab : null;
   };
+  // Locators (ADR-030): how to find the element again in a later run.
+  const cssPath = (e) => {
+    const parts = [];
+    let c = e;
+    for (let i = 0; i < 6 && c && c.nodeType === 1 && c !== document.body; i++) {
+      if (c.id && !/\d{3,}/.test(c.id)) { parts.unshift('#' + CSS.escape(c.id)); break; }
+      let s = c.tagName.toLowerCase();
+      const p = c.parentElement;
+      if (p) {
+        const same = Array.from(p.children).filter(x => x.tagName === c.tagName);
+        if (same.length > 1) s += ':nth-of-type(' + (same.indexOf(c) + 1) + ')';
+      }
+      parts.unshift(s);
+      c = p;
+    }
+    return parts.join(' > ');
+  };
+  const xPath = (e) => {
+    const parts = [];
+    let c = e;
+    while (c && c.nodeType === 1) {
+      let i = 1;
+      for (let s = c.previousElementSibling; s; s = s.previousElementSibling) {
+        if (s.tagName === c.tagName) i++;
+      }
+      parts.unshift(c.tagName.toLowerCase() + '[' + i + ']');
+      c = c.parentElement;
+    }
+    return '/' + parts.join('/');
+  };
   const add = (el, root, shadow, popup) => {
     if (n - start >= limit || seen.has(el)) return;
     seen.add(el);
@@ -192,7 +222,15 @@ _TAG_ELEMENTS_JS = r"""
       label: label.slice(0, 80), href: el.getAttribute('href') || '',
       hint: (el.id || el.getAttribute('data-test') || el.getAttribute('data-testid') || '')
         .slice(0, 60),
-      options, shadow, popup, stand_in: target !== el
+      options, shadow, popup, stand_in: target !== el,
+      loc: {
+        testid: el.getAttribute('data-testid') || el.getAttribute('data-test') ||
+                el.getAttribute('data-qa') || el.getAttribute('data-cy') || '',
+        id: el.id || '', name: el.getAttribute('name') || '',
+        role: (el.getAttribute('role') || el.tagName.toLowerCase()) + ':' + label.slice(0, 80),
+        text: ownText.trim().replace(/\s+/g, ' ').slice(0, 60),
+        css: shadow ? '' : cssPath(target), xpath: shadow ? '' : xPath(target)
+      }
     });
   };
   // One pass over the page: script-only clickables, and floating panels (fixed or
@@ -265,6 +303,7 @@ class Element(BaseModel):
     hint: str = ""  # the element's id or test id, to tell same-label elements apart
     frame: str = ""  # the embedded frame (iframe) it is in, by its title; "" for the page
     stand_in: bool = False  # a hidden input, reached through the label drawn for it
+    loc: dict[str, str] = Field(default_factory=dict[str, str])  # locators (ADR-030)
 
     def describe(self) -> str:
         kind = f"{self.tag}[{self.type}]" if self.type else self.tag

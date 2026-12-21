@@ -45,6 +45,9 @@ class Target(BaseModel):
     # The whole site (every page on this host), not only paths under ``url``. Sites
     # added in the chat are site-wide: after a login the app moves to other paths.
     site_wide: bool = False
+    # False while the person has not said what kind of site or build it is: Sentinel
+    # only investigates it look-only (ADR-032) and asks before anything more.
+    kind_confirmed: bool = True
 
     def matches(self, url: str) -> bool:
         mine, theirs = urlsplit(self.url), urlsplit(url)
@@ -62,6 +65,9 @@ class ProjectProfile(BaseModel):
     description: str = ""
     targets: list[Target] = Field(default_factory=list[Target])
     allow_cloud_images: bool = False  # ADR-007
+    # Roles with a saved login, in the order they were added (ADR-033). Names only: the
+    # logins themselves are in the keyring.
+    roles: list[str] = Field(default_factory=list[str])
 
     def env_for(self, url: str) -> EnvClass:
         """Environment class of a URL; anything not in a target is unclassified."""
@@ -78,6 +84,7 @@ class Project:
         self.root = root
         self.profile = profile
         self.db = Database(root / "project.db")
+        self.role = ""  # the role this run signs in as ("" = the site's one login)
 
     @property
     def evidence_dir(self) -> Path:

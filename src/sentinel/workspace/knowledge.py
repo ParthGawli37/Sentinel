@@ -38,6 +38,8 @@ class Workflow(BaseModel):
     tabs: list[str] = []
     fields: list[str] = []
     actions: list[str] = []
+    roles: list[str] = []  # whom: roles that use it (ADR-033)
+    rules: list[str] = []  # required fields, limits and messages seen
     task_id: str = ""
     updated_at: str = ""
 
@@ -48,9 +50,11 @@ class Workflow(BaseModel):
         if self.purpose:
             lines.append(f"- Used for: {self.purpose}")
         for title, items in (
+            ("Used by", self.roles),
             ("Tabs and sub-pages", self.tabs),
             ("Fields and filters", self.fields),
             ("Buttons and actions", self.actions),
+            ("Rules seen", self.rules),
         ):
             if items:
                 lines.append(f"- {title}: {', '.join(items)}")
@@ -146,11 +150,15 @@ class KnowledgeStore:
         return [Note.model_validate(r) for r in self._db.query("SELECT * FROM notes ORDER BY seq")]
 
     def save_workflow(self, flow: Workflow) -> Workflow:
-        """Add or replace the workflow of one module (the module name is the key)."""
-        flow = flow.model_copy(update={"updated_at": datetime.now(UTC).isoformat()})
+        """Add or replace the workflow of one module (the module name is the key). The
+        roles that use it add up: a module saved again by another role keeps both."""
+        old = next((f for f in self.workflows() if _key(f.module) == _key(flow.module)), None)
+        roles = list(dict.fromkeys([*(old.roles if old else []), *flow.roles]))
+        flow = flow.model_copy(update={"updated_at": datetime.now(UTC).isoformat(), "roles": roles})
         self._db.execute(
             "INSERT OR REPLACE INTO workflows (module, url, purpose, steps, tabs, fields,"
-            " actions, task_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " actions, task_id, updated_at, roles, rules)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 flow.module.strip(),
                 flow.url,
@@ -161,6 +169,8 @@ class KnowledgeStore:
                 json.dumps(flow.actions),
                 flow.task_id,
                 flow.updated_at,
+                json.dumps(flow.roles),
+                json.dumps(flow.rules),
             ),
         )
         return flow
@@ -168,7 +178,7 @@ class KnowledgeStore:
     def workflows(self) -> list[Workflow]:
         """In navigation-map order when there is a map; others after, oldest first."""
         rows = self._db.query("SELECT * FROM workflows ORDER BY updated_at, module")
-        lists = ("steps", "tabs", "fields", "actions")
+        lists = ("steps", "tabs", "fields", "actions", "roles", "rules")
         flows = [
             Workflow.model_validate({**r, **{k: json.loads(str(r[k])) for k in lists}})
             for r in rows
@@ -279,6 +289,7 @@ class KnowledgeStore:
         self._db.execute("DELETE FROM notes")
         self._db.execute("DELETE FROM workflows")
         self._db.execute("DELETE FROM nav_items")
+        self._db.execute("DELETE FROM locators")  # the locator map (ADR-030)
 
     def prompt_context(self, limit: int = 25) -> str:
         """A compact summary for the model's system prompt."""
