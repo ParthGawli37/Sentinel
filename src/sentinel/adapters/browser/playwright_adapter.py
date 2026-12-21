@@ -12,7 +12,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 from urllib.parse import urlsplit
 
 from playwright.sync_api import (
@@ -223,6 +223,9 @@ _TAG_ELEMENTS_JS = r"""
       hint: (el.id || el.getAttribute('data-test') || el.getAttribute('data-testid') || '')
         .slice(0, 60),
       options, shadow, popup, stand_in: target !== el,
+      disabled: !!(el.disabled || el.getAttribute('aria-disabled') === 'true' ||
+                   (el.hasAttribute('data-disabled') &&
+                    el.getAttribute('data-disabled') !== 'false')),
       loc: {
         testid: el.getAttribute('data-testid') || el.getAttribute('data-test') ||
                 el.getAttribute('data-qa') || el.getAttribute('data-cy') || '',
@@ -304,6 +307,7 @@ class Element(BaseModel):
     frame: str = ""  # the embedded frame (iframe) it is in, by its title; "" for the page
     stand_in: bool = False  # a hidden input, reached through the label drawn for it
     loc: dict[str, str] = Field(default_factory=dict[str, str])  # locators (ADR-030)
+    disabled: bool = False  # greyed out: disabled, aria-disabled or data-disabled
 
     def describe(self) -> str:
         kind = f"{self.tag}[{self.type}]" if self.type else self.tag
@@ -320,6 +324,8 @@ class Element(BaseModel):
             extra += f" (in frame '{self.frame}')"
         if self.popup:
             extra += " (in open popup)"
+        if self.disabled:
+            extra += " (disabled: cannot be used now)"
         return f"{self.id}: {kind} '{self.label}'{extra}"
 
 
@@ -365,6 +371,41 @@ _COUNT_OPENS_JS = """(() => {
   };
 })();"""
 
+
+# Why a click did not go through (ADR-035): disabled, hidden, covered, or the page not
+# taking clicks there; and whether a person clicking at its place would hit it.
+_WHY_BLOCKED_JS = r"""(el) => {
+  const disabled = !!(el.disabled || el.getAttribute('aria-disabled') === 'true' ||
+    (el.hasAttribute('data-disabled') && el.getAttribute('data-disabled') !== 'false') ||
+    el.closest('fieldset[disabled], [aria-disabled="true"]'));
+  const r = el.getBoundingClientRect();
+  const st = window.getComputedStyle(el);
+  const hidden = r.width === 0 || r.height === 0 || st.visibility === 'hidden' ||
+                 parseFloat(st.opacity) === 0;
+  const x = r.left + r.width / 2, y = r.top + r.height / 2;
+  const inView = x >= 0 && y >= 0 && x <= window.innerWidth && y <= window.innerHeight;
+  const top = inView ? document.elementFromPoint(x, y) : null;
+  const hits = !!top && (top === el || el.contains(top));
+  let cover = '';
+  if (top && !hits) {
+    const t = (top.innerText || top.getAttribute('aria-label') || '').trim().slice(0, 40);
+    cover = top.tagName.toLowerCase() + (t ? " '" + t.replace(/\s+/g, ' ') + "'" : '');
+  }
+  const noPointer = st.pointerEvents === 'none';
+  return {disabled, hidden, inView, hits, cover, noPointer, x, y};
+}"""
+
+_FOCUS_POPUP_SEARCH_JS = """() => {
+  const a = document.activeElement;
+  if (a && /^(INPUT|TEXTAREA)$/.test(a.tagName)) return;
+  const layers = document.querySelectorAll('[data-radix-popper-content-wrapper], [role=listbox],' +
+    ' [role=dialog], [cmdk-root], [role=menu], .cdk-overlay-pane, .MuiPopover-root,' +
+    ' .ant-select-dropdown, .select2-dropdown, .ng-dropdown-panel, .el-popper');
+  for (const l of layers) {
+    const box = l.querySelector('input:not([type=hidden]):not([disabled]), [cmdk-input]');
+    if (box) { box.focus(); return; }
+  }
+}"""
 
 _MARK_PARENT_MENUS_JS = """(el) => {
   for (const old of document.querySelectorAll('[data-sentinel-hover]')) {
@@ -1052,12 +1093,21 @@ class BrowserSession:
                 loc.evaluate("e => (e.closest('a,form') || {}).target === '_blank'", timeout=2_000)
             )
         note = ""
+        why = self._why_blocked(loc)
+        if why.get("disabled"):
+            raise ClickBlockedError(
+                f"{element_id} is disabled (greyed out), so it cannot be clicked now. Often "
+                "something else must be chosen or filled in first; if nothing is, record "
+                "that it is disabled and move on."
+            )
         try:
             loc.click(timeout=10_000)
         except PlaywrightError as exc:
             # The click went through and the page moved on (a login, a link): that is
             # success, not an error. Anything else is a real failure.
-            if (
+            if page.url == before and not _navigating(exc) and self._click_at_place(page, loc):
+                note = " (clicked at its place on screen: it kept moving or ignored the first try)"
+            elif (
                 page.url == before
                 and not _navigating(exc)
                 and _covered_by(str(exc))
@@ -1082,9 +1132,7 @@ class BrowserSession:
                     ) from exc
                 if "Timeout" in str(exc):
                     raise ClickBlockedError(
-                        f"{element_id} did not respond to the click within 10 s (covered, "
-                        "disabled or not ready). Call browser_read to see the page now, then "
-                        "try another element; do not click it again the same way."
+                        f"{element_id} could not be clicked: {self._blocked_reason(loc)}"
                     ) from exc
                 raise
         self._settle(page)
@@ -1094,6 +1142,59 @@ class BrowserSession:
             with contextlib.suppress(PlaywrightError):
                 page.wait_for_load_state("load", timeout=5_000)
         return self._state(action=f"clicked {desc}{note}")
+
+    @staticmethod
+    def _why_blocked(loc: Locator) -> dict[str, Any]:
+        try:
+            got = loc.evaluate(_WHY_BLOCKED_JS, timeout=2_000)
+        except PlaywrightError:
+            return {}
+        return cast(dict[str, Any], got) if isinstance(got, dict) else {}
+
+    def _click_at_place(self, page: Page, loc: Locator) -> bool:
+        """The normal click waited for the element to stand still and take clicks, and
+        it did not (an animated list, a popup that blocks the rest of the page). When a
+        person clicking at its place would hit it, click there with the mouse."""
+        why = self._why_blocked(loc)
+        if not why or why.get("disabled") or why.get("hidden") or not why.get("hits"):
+            return False
+        try:
+            page.mouse.click(float(why["x"]), float(why["y"]))
+        except PlaywrightError:
+            return False
+        return True
+
+    def _blocked_reason(self, loc: Locator) -> str:
+        """In words, why the element did not take the click, and what to do."""
+        why = self._why_blocked(loc)
+        if not why:
+            return "it did not respond within 10 s. Call browser_read and pick another element."
+        if why.get("disabled"):
+            return "it is disabled (greyed out). Something must be chosen or filled in first."
+        if why.get("hidden"):
+            return (
+                "it is not visible now (closed, collapsed or still loading). Open what it is "
+                "in first, or call browser_read to see the page now."
+            )
+        if not why.get("inView"):
+            return "it is off the screen. Scroll to it (browser_scroll with this element) first."
+        if why.get("cover"):
+            return (
+                f"{why['cover']} lies on top of it. Close or use that first (its own Close or "
+                "Cancel button, or Escape)."
+            )
+        if why.get("noPointer"):
+            return (
+                "the page does not take clicks there right now, usually because a popup is "
+                "open. Use the popup's items, or press Escape to close it."
+            )
+        return "it did not respond within 10 s. Call browser_read and pick another element."
+
+    @staticmethod
+    def _focus_popup_search(page: Page) -> None:
+        """An open dropdown with a search box (a society picker): put the typing there."""
+        with contextlib.suppress(PlaywrightError):
+            page.evaluate(_FOCUS_POPUP_SEARCH_JS)
 
     def _through_parent_menus(self, element_id: str, loc: Locator) -> bool:
         """A sub-menu item only takes clicks while its parent menu is pointed at (a
@@ -1176,9 +1277,19 @@ class BrowserSession:
             if "not an <input>" not in str(exc) or shown_as:
                 raise
             # A custom dropdown or combobox button: open it and type, as a person would
-            # (many of them search or jump as you type).
-            loc.click(timeout=10_000)
-            self._settle(page)
+            # (many of them search or jump as you type). Already open: just type, since
+            # the open list holds the keyboard and may block clicks on the button.
+            expanded = ""
+            with contextlib.suppress(PlaywrightError):
+                expanded = str(loc.get_attribute("aria-expanded", timeout=2_000) or "")
+            if expanded != "true":
+                try:
+                    loc.click(timeout=5_000)
+                except PlaywrightError:
+                    if not self._click_at_place(page, loc):
+                        raise
+                self._settle(page)
+            self._focus_popup_search(page)
             page.keyboard.type(text, delay=30)
             self._settle(page)
             return self._state(
