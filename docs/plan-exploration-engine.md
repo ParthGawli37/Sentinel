@@ -7,6 +7,15 @@ Inspected: branch `claude/project-thread-vnjal8` (PR #14, which sits on PR #13),
 `2e5ba04`. Inputs: Parth's review of PR #13/#14 and his exploration-engine vision
 (18 Dec), `assessment-guardian-architecture.md`, `plan-stage-a.md`, the blueprint.
 
+**Update 21 Dec:** PR #14 moved to `dc2a768` (ADR-033: role logins, one investigation
+per role, access table, site guide). I re-checked: all eight findings are still present
+there (`_SAFE_ACTIONS` still has `android_key` and `browser_dialogs`; `log_in` still
+starts `signed_in = True`; limits are still `max_steps = pages_each * 3`; `judge()` still
+gets no run status; re-checks still get no token). The R slice will be based on
+`dc2a768`. One addition for R4/R5/R7: the budget must be enforced per role **and** in
+total across roles, and a role that was cut short makes the whole result
+"not finished", never "works".
+
 ---
 
 ## 1. Short answer
