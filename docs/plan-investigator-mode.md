@@ -220,3 +220,51 @@ G1 and G2 together are about one session; G3 and G4 one more.
 - Videos of the workflows (screenshots only).
 - Test cases that need two roles in one flow (e.g. Tenant raises, Manager approves):
   that is plan-test-modes.md, and it reuses these role logins.
+
+---
+
+# Part 3 (draft, 21 Dec 2026): paste "what to test", then guide or automate
+
+Parth: "After pasting a WhatsApp message on what to test, it can guide the user on the
+manual workflow or automate it and do it itself, and it should use locators and record
+them to keep track for the map."
+
+## How it works
+
+1. **Paste the message as it is.** For example: "Hi, please check bill generation for
+   flat A-101 as Society Manager, and that the tenant gets it." Sentinel reads it (no
+   command needed) and turns it into a short test: which site, which role(s), the
+   workflow, the steps and what should happen. It uses the site guide (part 2) to fill
+   in where each step is. It shows this back in plain words with numbers:
+   - **1. Do it for me** (automate): Sentinel runs it as the named role(s), records
+     pass or fail with evidence, and keeps it as a test case (TC) you can run again.
+   - **2. Guide me** (manual): you click in the browser Sentinel opened, and it says the
+     next step after each of yours, or "wrong page, go back". At the end it asks you
+     to confirm the result, and records it like any other test result.
+   - **3. Change the steps first.**
+2. **Unclear message.** If the message does not say enough (which site? which role?),
+   Sentinel asks one short question with numbered choices, never a list of questions.
+3. **Doing it for real needs one yes**, as today (ADR-014): it types test data and
+   saves, so on a site whose kind is not set it asks the kind first. On a live site it
+   stays look-only.
+
+## Locators, recorded into the map
+
+This is Stage A4 (plan-stage-a.md, approved 17 Dec, not built yet), pulled in here:
+
+- For every element Sentinel uses or sees, it saves a locator record: page, element
+  name, best locator (test id, id, name), fallbacks (role + label, text, CSS, XPath)
+  and a strength (strong, medium, weak). Android: resource-id, content-desc, text.
+- The map links each workflow step to its locators, so the guide, "guide me" and runs
+  all point at the same element.
+- Re-runs and re-checks find elements by saved locator. If one stops working, it tries
+  the fallbacks, and a fallback that works is recorded as "healed" and shown in the
+  report (never silent). This is the "fix its own test steps" Parth chose on 18 Dec.
+- The guide and the Excel workbook get a Locators sheet: weak locators are a list the
+  team can give developers to ask for test IDs.
+
+## Order (my recommendation)
+
+- **P1** locator map and self-heal (A4), since everything else stands on it.
+- **P2** paste a message, get the test, "do it for me".
+- **P3** "guide me" (this is G4 from part 2; G3 "show me" comes along with P2).
