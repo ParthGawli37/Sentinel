@@ -57,6 +57,7 @@ from sentinel.services.qa import ImportSummary, QaRunResult, QAService
 from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskResult, TaskService, role_of
+from sentinel.services.words import plain_command
 from sentinel.workspace.knowledge import KnowledgeStore, NavItem, NavStatus, matches
 from sentinel.workspace.logins import LoginStore
 from sentinel.workspace.profiles import Project, ProjectProfile, ProjectStore, Target
@@ -110,7 +111,7 @@ Reply with ONE JSON object and nothing else:
   they say autopilot, hands-off or on its own; never for steps to do now).
   Allowed: /suite, /import, /runfile, /runcases, /runall, /browser, /explore, /workflows,
   /auto, /export, /findings, /cases, /status, /report, /summary, /approve, /guide,
-  /login.
+  /login, /open, /projects, /demo, /verify, /reject, /recheck, /suggest, /models.
 When the person names a role ("as Tenant", "log in as the society manager", "for
 admin"), add "role" with the saved role it means, spelled as in "Saved test login",
 to a "task" or "investigate" object. People write loosely: match the meaning, not the
@@ -128,6 +129,8 @@ You are also the site's guide. When asked how to do something, who can do it, or
 page is there, answer from "Site guide" below: the steps as a numbered list, the roles
 that can do it, and where it is in the menu. If the guide does not say, say so and offer
 to check the site again.
+Never tell the person to type a /command: say it in words ("say: save a login for
+Tenant"). The /commands are only for your JSON.
 Sentinel itself saves test scenarios (TS) and test cases (TC) as Excel or Word files:
 for that, offer /export excel or /export word; never make a task to export.
 
@@ -207,12 +210,15 @@ If it cannot be opened, or it only logs out or leaves the app, call `skip_menu_i
 with the reason instead of `save_workflow`, then `finish`.
 The browser keeps the login from earlier runs; log in only if a login form is shown."""
 
+_UNSURE = 'I could not tell what to do. Say it another way, or ask "what can you do?".'
+
 # /commands the chat model may run for a request in plain words (ADR-013), and those
 # that start work without asking for their own yes (asked once here instead).
 SAID_COMMANDS = {
     "suite", "suites", "import", "runfile", "runcases", "runall", "browser", "explore",
     "workflows", "auto", "export", "findings", "cases", "status", "report", "summary",
-    "approve", "guide", "login", "do", "show", "steps", "guideme",
+    "approve", "guide", "login", "do", "show", "steps", "guideme", "open", "projects",
+    "demo", "verify", "reject", "recheck", "suggest", "models",
 }  # fmt: skip
 SAID_NEEDS_YES = {"runcases", "runall", "explore"}
 
@@ -367,6 +373,27 @@ about the login.
 Reply with an "answer" JSON object: "text" is one short sentence on why, and "options"
 are the next steps."""
 
+HELP_WORDS = """Just tell me in your own words. For example:
+  Start       paste a site URL, or drag an app file (.apk) in: I check on my own whether
+              it works. "open saucedemo", "start the practice site", "what projects do I have"
+  Logins      "save a login for Tenant" (you type the password hidden, it goes to the
+              keyring), "use the same login for Admin as Super Admin", "forget the tenant login"
+  Do things   type the steps in order: "open the site, log in, pick Smoke Society, then
+              search Demo". Or paste a message from a colleague: "pls check bill
+              generation as society manager", then "do it", "show me" or "guide me"
+  Learn       "learn the menu", "explore Bills", "what workflows have you learned",
+              "how do I raise a complaint?", "who can approve bills?"
+  Test        "write test cases for Bills", "run all the cases", "run TC-02 and TC-05",
+              "use my file C:\\QA\\cases.xlsx", "lock these cases as Release 1.4",
+              "test Bills and Complaints on autopilot"
+  Results     "what bugs did you find", "check fd_... again", "fd_... is real",
+              "how did the last run go", "give me the Excel", "make the report"
+  Browser     "show me the browser", "run in the background"
+Pick a numbered option by typing its number: options are only suggestions, what you type
+comes first. Nothing runs until you say yes. Esc stops a run; "bye" leaves."""
+
+# Every /command, kept as a hidden shortcut for people who like them (ADR-037): typing
+# / lists them, but the screen and the help speak in words.
 HELP = """Paste a site URL or drop an app file: I check on my own whether it works.
 Then ask anything, or say what to test.
 Pick a numbered option by typing its number.
@@ -928,7 +955,7 @@ class ChatService:
         """Do it for me / show me: one yes, then run the case as its role; the result is
         kept like every case run (pass or fail with evidence)."""
         if not case_id:
-            raise ConfigError("Which test? For example /do TC-05.")
+            raise ConfigError('Which test? For example "do TC-05".')
         case = self._qa.case(session.project, case_id)
         who = f" as {case.role}" if case.role else ""
         answer = approvals.request(
@@ -964,7 +991,7 @@ class ChatService:
             kind="command",
             text=f"Saved the login{who}: {user}, password {'*' * len(pw)} ({len(pw)} "
             "characters, hidden, in your OS keyring only). It did not go to the model or "
-            "the chat history. Next time, /login asks for the password hidden. "
+            'the chat history. Next time, say "save a login" and I ask for the password hidden. '
             + self.login_line(session.project),
         )
 
@@ -1097,7 +1124,7 @@ class ChatService:
     def login_line(self, project_name: str) -> str:
         """What the screen says about the saved test logins; never a password."""
         if not (self._logins and project_name):
-            return "No saved login yet: type /login to save a test account."
+            return 'No saved login yet: say "save a login" to add a test account.'
         saved = self._logins.get(project_name)
         lines = [f"{saved.username} (password saved, hidden)"] if saved else []
         for role in self.roles(project_name):
@@ -1105,17 +1132,21 @@ class ChatService:
             if got is not None:
                 lines.append(f"{role}: {got.username} (password saved, hidden)")
         if not lines:
-            return "No saved login yet: type /login to save a test account."
+            return 'No saved login yet: say "save a login" to add a test account.'
         if len(lines) == 1 and saved:
             return (
-                f"Saved login: {lines[0]}. /login to change it, or /login ROLE (e.g. "
-                "/login Super Admin) to say which role it is."
+                f'Saved login: {lines[0]}. Say "change the login" to change it, or '
+                '"save a login for Super Admin" to say which role it is.'
             )
-        line = "Saved logins: " + "; ".join(lines) + ". /login ROLE to add or change one."
+        line = (
+            "Saved logins: "
+            + "; ".join(lines)
+            + '. Say "save a login for ROLE" to add or change one.'
+        )
         if saved:  # a login without a role is not used for the per-role checks
             line += (
-                f" The login {saved.username} has no role yet: type /login ROLE to say "
-                "which one it is."
+                f' The login {saved.username} has no role yet: say "save a login for ROLE" '
+                "to say which one it is."
             )
         return line
 
@@ -1170,6 +1201,11 @@ class ChatService:
 
         return self._with(project_name, open_)
 
+    def words(self, text: str) -> str:
+        """The /command a short request in plain words means ("what bugs did you find"
+        -> /findings), or "" (ADR-037)."""
+        return plain_command(text, [p.name for p in self.projects()])
+
     def welcome(self, session: ChatSession) -> ChatReply:
         """The first options shown, before the person types anything."""
         if session.project:
@@ -1204,7 +1240,9 @@ class ChatService:
     ) -> ChatReply:
         text = text.strip()
         if not text:
-            return ChatReply(kind="command", text="Type a question, a request or /help.")
+            return ChatReply(
+                kind="command", text='Type a question or a request, or ask "what can you do?".'
+            )
         if session.project and (got := parse_inline_login(text)) is not None:
             self._save(session, "user", "(a login, saved to the keyring; not kept here)")
             reply = self._inline_login(session, *got)
@@ -1215,6 +1253,8 @@ class ChatService:
         self._save(session, "user", "(message with a password, not saved)" if secret else text)
         grants = list(grants)
         try:
+            if said := self.words(text):  # plain words for one of the jobs (ADR-037)
+                text = said
             url = _URL.match(text)
             apk = None if _SLASH_COMMAND.match(text) else _APK_FILE.search(text)
             if session.pending_site and not url and not apk and not text.startswith("/"):
@@ -1367,7 +1407,7 @@ class ChatService:
             role = self.match_role(session.project, said) or said.strip("\"' ")
             return _login_reply(LoginAsk(role=role, forget=verb == "logout"))
         if not command.startswith("/") or verb not in SAID_COMMANDS:
-            return ChatReply(kind="answer", text="I could not tell what to do. Try /help.")
+            return ChatReply(kind="answer", text=_UNSURE)
         if verb in SAID_NEEDS_YES:
             answer = approvals.request(
                 ApprovalRequest(
@@ -1379,10 +1419,7 @@ class ChatService:
             )
             if answer is not ApprovalDecision.ALLOW:
                 return ChatReply(kind="command", text="OK, not running it.")
-        reply = self._command(session, command, approvals, sink, grants, cancel)
-        if reply.kind in ("command", "answer"):
-            reply.text = f"({command})\n{reply.text}"
-        return reply
+        return self._command(session, command, approvals, sink, grants, cancel)
 
     def _act(
         self,
@@ -1401,7 +1438,7 @@ class ChatService:
             "recheck": ("re-check this finding without the model", intent.finding),
         }[intent.type]
         if not what[1].strip():
-            return ChatReply(kind="answer", text="I could not tell what to do. Try /help.")
+            return ChatReply(kind="answer", text=_UNSURE)
         if intent.type != "recheck" and not self._kind_known(session.project):
             verb = {"task": "/run", "qa": "/qa", "explore": "/explore"}[intent.type]
             return self._kind_question(session, f"{verb} {what[1]}")
@@ -1436,7 +1473,7 @@ class ChatService:
             return ChatReply(kind="error", text=lead + " Paste the site URL first.")
         return ChatReply(
             kind="error",
-            text=lead + " Use /login: you type the password hidden, it goes into the OS "
+            text=lead + ' Say "save a login": you type the password hidden, it goes into the OS '
             "keyring, and I type it into the login form without ever seeing it.",
             options=[ChatOption(label="Save the login safely", command="/login", recommended=True)],
         )
@@ -1472,7 +1509,7 @@ class ChatService:
                 lead += f" Then I'll offer to do what you asked: {session.pending_request}"
             reply.text = lead + "\n" + reply.text
             if secret:
-                later = " Save it with /login once the site is set up.\n\n"
+                later = ' Say "save a login" once the site is set up.\n\n'
                 reply.text = NO_SECRETS_IN_CHAT + later + reply.text
             return reply
         session.pending_site = ""
@@ -1714,7 +1751,7 @@ class ChatService:
                 *reply.options,
             ][:4]
         if not self.has_login(name):
-            reply.text += "\nIf the site needs a login, save a test account with /login first."
+            reply.text += '\nIf the site needs a login, say "save a login" first.'
         return reply
 
     # -- Android apps (ADR-027) --------------------------------------------------------
@@ -1843,7 +1880,7 @@ class ChatService:
         )
         reply = self._suggest(session, sink, f"{lead} {opened} {look.summary}".strip())
         if not self.has_login(session.project):
-            reply.text += "\nIf the app needs a login, save a test account with /login first."
+            reply.text += '\nIf the app needs a login, say "save a login" first.'
         return reply
 
     def _suggest(self, session: ChatSession, sink: ProgressSink, lead: str = "") -> ChatReply:
@@ -2383,8 +2420,8 @@ class ChatService:
         lines = [
             "Give me your test case file (Excel .xlsx, CSV or Word .docx) in one of these ways:",
             "  - drag the file into this window and press Enter (that pastes its path)",
-            "  - type /import and the path, e.g. /import C:\\QA\\login cases.xlsx",
-            f"  - put it in {inbox} (or Downloads) and type /import again",
+            "  - type its path, e.g. C:\\QA\\login cases.xlsx",
+            f'  - put it in {inbox} (or Downloads) and say "import my cases"',
         ]
         options = [
             ChatOption(label=f"{f.name} ({f.parent.name})", command=f"/import {f}")
@@ -2498,7 +2535,9 @@ class ChatService:
             case "exit" | "quit" | "q":
                 return ChatReply(kind="exit", text="Bye.")
             case "help" | "?":
-                return done(HELP)
+                if arg.lower() in ("commands", "all", "/"):
+                    return done(HELP)
+                return done(HELP_WORDS, [] if session.project else self.welcome(session).options)
             case "projects":
                 rows = [f"- {p.name}: {p.url} ({p.env})" for p in self.projects()]
                 return done("\n".join(rows) or "No projects yet. Paste a site URL.")
@@ -2561,7 +2600,7 @@ class ChatService:
             )
         if not session.project:
             return done(
-                "Pick a project first: paste a site URL, or use /open NAME.",
+                'Pick a project first: paste a site URL, or say "open NAME".',
                 self.welcome(session).options,
             )
         project = session.project
@@ -2598,7 +2637,7 @@ class ChatService:
                     saved = ", ".join(self.roles(project)) or "none yet"
                     return done(
                         f"No saved login for the role '{arg.strip()}'. Saved roles: {saved}. "
-                        f"Type /login {arg.strip()} to add it.",
+                        f"Say \"save a login for {arg.strip()}\" to add it.",
                         [ChatOption(label=f"Save a {arg.strip()} login",
                                     command=f"/login {arg.strip()}", recommended=True)],
                     )  # fmt: skip
@@ -2612,7 +2651,7 @@ class ChatService:
                 )
             case "login":
                 return done(
-                    "Type /login in the terminal: it asks for the user name and a hidden "
+                    'Say "save a login": the terminal asks for the user name and a hidden '
                     "password and saves them in the OS keyring."
                 )
             case "suggest":
@@ -2622,7 +2661,10 @@ class ChatService:
             case "findings":
                 return done(self._with(project, _findings) or "No findings yet.")
             case "cases":
-                return done(self._with(project, _case_steps) or "No test cases yet. Try /qa AREA.")
+                return done(
+                    self._with(project, _case_steps)
+                    or 'No test cases yet. Say "write test cases for AREA".'
+                )
             case "verify" | "reject":
                 status = Verification.VERIFIED if name == "verify" else Verification.REJECTED
                 f = self._findings.set_status(
@@ -2729,7 +2771,7 @@ class ChatService:
             case "workflows":
                 flows = self._with(project, lambda p: KnowledgeStore(p.db).workflows())
                 if not flows:
-                    return done("No workflows yet. Try /explore.")
+                    return done('No workflows yet. Say "learn the menu".')
                 nav = self._with(project, lambda p: KnowledgeStore(p.db).navigation_lines())
                 head = ["Navigation map, in the app's order:", *nav, ""] if nav else []
                 return done("\n".join(head) + "\n\n".join(f.markdown() for f in flows))
@@ -2738,7 +2780,7 @@ class ChatService:
             case "auto":
                 return self._run_auto(session, need("FEATURES"), approvals, sink, grants, cancel)
             case _:
-                return done(f"Unknown command /{name}. Type /help.")
+                return done(f"I don't know /{name}. Just say what you want in words.")
 
     # -- context from records ----------------------------------------------------------
     def _guide_text(self, project_name: str, limit: int = 6000) -> str:
@@ -2938,7 +2980,7 @@ def _import_reply(got: ImportSummary, review: CaseReview) -> ChatReply:
     lines += review.lines()
     if review.fixes or review.additions:
         return ChatReply(kind="command", text="\n".join(lines), options=_run_choices())
-    lines.append("No rewrites suggested; fix the file and /import it again, or run it as is.")
+    lines.append("No rewrites suggested; fix the file and give it to me again, or run it as is.")
     options = [
         ChatOption(label="Run exactly as written (one yes)", command="/runfile asis",
                    recommended=True),

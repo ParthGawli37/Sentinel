@@ -1193,10 +1193,10 @@ FACE = r"""
 EYE = "▄▄▄▄"
 
 GUIDE = (
-    "[bold]Paste a site URL[/], type a [cyan]number[/] to pick "
-    "([yellow]★[/] = recommended), use a [cyan]/skill[/] below, or just type in plain words.\n"
-    "[cyan]/help[/] every command · [cyan]/exit[/] leave · "
-    "Nothing runs until you pick it or say yes. Esc stops a run (Ctrl+C quits)."
+    "[bold]Paste a site URL[/] or just tell me in your own words what to do. "
+    "A [cyan]number[/] picks a suggestion ([yellow]★[/] = my pick).\n"
+    'Not sure? Ask "what can you do?" · Nothing runs until you say yes · '
+    'Esc stops a run · "bye" leaves.'
 )
 
 
@@ -1338,7 +1338,7 @@ def _logs_command(services: Services, text: str) -> bool:
         console.print(
             "Each step now also shows the technical view (tool, arguments, evidence IDs)."
             if on
-            else "Back to plain words only. The technical view is still in /logs and reports."
+            else "Back to plain words only. The technical view is still in the log and reports."
         )
         return True
     if not words or words[0] not in ("/logs", "/log", "/debug"):
@@ -1371,7 +1371,9 @@ def _offer_unfinished(services: Services) -> str:
             choice = 1 if _pick(2, "  Pick", default=1) == 1 else 3
         if choice == 3:
             services.resume.leave(item.project, item.job_id)
-            console.print("[dim]Left as it is. /auto resume still continues it later.[/]")
+            console.print(
+                '[dim]Left as it is. Say "continue the autopilot run" to pick it up later.[/]'
+            )
             continue
         _continue(services, item)
         opened = item.project
@@ -1402,10 +1404,9 @@ def _home_screen(services: Services) -> None:
         f"[dim]v{__version__} · QA agent for web and Android · everything stays on this PC[/]\n"
         f"  models  actor {actor}  ·  planner {planner}  ·  backup {backup}\n"
         f"  keys    {keys}\n"
-        f"  browser {browser}  ·  /browser show or /browser hide to switch"
+        f'  browser {browser}  ·  say "show me the browser" or "run in the background"'
     )
     console.print(Panel(GUIDE, expand=False, border_style="green"))
-    console.print(_skills_panel())
     if sys.stdin.isatty():  # a person at the keyboard: rank new models while they type
         todo = services.providers.test_in_background()
         if todo:
@@ -1528,7 +1529,7 @@ def _login(services: Services, project: str, *, forget: bool, role: str = "") ->
     """Ask for a test login here, so the password never goes through the chat.
     ``/login Tenant`` saves the login for that role (ADR-033)."""
     if not project:
-        console.print("Paste the site's URL first, then type /login.")
+        console.print('Paste the site\'s URL first, then say "save a login".')
         return
     if forget:
         done = services.chat.forget_login(project, role)
@@ -1537,8 +1538,8 @@ def _login(services: Services, project: str, *, forget: bool, role: str = "") ->
     who = f" as {role}" if role else ""
     console.print(
         f"[dim]Test account for {project}{who}. It is kept in your OS keyring and only "
-        "typed into the site's login form. For another role, type /login ROLE "
-        "(e.g. /login Tenant).[/]"
+        "typed into the site's login form. For another role, say \"save a login for "
+        'Tenant".[/]'
     )
     old = services.chat.unnamed_login(project) if role else ""
     if old and not any(r.lower() == role.lower() for r in services.chat.roles(project)):
@@ -1595,7 +1596,6 @@ def _chat_loop(
         raise _fail(exc) from exc
     if not start:
         console.print(Panel(GUIDE, title=f"Sentinel chat · {session.project}", expand=False))
-        console.print(_skills_panel())
     for m in session.history[-6:]:
         who = "[bold cyan]you[/]" if m.role == "user" else "[bold green]sentinel[/]"
         console.print(f"[dim]{who}: {m.text[:200]}[/]")
@@ -1603,8 +1603,6 @@ def _chat_loop(
     sink = ConsoleProgressSink(console)
     options = _show_reply(services.chat.welcome(session))
     typing = _prompt_session()
-    if typing is not None:
-        console.print("[dim]Tip: type / to see the skills, /a for those starting with a.[/]")
     try:
         while True:
             where = f" ({session.project})" if session.project else ""
@@ -1619,7 +1617,11 @@ def _chat_loop(
             if not text:
                 continue
             picks = _picks(text, len(options))
-            commands = [options[n - 1].command for n in picks] if picks else [text]
+            commands = (
+                [options[n - 1].command for n in picks]
+                if picks
+                else [services.chat.words(text) or text]  # plain words (ADR-037)
+            )
             for n in picks:
                 console.print(f"[dim]-> {options[n - 1].label}[/]")
             for command in commands:
@@ -1644,7 +1646,7 @@ def _chat_loop(
                 except typer.Exit:  # the error is printed; the chat goes on
                     console.print(
                         "[yellow]That stopped early. You are still in the chat: "
-                        "/auto resume continues an autonomous run.[/]"
+                        'say "continue the autopilot run" to pick a hands-off run up again.[/]'
                     )
                     break
                 if reply.kind == "exit":

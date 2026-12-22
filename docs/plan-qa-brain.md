@@ -1,6 +1,6 @@
 # Plan: Sentinel as a QA brain, plain words only
 
-Status: draft, waiting for Parth's OK (22 Dec 2026).
+Status: B1 built (ADR-037, 22 Dec 2026); B2 and B3 wait for Parth's review of B1.
 
 ## What Parth asked
 

@@ -399,7 +399,7 @@ class QAService:
         file = file or self.imported_file(project_name)
         review = self.saved_review(project_name, file)
         if review is None:
-            raise NotFoundError("No review for that file yet. Use /import first.")
+            raise NotFoundError("No review for that file yet. Give me the file first (drag it in).")
 
         def apply(p: Project) -> list[TestCase]:
             store = CaseStore(p.db)
@@ -431,7 +431,7 @@ class QAService:
 
     def _file_cases(self, project_name: str, file: str) -> list[TestCase]:
         if not file:
-            raise NotFoundError("No imported cases yet. Use /import with your file first.")
+            raise NotFoundError("No imported cases yet. Give me your file first (drag it in).")
         return [c for c in self.cases(project_name, CaseStatus.APPROVED) if _from_file(c, file)]
 
     def imported_file(self, project_name: str) -> str:
@@ -457,10 +457,12 @@ class QAService:
         file = str(Path(str(path).strip().strip('"').strip("'"))) if str(path).strip() else ""
         file = file or self.imported_file(project_name)
         if not file:
-            raise NotFoundError("No imported cases yet. Use /import with your file first.")
+            raise NotFoundError("No imported cases yet. Give me your file first (drag it in).")
         cases = self._file_cases(project_name, file)
         if not cases:
-            raise NotFoundError(f"No approved cases from {file}. Import it with /import.")
+            raise NotFoundError(
+                f"No approved cases from {file}. Give me the file again (drag it in)."
+            )
         run = self.run(
             project_name,
             approvals=approvals,

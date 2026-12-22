@@ -102,7 +102,7 @@ class AutoService:
     ) -> AutoJob:
         names = split_features(features) if isinstance(features, str) else features
         if not names:
-            raise ConfigError("Name what to test, e.g. /auto login, PIM, leave")
+            raise ConfigError('Name what to test, e.g. "test login, PIM and leave on autopilot"')
         job = self._with(project_name, lambda p: AutoJobStore(p.db).create(names, every_minutes))
         return self._drive(project_name, job, sink, cancel or CancellationToken(), grants or [])
 
@@ -116,7 +116,9 @@ class AutoService:
     ) -> AutoJob:
         job = self._with(project_name, lambda p: AutoJobStore(p.db).latest(unfinished=True))
         if job is None:
-            raise NotFoundError("No stopped autonomous job to resume. Start one with /auto.")
+            raise NotFoundError(
+                'No stopped autopilot run to continue. Start one with "test X on autopilot".'
+            )
         job.status, job.reason = JobStatus.RUNNING, ""
         for stage in job.stages:
             if stage.status is StageStatus.BLOCKED:  # a fresh set of tries

@@ -1,0 +1,136 @@
+"""Plain words for Sentinel's own jobs (plan-qa-brain B1, ADR-037).
+
+Nobody has to remember a /command: a short request in words is matched here, without
+the model, to the job it means. What is not matched here goes to the model, which can
+still pick a job (the "command" intent). The /commands stay as hidden shortcuts.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+
+_ID = r"(?:fd|task)_[0-9a-f]{6,}"
+_CASES = r"TC-\d+(?:\s*(?:,|and|&|\s)\s*TC-\d+)*"
+
+
+def _one(pattern: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"^\s*(?:please\s+|pls\s+|can\s+you\s+|could\s+you\s+)?{pattern}[\s.!]*$", re.I
+    )
+
+
+# (pattern, command). A command may use the groups of its pattern: {id}, {cases}.
+_ROUTES: list[tuple[re.Pattern[str], str]] = [
+    (
+        _one(r"(?:help|what\s+can\s+you\s+do\??|how\s+do\s+i\s+use\s+(?:you|this|sentinel)\??)"),
+        "/help",
+    ),
+    (_one(r"(?:bye|goodbye|exit|quit|close\s+sentinel|i'?m\s+done)"), "/exit"),
+    (
+        _one(
+            r"(?:what|which|list|show)(?:\s+me)?\s+(?:are\s+)?(?:my\s+|the\s+)?projects"
+            r"(?:\s+do\s+i\s+have)?\??"
+        ),
+        "/projects",
+    ),
+    (_one(r"(?:start|open)\s+the\s+(?:practice|demo|built-?in)\s+site"), "/demo"),
+    (
+        _one(
+            r"(?:what\s+ran\s+(?:lately|recently|today)|(?:show\s+)?(?:the\s+)?recent\s+runs|"
+            r"how\s+did\s+the\s+last\s+run\s+go|last\s+runs?|status)\??"
+        ),
+        "/status",
+    ),
+    (
+        _one(rf"(?P<id>{_ID})\s+is\s+(?:real|a\s+(?:real\s+)?bug|confirmed|right|correct)"),
+        "/verify {id}",
+    ),
+    (
+        _one(rf"(?P<id>{_ID})\s+is\s+(?:not\s+a\s+bug|not\s+real|wrong|a\s+false\s+alarm|fine)"),
+        "/reject {id}",
+    ),
+    (_one(rf"(?:re-?check|check|test|try)\s+(?P<id>{_ID})(?:\s+again)?"), "/recheck {id}"),
+    (
+        _one(
+            r"(?:what|which|show|list)(?:\s+me)?\s+(?:the\s+)?(?:bugs|findings|defects|issues)"
+            r"(?:\s+(?:did\s+you\s+find|have\s+you\s+found|found|are\s+open))?\??"
+        ),
+        "/findings",
+    ),
+    (
+        _one(r"(?:make|build|create|give\s+me|show\s+me)\s+(?:the\s+|a\s+)?(?:run\s+)?report"),
+        "/report",
+    ),
+    (
+        _one(
+            r"(?:make|build|give\s+me|show\s+me|open)?\s*(?:the\s+)?(?:project\s+)?summary"
+            r"(?:\s+page)?"
+        ),
+        "/summary",
+    ),
+    (_one(r"(?:show|list|what\s+are)(?:\s+me)?\s+(?:the\s+|my\s+)?(?:test\s+)?cases\??"), "/cases"),
+    (
+        _one(
+            r"approve\s+(?:them(?:\s+all)?|all|everything|all\s+(?:the\s+)?(?:test\s+)?cases|the\s+cases)"
+        ),
+        "/approve all",
+    ),
+    (_one(rf"approve\s+(?P<cases>{_CASES})"), "/approve {cases}"),
+    (_one(r"run\s+(?:all\s+(?:the\s+)?(?:test\s+)?cases|everything|all\s+of\s+them)"), "/runall"),
+    (_one(rf"(?:run|re-?run)\s+(?P<cases>{_CASES})"), "/runcases {cases}"),
+    (
+        _one(
+            r"(?:what|which)\s+(?:workflows\s+)?(?:have\s+you|did\s+you)\s+(?:learn(?:ed|t)?|"
+            r"write\s+down|written(?:\s+down)?)\??|(?:show\s+)?(?:me\s+)?(?:the\s+)?workflows"
+        ),
+        "/workflows",
+    ),
+    (
+        _one(r"what\s+(?:should\s+i|to|do\s+i)\s+test\s+(?:next|now)\??|(?:any\s+)?suggestions\??"),
+        "/suggest",
+    ),
+    (
+        _one(
+            r"(?:which|what)\s+models\s+(?:are\s+you\s+using|do\s+you\s+use)\??|"
+            r"(?:show\s+)?(?:the\s+)?models"
+        ),
+        "/models",
+    ),
+    (_one(r"(?:turn\s+on|start)\s+(?:the\s+)?(?:detailed|debug)\s+logs?(?:ging)?"), "/debug on"),
+    (_one(r"(?:turn\s+off|stop)\s+(?:the\s+)?(?:detailed|debug)\s+logs?(?:ging)?"), "/debug off"),
+    (_one(r"(?:show|open)\s+(?:me\s+)?(?:the\s+|your\s+)?logs?(?:\s+folder)?"), "/logs"),
+    (_one(r"(?:show|turn\s+on)\s+(?:the\s+)?technical\s+(?:details|view)"), "/details on"),
+    (_one(r"(?:hide|turn\s+off)\s+(?:the\s+)?technical\s+(?:details|view)"), "/details off"),
+    (
+        _one(
+            r"(?:continue|resume|go\s+on|carry\s+on)\s+(?:the\s+)?(?:autopilot|autonomous|"
+            r"hands-?off)(?:\s+run)?"
+        ),
+        "/auto resume",
+    ),
+]
+
+_OPEN = re.compile(
+    r"^\s*(?:open|switch\s+to|go\s+to|use)\s+(?:the\s+)?(?:project\s+)?(?P<name>[\w.\- ]+?)"
+    r"(?:\s+project)?[\s.!]*$",
+    re.IGNORECASE,
+)
+
+
+def plain_command(text: str, projects: Iterable[str] = ()) -> str:
+    """The /command a short request in words means, or "" when it means none.
+    ``projects``: the saved project names, for "open saucedemo"."""
+    text = text.strip()
+    if not text or text.startswith("/") or len(text) > 120:
+        return ""
+    for pattern, command in _ROUTES:
+        if m := pattern.match(text):
+            groups = {k: " ".join(re.split(r"\s*(?:,|and|&)\s*|\s+", v)) for k, v in
+                      m.groupdict().items() if v}  # fmt: skip
+            return command.format(**groups)
+    if (m := _OPEN.match(text)) and (name := m.group("name").strip().lower()):
+        for project in projects:
+            if project.lower() == name:
+                return f"/open {project}"
+    return ""

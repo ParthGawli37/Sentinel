@@ -212,7 +212,7 @@ def test_login_saved_before_roles_is_kept_as_a_role(tmp_path: Path) -> None:
     chat.save_login("shop", "root@shop.test", "root-pass-1")
     keys.set("cookies:shop", '[{"name": "sid"}]')
     assert chat.unnamed_login("shop") == "root@shop.test"
-    assert "/login ROLE (e.g. /login Super Admin)" in chat.login_line("shop")
+    assert "save a login for Super Admin" in chat.login_line("shop")
     assert chat.name_login("shop", " Super  Admin ", pick="Super Admin")
     assert chat.roles("shop") == ["Super Admin"] and chat.unnamed_login("shop") == ""
     moved = LoginStore(keys).get("shop", "Super Admin")
