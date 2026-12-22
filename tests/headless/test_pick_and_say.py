@@ -146,3 +146,20 @@ def test_a_declined_first_step_stops_the_rest() -> None:
     assert not ChatReply(kind="task", text="OK, not running it. Tell me what to change.").went_on
     assert not ChatReply(kind="error", text="The model is not reachable").went_on
     assert ChatReply(kind="qa", text="1 of 1 passed").went_on
+
+
+def test_a_role_added_to_a_site_check_is_kept(tmp_path: Path) -> None:
+    _shop(tmp_path)
+    llm = FakeLLM(['{"type": "investigate", "why": "picked"}'])
+    chat = _build(tmp_path, llm, MemoryKeyStore(), [])
+    for role in ("Admin", "Tenant"):
+        chat.save_login("shop", f"{role}@shop.test", "fake-pass-1", role)
+    asked: list[str] = []
+
+    def check(*_args: object, role: str = "", **_kwargs: object) -> ChatReply:
+        asked.append(role)
+        return ChatReply(kind="investigate", text="Works.")
+
+    chat._check = check  # type: ignore[method-assign]
+    _turn(chat, ChatOption(label="Check if the site works", command="/investigate"), "as tenant")
+    assert asked == ["Tenant"]

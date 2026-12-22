@@ -1361,7 +1361,7 @@ class ChatService:
         if intent.command and intent.command.strip() in {o.command.strip() for o in picked}:
             # The model only repeated the option: keep what the person added.
             intent = Intent(type="task", instruction=f"{meant}\n\nThe person added: {said}")
-        if intent.type == "task" and not intent.role:
+        if intent.type in ("task", "investigate") and not intent.role:
             intent.role = self._role_in(session.project, said)
         return self._follow(session, intent, said, approvals, sink, grants, cancel)
 
