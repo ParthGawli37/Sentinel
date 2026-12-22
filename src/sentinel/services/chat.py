@@ -78,6 +78,8 @@ Reply with ONE JSON object and nothing else:
 - {{"type": "answer", "text": "...", "options": [...]}} to answer or explain.
 - {{"type": "task", "instruction": "...", "why": "..."}} when the person describes
   something to test or check in the app. Write a complete, step-by-step instruction.
+  When they tell you what to do in order ("open the site, log in, pick X, then search
+  Y"), the instruction is exactly those steps, in their order, and nothing more.
 - {{"type": "qa", "area": "...", "why": "..."}} when they ask for test cases or a full
   QA pass of an area.
 - {{"type": "explore", "area": "...", "why": "..."}} when they ask to explore the app,
@@ -104,7 +106,8 @@ Reply with ONE JSON object and nothing else:
   "run my imported cases with your fixes" -> /runfile fixed; "add a Tenant login" ->
   /login Tenant; "show me the site guide" -> /guide; "explore the menu again"
   -> /explore remap; "start exploring over" -> /explore restart; "run TC-02" ->
-  /runcases TC-02; "test login and cart on autopilot" -> /auto login, cart.
+  /runcases TC-02; "test login and cart on autopilot" -> /auto login, cart (only when
+  they say autopilot, hands-off or on its own; never for steps to do now).
   Allowed: /suite, /import, /runfile, /runcases, /runall, /browser, /explore, /workflows,
   /auto, /export, /findings, /cases, /status, /report, /summary, /approve, /guide,
   /login.
@@ -118,6 +121,8 @@ latest result, findings not re-checked, roles or modules not checked yet. Never 
 an option from "Options shown lately" again unless a retry is clearly the best move.
 The person may also write a /command inside a sentence ("check it as Tenant and then
 /export excel"): treat it as part of what they ask.
+What the person types comes first: do what they asked, in their words and order, never
+an option you offered earlier instead. Options are only suggestions for a next step.
 Nothing runs until the person confirms, so propose freely.
 You are also the site's guide. When asked how to do something, who can do it, or why a
 page is there, answer from "Site guide" below: the steps as a numbered list, the roles
@@ -529,6 +534,65 @@ _APK_FILE = re.compile(
 _SLASH_COMMAND = re.compile(r"^/[A-Za-z-]+(?:\s|$)")  # "/import X", not "/home/me/x.csv"
 _EVERY = re.compile(r"\s*--every[ =]?(\d+)\b", re.IGNORECASE)
 _JSON = re.compile(r"\{.*\}", re.DOTALL)
+
+# Steps typed in order ("open the site, login, select Smoke Society, then search ...") are
+# done now, in that order, as one task: never turned into /auto, a QA pass or an
+# exploration (ADR-036).
+_STEP_VERB = (
+    r"(?:open|go\s+to|goto|navigate\s+to|visit|log\s*-?\s*in|sign\s*-?\s*in|log\s*-?\s*out|"
+    r"logout|sign\s*-?\s*out|click(?:\s+on)?|tap(?:\s+on)?|press|hit|select|pick|choose|"
+    r"switch\s+to|search(?:\s+for)?|find|type|enter|fill(?:\s+in)?|upload|scroll|add|"
+    r"remove|submit|save|close|check|verify|confirm|wait)"
+)
+_STEP_START = re.compile(rf"^{_STEP_VERB}(?:\b|$)", re.IGNORECASE)
+_FIRST_STEP = re.compile(
+    rf"^(?!check\b|verify\b|confirm\b|wait\b|save\b|add\b|remove\b|find\b){_STEP_VERB}\b",
+    re.IGNORECASE,
+)
+_STEP_BREAK = re.compile(
+    rf"\s*(?:[,;\n]+|\.\s+|\bafter\s+that\b|\band\s+then\b|\bthen\b|\bnext\b|"
+    rf"\band\b(?=\s+(?:then\s+)?{_STEP_VERB}\b))\s*",
+    re.IGNORECASE,
+)
+_STEP_FILLER = re.compile(
+    r"^(?:(?:and|then|the|now|also|please|pls|plz|kindly|can\s+you|could\s+you|just|"
+    r"first|after\s+that|next)\b[\s,]*)+",
+    re.IGNORECASE,
+)
+_HANDS_OFF = re.compile(
+    r"/auto\b|\bauto\s*pilot|\bautopilot|\bhands[- ]?off\b|\bon\s+its\s+own\b"
+    r"|\bautonomous",
+    re.IGNORECASE,
+)
+_LOGIN_STEP = re.compile(r"^(?:log\s*-?\s*in|login|sign\s*-?\s*in)\b(?P<rest>.*)$", re.I)
+_OPEN_STEP = re.compile(r"^(?:open|go\s+to|goto|navigate\s+to|visit)\b\s*(?P<what>.*)$", re.I)
+_AS_ROLE = re.compile(
+    r"\bas\s+(?:an?\s+|the\s+)?(?P<role>[a-z][\w ]{1,30}?)\s*(?:$|[,.;]|\band\b|"
+    r"\bthen\b)",
+    re.IGNORECASE,
+)
+
+
+def ordered_steps(text: str) -> list[str]:
+    """The steps of a message that tells Sentinel what to do, in order: two or more
+    clauses that start with an action ("open", "login", "select", "search" ...), the
+    first one an action that does something. Empty when it is anything else."""
+    if text.startswith("/") or "?" in text or _HANDS_OFF.search(text):
+        return []
+    steps: list[str] = []
+    for part in _STEP_BREAK.split(text):
+        clause = _STEP_FILLER.sub("", part.strip(" .")).strip(" .")
+        if not clause:
+            continue
+        if _STEP_START.match(clause) or not steps:
+            steps.append(clause)
+        else:
+            steps[-1] += f", {clause}"
+    if len(steps) < 2 or not _FIRST_STEP.match(steps[0]):
+        return []
+    return steps
+
+
 _LOCAL_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "::1")  # noqa: S104 - a name, not a bind
 
 
@@ -1184,6 +1248,8 @@ class ChatService:
                 # runs only after the person picks how.
                 path = file.group("path").strip()
                 reply = self._command(session, f"/import {path}", approvals, sink, grants, cancel)
+            elif steps := ordered_steps(text):
+                reply = self._do_steps(session, text, steps, approvals, sink, grants, cancel)
             elif not session.project:
                 reply = ChatReply(
                     kind="command",
@@ -1265,6 +1331,14 @@ class ChatService:
             return ChatReply(
                 kind="answer", text=intent.text or "(no answer)", options=intent.options
             )
+        if (
+            intent.type == "command"
+            and intent.command.strip().lower().startswith("/auto")
+            and not _HANDS_OFF.search(text)
+        ):
+            # Hands-off runs only when the person asks for one; otherwise do what was
+            # asked, now, as one task (ADR-036).
+            intent = Intent(type="task", instruction=text, why=intent.why, role=intent.role)
         if intent.type == "command":
             return self._said_command(session, intent, approvals, sink, grants, cancel)
         said_role = intent.role
@@ -1832,6 +1906,97 @@ class ChatService:
             self._demo_server = None
 
     # -- actions -------------------------------------------------------------------
+    def _site_named(self, session: ChatSession, what: str) -> str:
+        """The project an "open ..." step means: "3" (the third site in the list shown
+        before a project is open), a project name, or a word of its address
+        ("tickboxes" for tickbox-staging.web.app). Empty when none or several fit."""
+        sites = [p for p in self.projects() if p.name != "demo-site"]
+        number = re.match(r"^(?:no\.?\s*|number\s+|#)?(\d)\b", what.strip(), re.IGNORECASE)
+        if number and 1 <= int(number.group(1)) <= min(3, len(sites)):
+            return sites[int(number.group(1)) - 1].name
+        words = {w for w in re.findall(r"[a-z0-9]+", what.lower()) if len(w) >= 4}
+        common = {"link", "site", "page", "login", "staging", "test", "http", "https", "www"}
+        fits: set[str] = set()
+        for p in sites:
+            host = _host(p.url or "") or ""
+            labels = {p.name.lower(), *re.findall(r"[a-z0-9]+", host)} - {"com", "app", "web"}
+            for w in words - common:
+                if any(
+                    len(lab) >= 4 and (w.startswith(lab) or lab.startswith(w)) for lab in labels
+                ):
+                    fits.add(p.name)
+        return next(iter(fits)) if len(fits) == 1 else ""
+
+    def _do_steps(
+        self,
+        session: ChatSession,
+        text: str,
+        steps: list[str],
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """Steps the person typed in order: one yes, then one task that does exactly
+        those steps, in that order, and nothing else (ADR-036)."""
+        steps = list(steps)
+        for i, step in enumerate(steps):
+            if (opened := _OPEN_STEP.match(step)) and (
+                name := self._site_named(session, opened.group("what"))
+            ):
+                if name != session.project:
+                    session.project = self._whole_site(name)
+                url = (
+                    self._projects.get(name).targets[0].url
+                    if self._projects.get(name).targets
+                    else ""
+                )
+                if url:
+                    steps[i] = f"Open {url}"
+                break
+        if not session.project:
+            session.pending_request = text
+            reply = self.welcome(session)
+            reply.text = (
+                "Which site should I do these steps on? Pick one or paste its URL, "
+                "then I do them in order."
+            )
+            return reply
+        if not self._kind_known(session.project):
+            return self._kind_question(session, text)
+        said = _AS_ROLE.search(text)
+        role = self.match_role(session.project, said.group("role")) if said else ""
+        for i, step in enumerate(steps):
+            if (login := _LOGIN_STEP.match(step)) and not login.group("rest").strip(" ,"):
+                steps[i] = "Log in with the saved test login"
+        numbered = [f"{i}. {step}" for i, step in enumerate(steps, 1)]
+        who = f" as {role}" if role else ""
+        answer = approvals.request(
+            ApprovalRequest(
+                action=f"do these steps in order{who}",
+                target="; ".join(numbered),
+                permission="review",
+                reason="typed in chat",
+            )
+        )
+        if answer is not ApprovalDecision.ALLOW:
+            return ChatReply(
+                kind="task",
+                text="OK, not doing them. Tell me what to change.",
+            )
+        instruction = (
+            "Do exactly these steps, in this order, as the person wrote them:\n"
+            + "\n".join(numbered)
+            + "\nDo only these steps. Do not explore other pages, do not write test cases "
+            "and do not save workflows. After each step, look at the page to make sure it "
+            "worked before the next one. When a step names something to pick (a society, "
+            "a role, a row), pick exactly that; when it says to search, type the words "
+            "into the search box. If a step cannot be done, say which one and why, and "
+            "finish with passed=false. When the last step is done, finish with passed=true "
+            "and say what is on screen."
+        )
+        return self._run_task(session, instruction, approvals, sink, grants, cancel, role)
+
     def _run_task(
         self,
         session: ChatSession,
@@ -2339,6 +2504,11 @@ class ChatService:
                 return done("\n".join(rows) or "No projects yet. Paste a site URL.")
             case "open":
                 session.project = self._whole_site(need("PROJECT"))
+                asked = session.pending_request
+                if asked and (steps := ordered_steps(asked)):
+                    # The steps typed before a site was picked: do them now (ADR-036).
+                    session.pending_request = ""
+                    return self._do_steps(session, asked, steps, approvals, sink, grants, cancel)
                 return self.welcome(session)
             case "site":
                 return self._site(

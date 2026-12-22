@@ -253,6 +253,8 @@ class Agent:
                     continue
                 return self._end(task_id, TaskStatus.FAILED, "Model returned nothing.", None, seq)
             for call in reply.tool_calls:
+                if cancel.cancelled:  # Esc between calls of one batch: stop before the next
+                    return self._end(task_id, TaskStatus.CANCELLED, cancel.reason, None, seq)
                 seq += 1
                 try:
                     args = parse_arguments(call.arguments)
