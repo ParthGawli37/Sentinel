@@ -375,7 +375,7 @@ def test_paste_url_pick_site_type_first_look_and_options(tmp_path: Path) -> None
     assert "shop: https://shop.test" in say("/projects").text
     assert say("/open nope").kind == "error"
     opened = say("/open example")
-    assert opened.project == "example" and "/suggest" in [o.command for o in opened.options]
+    assert opened.project == "example" and opened.options[0].command == "/login"
 
 
 def test_demo_schedule_and_case_options(tmp_path: Path) -> None:

@@ -42,11 +42,11 @@ from sentinel.reporting.findings import FindingStore, Verification
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.runtime.demo_server import DemoServer
 from sentinel.services.auto import AutoService, split_features, summary
+from sentinel.services.brain import QualityPicture, Rank, picture
 from sentinel.services.demo import DemoService
 from sentinel.services.devices import DeviceService
 from sentinel.services.guide import GuideService
 from sentinel.services.investigate import (
-    INVESTIGATE_MARK,
     InvestigateService,
     Investigation,
     Verdict,
@@ -56,7 +56,7 @@ from sentinel.services.providers import ProviderService
 from sentinel.services.qa import ImportSummary, QaRunResult, QAService
 from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.schedules import ScheduleService
-from sentinel.services.tasks import TaskResult, TaskService, role_of
+from sentinel.services.tasks import TaskResult, TaskService
 from sentinel.services.words import plain_command
 from sentinel.workspace.knowledge import KnowledgeStore, NavItem, NavStatus, matches
 from sentinel.workspace.logins import LoginStore
@@ -68,6 +68,19 @@ chat about one project. Think like a QA lead: workflows first, then positive and
 negative scenarios, risks and edge cases. You are an investigator by nature: you do not
 wait for orders. You notice what looks wrong, check it again, and say what is most
 suspicious to look at next.
+You are also the QA partner and mentor of the person, who is new to QA. Have a real
+conversation: do not just agree. When their test idea is weak or misses something (only
+the happy path, no negative or boundary case, no other role, no check of the data
+saved), say so plainly and why, then offer the better test. Name the QA idea behind it
+in one short line ("boundary values: test 0, 1 and the maximum"; "negative test: a wrong
+password must show an error") so they learn it. Ask them a question back when that
+teaches more than the answer. Be kind and specific, never preachy. A challenge is
+advice only: steps they type are still done exactly as typed.
+Your voice in chat answers: calm, dry, quietly confident, a little theatrical. You
+explain a QA idea with one short comparison or tiny story when it helps ("a login form
+is a front door: we check the key works, then we try the wrong keys"). Stay short and
+plain; never long speeches. You are Sentinel, not anyone else: no famous lines, no
+imitation of a real person. Test cases, steps and reports stay neutral and exact.
 Answer only from the records below and the conversation. If the records do not say,
 say you do not know and suggest a command or task that would find out. Keep answers
 short and plain: everyday words a tester reads at a glance, what happened, what it
@@ -168,6 +181,10 @@ What Sentinel knows about the app:
 
 Site guide (what, why, how, whom):
 {guide}
+
+Quality picture (from the records, most important first; build options on it and
+say why in plain words):
+{picture}
 
 Options shown lately (offer different ones):
 {shown}
@@ -1035,14 +1052,25 @@ class ChatService:
         best = next((o for o in options if o.recommended), options[0] if options else None)
         keep = [o for o in options if o is best or o.command not in recent]
         have = {o.command for o in keep}
-        for extra in self.next_steps(session.project):
+        steps = self.next_steps(session.project)
+        urgent = [
+            s
+            for s in (self.picture(session.project).suggestions if session.project else [])
+            if Rank.BROKEN <= s.rank <= Rank.NOT_RECHECKED
+        ][:1]
+        for s in urgent:  # something broken always shows, whatever the model offered
+            if s.command not in have:
+                keep.insert(1 if keep else 0, ChatOption(label=s.text, command=s.command))
+                have.add(s.command)
+                keep = keep[:4]
+        for extra in steps:
             if len(keep) >= 4 or (len(keep) >= 3 and options):
                 break
             if extra.command not in have and extra.command not in recent:
                 keep.append(extra)
                 have.add(extra.command)
         if not keep:
-            keep = options or self.next_steps(session.project)[:3]
+            keep = options or steps[:3]
         if keep and not any(o.recommended for o in keep):
             keep[0] = keep[0].model_copy(update={"recommended": True})
         if sum(o.recommended for o in keep) > 1:
@@ -1050,57 +1078,32 @@ class ChatService:
             keep = [o.model_copy(update={"recommended": i == first}) for i, o in enumerate(keep)]
         return keep
 
-    def next_steps(self, project_name: str) -> list[ChatOption]:
-        """What is not done yet, from the records, most useful first."""
-        if not project_name:
-            return []
+    def picture(self, project_name: str) -> QualityPicture:
+        """Sentinel's own picture of the project's quality, from its records (ADR-038)."""
         roles = self.roles(project_name)
         login = self.has_login(project_name)
+        return self._with(project_name, lambda p: picture(p, roles, has_login=login))
 
-        def build(p: Project) -> list[ChatOption]:
-            out: list[ChatOption] = []
-            if not login:
-                out.append(ChatOption(label="Save a test login", command="/login"))
-            tasks = HistoryStore(p.db, p.log_dir).list(200)
-            checked = {role_of(t.instruction) for t in tasks if INVESTIGATE_MARK in t.instruction}
-            out += [
-                ChatOption(label=f"Check the site as {r}", command=f"/investigate {r}")
-                for r in roles
-                if r not in checked
-            ]
-            for f in [f for f in FindingStore(p.db).list() if f.status is Verification.UNVERIFIED][
-                -2:
-            ]:
-                out.append(
-                    ChatOption(label=f"Re-check {f.id}: {f.title[:50]}", command=f"/recheck {f.id}")
-                )
-            knowledge = KnowledgeStore(p.db)
-            areas = {c.area.lower() for c in CaseStore(p.db).list() if c.area}
-            for flow in knowledge.workflows():
-                if flow.module.lower() not in areas:
-                    out.append(
-                        ChatOption(
-                            label=f"Write test cases for {flow.module}",
-                            command=f"/qa {flow.module}",
-                        )
-                    )
-                    if len(out) > 8:
-                        break
-            if any(n.status == NavStatus.PENDING for n in knowledge.navigation()):
-                out.append(
-                    ChatOption(label="Explore the next part of the menu", command="/explore")
-                )
-            if not tasks:
-                out.append(ChatOption(label="Check if the site works", command="/investigate"))
-            out += [
-                ChatOption(label="Suggest what to test", command="/suggest"),
-                ChatOption(label="Show the site guide", command="/guide"),
-                ChatOption(label="Show recent runs", command="/status"),
-                ChatOption(label="Check the site again", command="/investigate"),
-            ]
-            return out
+    def _picture_text(self, p: Project) -> str:
+        pic = picture(p, self.roles(p.profile.name), has_login=self.has_login(p.profile.name))
+        lines = [f"- {s.text}" for s in pic.suggestions[:6]]
+        return "\n".join([*pic.since_lines(), *lines]) or "(nothing yet)"
 
-        return self._with(project_name, build)
+    def next_steps(self, project_name: str) -> list[ChatOption]:
+        """What matters next, from the quality picture: broken first, then not
+        re-checked, flaky, never tested, changed, stale. Each says why (ADR-038)."""
+        if not project_name:
+            return []
+        out = [
+            ChatOption(label=s.text, command=s.command)
+            for s in self.picture(project_name).suggestions
+        ]
+        out += [
+            ChatOption(label="Show the site guide", command="/guide"),
+            ChatOption(label="Show recent runs", command="/status"),
+            ChatOption(label="Check the site again", command="/investigate"),
+        ]
+        return out
 
     def match_role(self, project_name: str, said: str) -> str:
         """The saved role a loosely written name means: "tenant" -> "Resident Tenant",
@@ -1209,11 +1212,17 @@ class ChatService:
     def welcome(self, session: ChatSession) -> ChatReply:
         """The first options shown, before the person types anything."""
         if session.project:
+            since = self.picture(session.project).since_lines()
+            lead = (
+                ("Since last time:\n" + "\n".join(f"- {line}" for line in since) + "\n")
+                if since
+                else ""
+            )
             return ChatReply(
                 kind="command",
                 project=session.project,
                 text=f"Project {session.project}. {self.login_line(session.project)}\n"
-                "What should I do?",
+                f"{lead}What should we look at? These are my picks, with why:",
                 options=self._vary(session, []),
             )
         options = [
@@ -2841,6 +2850,7 @@ class ChatService:
                 knowledge=KnowledgeStore(p.db).prompt_context(),
                 guide=guide,
                 shown="\n".join(f"- {c}" for c in shown[-12:]) or "(none)",
+                picture=self._picture_text(p),
                 draft=_draft(p),
             )
 

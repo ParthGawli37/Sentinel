@@ -1,6 +1,6 @@
 # Plan: Sentinel as a QA brain, plain words only
 
-Status: B1 built (ADR-037, 22 Dec 2026); B2 and B3 wait for Parth's review of B1.
+Status: B1 built (ADR-037) and B2 built (ADR-038), 22 Dec 2026. B3 and B4 wait for Parth's review.
 
 ## What Parth asked
 
@@ -68,6 +68,29 @@ nothing to remember.
 - Opening a project starts with "Since last time": what changed and what's still open,
   in 3 lines at most.
 
+## Who it is for (Parth, 22 Dec)
+
+"I am still an inexperienced fresher in QA. I need a partner to ask things, that can
+work with the tools on my device, do some of my work, have a good conversation without
+always agreeing, challenge my QA way of thinking and help me become a better QA."
+So B2 also gives Sentinel a mentor persona (it challenges weak test ideas with reasons
+and names the QA idea behind a better test). Its voice is calm, dry, confident and a
+little theatrical (Parth: "personality of James Spader"), without imitating a real
+person. Which device tools he means is still open.
+
+## Slice B2b: knowing its surroundings (Parth, 22 Dec)
+
+"Make it self-aware of the surroundings, list the control features, and more free and
+flexible." Sentinel knows where it is and what it can reach right now: project, site
+and role, saved logins, the browser (shown or hidden), Android devices connected, the
+models and keys set up, and what is missing. Asked "what can you control?", it lists
+what it can do right now and says plainly what it cannot (for example: no Android
+device connected, no desktop apps yet). The model gets the same list, so it plans with
+what is really there and tries another way when blocked. Approvals for clicking, typing
+and changing data stay as they are, and typed steps are still done as typed.
+Seeing other programs on the PC (desktop control, Phase 5) is a separate, larger piece,
+not built now.
+
 ## Slice B3: thinking between turns (look-only)
 
 - While the chat waits for you, Sentinel can do look-only checks by itself. It re-checks
@@ -77,6 +100,28 @@ nothing to remember.
 - Off by default. Turned on in words ("keep checking while I'm away"), with a time limit.
   It stops the moment you type. What it learned shows in the next "Since last time".
 - 24/7 runs (`sentinel watch`, schedules) feed the same picture.
+
+## Slice B4: speaking and listening (Fish Audio), needs a decision first
+
+Parth wants spoken conversation through the Fish Audio API. This goes against
+non-negotiable rule 10 ("v1.0 is CLI-only: no voice before v1.0"), so it needs his
+explicit OK and a new ADR before any code. Proposed shape if he agrees:
+- Typing stays the main way in (Parth: talk when alone and quiet, type when not). The
+  reply matches the input: a typed message gets a text reply and no sound; a spoken one
+  gets a spoken reply. The reply is always shown as text too.
+- Listening only while a key is held (push to talk), so background noise is not picked
+  up. What was heard is shown first; steps heard are done only after one yes.
+- Optional and off by default. Turned on in words ("talk to me"). It sends chat text to
+  Fish Audio, outside the PC, so the start screen says so while it is on.
+- Text to speech: `s3-pro-free` for trying it (free under fair use), `s3-pro` after
+  ($15 per million bytes). Speech to text: `transcribe-2-pro` ($0.06 per audio hour
+  until 31 Dec 2026, then $0.16). Check Fish Audio's terms on whether requests are used
+  to train models before turning it on.
+- The key lives in the OS keyring, like the other keys. Passwords, logins, URLs with
+  tokens and secrets are never spoken or sent. Only chat answers are spoken, never
+  reports.
+- A stock voice that fits the persona. Never a clone of a real person's voice.
+- Through a provider port, so another speech service can replace it (like rule 7).
 
 ## Not in this plan
 
