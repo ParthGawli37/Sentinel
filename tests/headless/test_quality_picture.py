@@ -102,7 +102,7 @@ def test_an_old_check_is_stale(tmp_path: Path) -> None:
     assert pic.suggestions[-1].rank is Rank.STALE and "5 days ago" in pic.suggestions[-1].why
 
 
-def test_the_chat_opens_with_since_last_time_and_keeps_what_is_broken(tmp_path: Path) -> None:
+def test_the_chat_opens_with_since_last_time(tmp_path: Path) -> None:
     p = _project(tmp_path)
     history = HistoryStore(p.db, p.log_dir)
     history.create_task("task_1", "Check the cart")
@@ -123,7 +123,7 @@ def test_the_chat_opens_with_since_last_time_and_keeps_what_is_broken(tmp_path: 
     reply = chat.turn(
         session, "tell me about the cart", approvals=_Yes(), sink=RecordingProgressSink()
     )
-    assert [o.command for o in reply.options][:2] == ["/qa cart", f"/recheck {found.id}"]
+    assert reply.options == []  # an answer is only an answer (ADR-041)
     assert "Quality picture" in str(llm.requests[0][0].content)
     assert "Cart returns 500" in str(llm.requests[0][0].content)
 

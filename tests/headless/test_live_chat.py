@@ -27,6 +27,7 @@ def test_only_the_answer_text_is_shown_while_it_is_written() -> None:
     live = AnswerStream(shown.append)
     for piece in _pieces(REPLY):
         live.feed(piece)
+    live.finish()
     assert "".join(shown) == live.text == 'The cart "works".\nMostly \u2713'
     quiet: list[str] = []
     task = AnswerStream(quiet.append)
@@ -34,6 +35,7 @@ def test_only_the_answer_text_is_shown_while_it_is_written() -> None:
         task.feed(piece)
     fenced = AnswerStream(quiet.append)
     fenced.feed('```json\n{"type": "answer", "text": "Hi')
+    fenced.finish()
     assert quiet == ["Hi"] and fenced.text == "Hi"
 
 

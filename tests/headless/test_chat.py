@@ -31,6 +31,7 @@ from sentinel.services import (
 )
 from sentinel.services.auto import AutoService
 from sentinel.services.chat import ChatReply, parse_intent
+from sentinel.services.typed_login import HIDDEN
 from sentinel.tools import ScreenTracker, Toolkit, common_tools, finish_tool, http_get_tool
 from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.profiles import Project, ProjectStore
@@ -245,7 +246,7 @@ def test_slash_commands(shop: Path) -> None:
         approvals=HeadlessApprovalPort(),
         sink=RecordingProgressSink(),
     )
-    assert "failed" in ran.text and ran.options[0].command == "/findings"
+    assert "failed" in ran.text and ran.options == []  # said in a sentence, no menu
     assert "[done]" in say("/status")
     fid = say("/findings").split()[1]
     assert "verified" in say(f"/recheck {fid}")
@@ -437,7 +438,7 @@ def test_demo_schedule_and_case_options(tmp_path: Path) -> None:
     assert "Export as excel or word" in say("/export pdf").text
     assert "1. Open the home page" in say("/cases").text
     ran = say("/runall")
-    assert "1 of 1 passed" in ran.text and ran.options[0].command == "/cases"
+    assert "1 of 1 passed" in ran.text and ran.options == []  # no choice to make
     approved = say("/approve all")
     assert approved.options[0].command == "/runcases"
 
@@ -486,26 +487,27 @@ def test_site_type_in_words_logins_and_the_password_guard(tmp_path: Path) -> Non
     sink = RecordingProgressSink()
     say = lambda text: chat.turn(session, text, approvals=_Yes(), sink=sink)  # noqa: E731
 
-    assert "Paste the site URL first" in say("my password is hunter-two").text
+    assert "First paste the URL" in say("my password is hunter-two").text
     assert say("https://app.example.test/login").kind == "site"
     again = say("no idea")
     assert again.kind == "site" and again.text.startswith("Which kind of site")
     ready = say("open it on my pc, user name is someone and password is fake-pass-1")
     assert session.project == "example" and session.pending_site == ""
     assert "on the internet, so I set it up as a test" in ready.text
-    assert "don't type passwords in the chat" in ready.text
-    assert ready.options[0].command == "/login"
+    assert ready.text.startswith("Saved the login for someone.")  # used, no lecture (ADR-041)
+    kept = LoginStore(keys).get("example")
+    assert kept is not None and kept.password == "fake-pass-1"  # noqa: S105
     target = chat._projects.get("example").targets[0]  # type: ignore[attr-defined]
     assert target.env is EnvClass.STAGING
-    assert say("the password is fake-pass-2").options[0].command == "/login"
+    assert say("the password is fake-pass-2").text == "Saved the login for someone."
     history = chat._with(  # type: ignore[attr-defined]
         "example", lambda p: CaseStore(p.db).messages(session.id, 50)
     )
     assert not any("fake-pass" in m.text for m in history)
-    assert "(message with a password, not saved)" in [m.text for m in history]
+    assert f"the password is {HIDDEN}" in [m.text for m in history]
     assert "save a login" in say("/login").text
 
-    assert "Saved test login: none" in chat.context("example")
+    assert "Saved test login: yes" in chat.context("example")
     with pytest.raises(ConfigError):
         chat.save_login("example", " ", "x")
     with pytest.raises(ConfigError):
@@ -851,14 +853,15 @@ def test_login_questions_demo_urls_and_requests_kept_across_the_site_question(
     # A login with a password while the site question is open: warned, never kept,
     # but the /explore part is kept and offered once the site is set up.
     again = say("login with mobile 9000000000, pwd - fake-pass-7 and /explore ALL")
-    assert again.kind == "site" and "don't type passwords" in again.text
+    assert again.kind == "site" and "fake-pass" not in again.text
     assert session.pending_request == "/explore ALL"
     ready = say("/site staging https://my-app-staging.web.app/login")
     assert session.project == "my-app-staging" and session.pending_request == ""
     assert ready.options[0].command == "/explore ALL" and ready.options[0].recommended
-    assert 'say "save a login" first' in ready.text
+    assert ready.text.startswith("Saved the login for 9000000000.")
 
     # Asking about the login answers it; it never shows the password.
+    assert chat.forget_login("my-app-staging")
     status = say("is password saved")
     assert status.kind == "answer" and "No saved login yet" in status.text
     chat.save_login("my-app-staging", "9000000000", "fake-pass-8")
@@ -867,8 +870,6 @@ def test_login_questions_demo_urls_and_requests_kept_across_the_site_question(
     assert "fake-pass-8" not in status.text
     assert status.options[0].command.startswith("/explore")
     assert "Saved login: 9000000000" in chat.welcome(session).text
-    # The saved password typed in a sentence is caught even without the word.
-    assert "don't type passwords" in say("try fake-pass-8 on the form").text
 
 
 def test_browser_can_be_shown_live_or_hidden_and_it_is_remembered(tmp_path: Path) -> None:
@@ -924,7 +925,6 @@ def test_suite_commands_in_chat(shop: Path) -> None:
         len(yes.asked) == 1 and "1 case(s) in its saved order (only TC-02)" in yes.asked[0].action
     )
     assert ran.text.startswith("Suite Smoke (TC-02): 1 of 1 passed.")
-    assert '/suite run "Smoke"' in [o.command for o in ran.options]
     assert "last run 1 of 1 passed (TC-02)" in say("/suite").text
     assert say("/suite export Smoke word").text.startswith("Saved: ")
 

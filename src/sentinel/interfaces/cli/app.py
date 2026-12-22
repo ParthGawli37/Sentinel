@@ -60,6 +60,7 @@ from sentinel.services.chat import (
 )
 from sentinel.services.qa import QaRunResult
 from sentinel.services.resume import Unfinished
+from sentinel.services.typed_login import mask_typed_password
 
 log = logging.getLogger("sentinel.cli")
 
@@ -1266,13 +1267,18 @@ def _read_line(prompt: str, session: PromptSession[str] | None) -> str:
     return session.prompt(HTML(f"<ansicyan><b>{escape(prompt)}&gt;</b></ansicyan> "), default=ahead)
 
 
+def _masked(text: str) -> str:
+    hidden = mask_inline_login(text)
+    return hidden if hidden != text else mask_typed_password(text)
+
+
 def _hide_typed_password(text: str, prompt: str, session: PromptSession[str] | None) -> None:
     """A login typed in one line: redraw that line with the password as *, and take it
     out of the up-arrow history, so it is not on screen or recalled later."""
     if sys.stdout.isatty():
         sys.stdout.write("\x1b[1A\x1b[2K")
         sys.stdout.flush()
-        console.print(f"[bold cyan]{prompt}>[/] {escape_markup(mask_inline_login(text))}")
+        console.print(f"[bold cyan]{prompt}>[/] {escape_markup(_masked(text))}")
     if session is not None:
         kept = InMemoryHistory()
         for line in session.history.get_strings():
@@ -1656,7 +1662,7 @@ def _chat_loop(
             try:
                 console.print()
                 text = _read_line(f"you{where}", typing).strip()
-                if parse_inline_login(text) is not None:
+                if _masked(text) != text:
                     _hide_typed_password(text, f"you{where}", typing)
             except (EOFError, KeyboardInterrupt):
                 console.print("\nBye.")

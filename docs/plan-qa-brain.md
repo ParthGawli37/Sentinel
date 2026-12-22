@@ -103,6 +103,9 @@ not built now.
 
 ## Slice B5: live chat (feels like talking to a person)
 
+After Parth's first text-chat test: relaxed logins, spoken answers, and picks
+only when there is a choice to make (ADR-041).
+
 Built so far (ADR-040): items 1, 2 and 4 (and 3 in the persona). Items 5 and 6 are next.
 
 What it needs, in order of effect:

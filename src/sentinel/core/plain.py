@@ -75,3 +75,35 @@ def clean_text(text: str) -> str:
     out = re.sub(r" +([.,;:])", r"\1", out)
     out = re.sub(r"(?<!\.)\.\.(?!\.)", ".", out)
     return _BLANKS.sub("\n\n", out).strip()
+
+
+_RULE_ROW = re.compile(r"^\|?[\s:|-]*-[\s:|-]*\|?$")
+
+
+def speakable(text: str, *, done: bool = True) -> str:
+    """Chat prose that also reads well aloud (ADR-041): a table becomes one line per row
+    ("0: below the minimum, should reject"), and heading and bold marks go. With
+    ``done=False`` the text is still being written: whatever could still change (the last
+    word, an unfinished table row) is held back, so each result starts with the last."""
+    if not done:
+        text = text[: max(text.rfind(" "), text.rfind("\n")) + 1]
+    lines = text.split("\n")
+    out: list[str] = []
+    for i, line in enumerate(lines):
+        row = line.strip()
+        if not row.startswith("|"):
+            out.append(re.sub(r"^\s*#+\s+", "", line).replace("**", ""))
+            continue
+        ended = done or i + 1 < len(lines)  # this row is complete
+        after = lines[i + 1].strip() if i + 1 < len(lines) else ""
+        after_known = done or i + 2 < len(lines)
+        if not ended or not after_known:
+            break
+        if _RULE_ROW.match(row) or (after.startswith("|") and _RULE_ROW.match(after)):
+            continue  # the ruler, and the header above it
+        cells = [c.strip().replace("**", "") for c in row.strip("|").split("|")]
+        cells = [c for c in cells if c]
+        out.append(
+            cells[0] + (": " + ", ".join(cells[1:]) if len(cells) > 1 else "") if cells else ""
+        )
+    return "\n".join(out)

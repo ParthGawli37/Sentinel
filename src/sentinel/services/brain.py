@@ -288,7 +288,7 @@ def _ago(when: str, now: datetime | None) -> str:
 
 def _short(text: str, limit: int = 80) -> str:
     text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
+    return text if len(text) <= limit else text[: limit - 3].rsplit(" ", 1)[0].rstrip() + "..."
 
 
 def _count(n: int, noun: str, what: str) -> str:

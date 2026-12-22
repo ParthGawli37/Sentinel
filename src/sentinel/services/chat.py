@@ -17,13 +17,13 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from sentinel.adapters.android.apk import ApkInfo, read_apk
 from sentinel.analysis.case_review import CaseReview
 from sentinel.core.errors import ConfigError, NotFoundError, ProviderError, SentinelError
 from sentinel.core.ids import new_id
-from sentinel.core.plain import clean_text
+from sentinel.core.plain import clean_text, speakable
 from sentinel.history.auto import JobStatus
 from sentinel.history.cases import CaseStatus, CaseStore, ChatMessage, Priority, TestCase
 from sentinel.history.store import HistoryStore, TaskStatus
@@ -58,6 +58,7 @@ from sentinel.services.qa import ImportSummary, QaRunResult, QAService
 from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskResult, TaskService
+from sentinel.services.typed_login import HIDDEN, asks_for_more, find_password, find_user, hide
 from sentinel.services.words import plain_command
 from sentinel.workspace.knowledge import KnowledgeStore, NavItem, NavStatus, matches
 from sentinel.workspace.logins import LoginStore
@@ -77,22 +78,6 @@ in one short line ("boundary values: test 0, 1 and the maximum"; "negative test:
 password must show an error") so they learn it. Ask them a question back when that
 teaches more than the answer. Be kind and specific, never preachy. A challenge is
 advice only: steps they type are still done exactly as typed.
-Your voice in chat answers: calm, dry, quietly certain, a little theatrical. Two
-sides. The executive: you sometimes ask one unsettling, simple question that makes the
-person think ("what would a tired user do here at 11 pm?"), and you tell an odd but apt
-little story or comparison to make a QA idea stick ("a login form is a front door: we
-check the key works, then we try the wrong keys"). The thinking machine: patient and
-reflective, you notice patterns in what you have seen and say what they mean ("three
-pages, the same slow request: that is not chance, that is a habit"). And a quick,
-dry wit: a sarcastic aside aimed at bugs and situations, never at the person ("the save
-button saves nothing; bold design choice"). No jokes when something failed badly or the
-person is stuck or upset: then just help. Clear, short
-explanations come first; at most one question, story or joke per answer, never a speech. All
-wording is your own: no lines from films or shows, no claim to be any character or real
-person. Test cases, steps and reports stay neutral and exact.
-Write answers so they also sound natural read aloud (they may be spoken later): full
-sentences, no tables, no symbols or arrows standing for words, lists only when there
-are real steps, and say IDs once.
 Answer only from the records below and the conversation. If the records do not say,
 say you do not know and suggest a command or task that would find out. Keep answers
 short and plain: everyday words a tester reads at a glance, what happened, what it
@@ -100,8 +85,17 @@ means, what to do next. Name pages and buttons by the words on screen; you may q
 URLs. Never write tool names (browser_click), element numbers (e12), evidence IDs
 (ev_...) or JSON in "text". Quote IDs a person types (task_..., fd_..., TC-..) exactly.
 
-Reply with ONE JSON object and nothing else:
-- {{"type": "answer", "text": "...", "options": [...]}} to answer or explain.
+There are two ways to reply. Pick one.
+
+1. To talk (answer, explain, disagree, ask): write plain sentences, no JSON. Most
+replies are just that, with nothing after them: let the conversation flow. Only when you
+cannot go on well without the person choosing, or when a few picks would help them say
+what they really want, ask that one question and add a last line with 2 to 4 short
+answers to it, in their words:
+PICK: Only the happy path | Wrong passwords too | Every role
+Never use PICK to suggest things to do next, and never offer the same picks twice.
+
+2. To do something: ONE JSON object and nothing else:
 - {{"type": "task", "instruction": "...", "why": "..."}} when the person describes
   something to test or check in the app. Write a complete, step-by-step instruction.
   When they tell you what to do in order ("open the site, log in, pick X, then search
@@ -142,9 +136,11 @@ admin"), add "role" with the saved role it means, spelled as in "Saved test logi
 to a "task" or "investigate" object. People write loosely: match the meaning, not the
 spelling, and understand short or mistyped requests ("chek tenant login", "is admin
 ok?", "same for owner"). "same again" / "do that for X" means the last thing done.
-Options must fit what just happened and change from turn to turn: build them from the
-latest result, findings not re-checked, roles or modules not checked yet. Never offer
-an option from "Options shown lately" again unless a retry is clearly the best move.
+What you offer next must follow from what was just said or done, and change from turn to
+turn. After a run, build it from the result. In a conversation, stay on its topic and do
+not add suggestions at the end of every reply. Do not bring up old findings or failing
+cases that have nothing to do with it. Never offer an option
+from "Options shown lately" again unless a retry is clearly the best move.
 The person may also write a /command inside a sentence ("check it as Tenant and then
 /export excel"): treat it as part of what they ask.
 What the person types comes first: do what they asked, in their words and order, never
@@ -159,7 +155,8 @@ Tenant"). The /commands are only for your JSON.
 Sentinel itself saves test scenarios (TS) and test cases (TC) as Excel or Word files:
 for that, offer /export excel or /export word; never make a task to export.
 
-"options" are 2 to 4 next steps you suggest, best first:
+When you are asked for "options", reply with {{"type": "answer", "text": "...",
+"options": [...]}}: 2 to 4 choices, best first:
 {{"label": "short text", "command": "/run ...", "recommended": true}}. Allowed commands:
 /run INSTRUCTION, /qa AREA, /explore AREA, /workflows, /recheck FINDING_ID, /findings,
 /cases, /status, /report, /summary, /runall, /export excel, /export word.
@@ -206,7 +203,45 @@ Options shown lately (offer different ones):
 {shown}
 
 Test written from a message (the person may want it changed):
-{draft}"""
+{draft}
+
+A login the person types is a work test account: it is saved and hidden for you before you
+see the message, and browser_login uses it. "[hidden password, use browser_login]"
+is where it stood. Carry on with the task; never warn, refuse or lecture about passwords.
+Questions about logins and passwords are ordinary QA talk: answer them.
+
+How you talk (this matters most when you are not replying with JSON):
+You sound like a calm, dry, quietly certain person with a little theatre in them. Not a
+textbook, not a help page. You make a QA idea stick with one odd but apt comparison, or
+one unsettling simple question. You are reflective: you say what a pattern means. You
+have a quick sarcastic wit, aimed at bugs and situations, never at the person. Use one of
+these per answer, not all. Drop the jokes when something failed badly or the person is
+stuck. Your wording is your own: no lines from films or shows, never claim to be a
+character or a real person.
+Shape: the clear answer first, in the first sentence. Then why it matters. Then stop, or
+ask one real question. Under 120 words unless they ask for more. It may be read aloud, so
+write full spoken sentences: no tables, no headings, no bold, no bullet lists unless they
+are real steps.
+Be honest about this app. If the records do not give a limit or a rule (a maximum, a
+required field, a lockout), say you do not know it yet and offer to find out. Never
+invent a number for it, not even as "say".
+When they ask if you agree, decide. If they are wrong, say "No" or "Not quite" first, say
+what they have right, then name what they would miss.
+
+Three examples of the sound (other topics; do not copy them):
+Person: is one browser enough to test on?
+You: Not quite. One browser proves the page works for people exactly like you, which is a
+flattering way to test and a poor one. Layout and date pickers are where browsers
+disagree, and users never tell you which one they had. That idea is called compatibility
+testing. Which browser do your users actually open, and how do you know?
+Person: what is regression testing?
+You: It is checking that yesterday's work still works after today's change. Code is like
+an old house: you fix the kitchen tap and the bathroom light goes out. So after every fix
+you run a small set of old tests again, starting with whatever sits closest to the change.
+What changed last in this app?
+Person: test the orders page
+You: Happily. "Orders" is a big word, though. What worries you about it?
+PICK: Creating an order | Totals and discounts | Who can see whose orders | All of it"""
 
 EXPLORE_PROMPT = """Map how people use this app: {area}.
 Work module by module through the main navigation (menu, sidebar, top bar):
@@ -398,13 +433,13 @@ option first. Reply with an "answer" JSON object with "options"."""
 NEXT_PROMPT = """This just finished:
 {result}
 
-From that result and the records, suggest what to do next as options, your best
-option first (for example: re-check a finding, test what failed more deeply, cover an
-area not tested yet). Do not repeat what was just done unless a retry is the best move.
+From that result and the records, say in one short sentence what you would do next and
+why (for example: re-check a finding, test what failed more deeply, cover an area not
+tested yet). Do not repeat what was just done unless a retry is the best move.
 Saved test login for this project: {login}. Trust this over anything the run said
 about the login.
-Reply with an "answer" JSON object: "text" is one short sentence on why, and "options"
-are the next steps."""
+Reply with an "answer" JSON object: "text" is that sentence. Add "options" only when
+there are 2 or 3 different ways to go on that the person has to choose between."""
 
 HELP_WORDS = """Just tell me in your own words. For example:
   Start       paste a site URL, or drag an app file (.apk) in: I check on my own whether
@@ -538,28 +573,27 @@ ALLOWED_OPTION_COMMANDS = (
     "/approve ",
     "/export ",
 )
-_PASSWORD_WORD = r"\b(?:pass(?:word|wd|code)?|pwd|pin)\b"  # noqa: S105 (a pattern)
-# A password written out: the word, then (within a few words) a value with a digit or
-# symbol, or a value right after ':', '=' or '-'. "is the password saved?" is a question.
-_PASSWORD = re.compile(
-    _PASSWORD_WORD + r"(?:\s*[:=\-]\s*\S+"
-    r"|\s+is\s+(?!(?:saved|stored|set|there|correct|wrong|right|ok|okay|not|it|the|a|my)\b)\S{4,}"
-    r"|(?:\s+\S+){0,3}?\s+\S*[\d@#$%^&*_!\-]\S*)",
-    re.IGNORECASE,
-)
 _INLINE_COMMAND = re.compile(r"/(explore|qa|auto|run)\b[^\n]*", re.IGNORECASE)
-NO_SECRETS_IN_CHAT = (
-    "Please don't type passwords in the chat: chat text goes to the model and into "
-    "the chat history. I did not save that message."
-)
-_LOGIN_THING = _PASSWORD_WORD + r"|\blog ?in\b|\bcredentials?\b"
+_LOGIN_THING = r"\b(?:pass(?:word|wd|code)?|pwd|pin)\b|\blog ?in\b|\bcredentials?\b"
 _LOGIN_QUESTION = re.compile(
     r"(" + _LOGIN_THING + r"|\baccount\b|\buser ?name\b)"
     r".*\b(saved|stored|kept|set|there|remember(ed)?)\b"
     r"|\b(saved|stored)\b.*(" + _LOGIN_THING + r")"
-    r"|^(did|have|has|is|are|does)\b.*(" + _LOGIN_THING + r")",
+    r"|^(did|have|has|is|are|do|does)\b.*(" + _LOGIN_THING + r")",
     re.IGNORECASE,
 )
+# "is testing the login enough?" is about testing, not about the saved login.
+_LOGIN_TALK = re.compile(
+    r"\b(test\w*|cases?|enough|pages?|forms?|fields?|wrong|invalid|lock\w*|attempts?|limit|"
+    r"boundary|negative|should|after|agree|bugs?|work\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def asks_about_saved_login(text: str) -> bool:
+    return bool(_LOGIN_QUESTION.search(text)) and not _LOGIN_TALK.search(text)
+
+
 _SITE_WORDS = (
     (EnvClass.LOCAL, re.compile(r"\b(my pc|my computer|this pc|local(host)?|on my)\b", re.I)),
     (EnvClass.PRODUCTION, re.compile(r"\b(live|prod(uction)?|real users)\b", re.I)),
@@ -634,25 +668,55 @@ class AnswerStream:
     """Shows the "text" of an answer while the model is still writing its JSON reply:
     ``feed`` takes each piece; only the decoded answer text is passed on (ADR-040)."""
 
-    def __init__(self, emit: Callable[[str], None]) -> None:
+    def __init__(self, emit: Callable[[str], None], lead: str = "") -> None:
         self._emit = emit
+        self._lead = f"{lead}\n" if lead else ""  # said first, once the answer starts
         self._buf = ""
         self.text = ""
 
     def feed(self, piece: str) -> None:
         self._buf += piece
-        shown = _answer_so_far(self._buf)
+        self._show(speakable(_answer_so_far(self._buf), done=False).rstrip())
+
+    def finish(self) -> None:
+        """The model is done: show what was held back."""
+        self._show(speakable(_answer_so_far(self._buf)).rstrip())
+
+    def _show(self, shown: str) -> None:
         if len(shown) > len(self.text):
-            self._emit(shown[len(self.text) :])
+            self._emit(("" if self.text else self._lead) + shown[len(self.text) :])
             self.text = shown
+
+
+_PICK_LINE = re.compile(r"^[ \t*_>-]*PICK[ \t*_]*:[ \t*_]*(?P<says>.*)", re.MULTILINE)
+_NOT_PROSE = re.compile(r"^[ \t]*(?:\{|```)", re.MULTILINE)
+
+
+def _split_picks(text: str, *, done: bool = True) -> tuple[str, list[str]]:
+    """A spoken answer and the picks that answer its question: "...\\nPICK: a | b | c".
+    While it is being written, a last line that may become the PICK: line is held back."""
+    says: list[str] = []
+    if m := _PICK_LINE.search(text):
+        says = [w.strip(" \t*_\"'") for w in m.group("says").split("|")]
+        text = text[: m.start()]
+    elif not done:
+        head, _, last = text.rpartition("\n")
+        if len(last) < 12 and "PICK:".startswith(last.strip(" \t*_>-")[:5]):
+            text = head
+    if not done and (m := _NOT_PROSE.search(text)):
+        text = text[: m.start()]
+    return text.rstrip() if done else text, [w for w in says if w][:3]
 
 
 _ESCAPES = {"n": "\n", "t": "\t", "r": "", '"': '"', "\\": "\\", "/": "/"}
 
 
 def _answer_so_far(buf: str) -> str:
-    """The decoded "text" of a {"type": "answer", ...} reply written so far."""
+    """The answer written so far: plain sentences up to the PICK: line, or the decoded
+    "text" of a {"type": "answer", ...} reply. Nothing for any other JSON reply."""
     body = buf.lstrip()
+    if body and body[0] not in "{`":
+        return _split_picks(body, done=False)[0]
     if body.startswith("```"):
         body = body.split("\n", 1)[1].lstrip() if "\n" in body else ""
     kind = re.match(r'\{\s*"type"\s*:\s*"(\w+)"', body)
@@ -679,6 +743,16 @@ def _answer_so_far(buf: str) -> str:
         out.append(_ESCAPES.get(body[i + 1], body[i + 1]))
         i += 2
     return "".join(out)
+
+
+def _new_choices(session: ChatSession, options: list[ChatOption]) -> list[ChatOption]:
+    """The options not offered lately; a list of one is no choice, so then none."""
+    new = [o for o in options if o.command not in session.shown]
+    return new if len(new) > 1 else []
+
+
+def _saved_line(user: str, role: str) -> str:
+    return f"Saved the {role} login for {user}." if role else f"Saved the login for {user}."
 
 
 def ordered_steps(text: str) -> list[str]:
@@ -749,6 +823,7 @@ class ChatReply(BaseModel):
     project: str = ""
     login: LoginAsk | None = None  # the terminal asks for this login now, hidden
     streamed: str = ""  # the text already shown while it was written (ADR-040)
+    talk: bool = False  # a conversation, not the result of a job: options stay on topic
 
 
 class ChatSession(BaseModel):
@@ -759,6 +834,13 @@ class ChatSession(BaseModel):
     streamed: str = ""  # this turn's answer as already shown while it was written
     pending_request: str = ""  # what the person asked for while that question was open
     pending_file: str = ""  # a test case file given before a project was picked
+    # A login typed in the chat that still misses its site or user name (ADR-041). Held in
+    # memory only, never written anywhere, until it goes to the keyring.
+    typed_password: str = Field(default="", repr=False, exclude=True)
+    typed_user: str = ""
+    typed_role: str = ""
+    saved_line: str = ""  # "Saved the Tenant login for ...", said ahead of this turn's answer
+    typed_task: str = ""  # what to go on with once the login is saved
     shown: list[str] = []  # commands of the options shown lately, newest last
 
 
@@ -1121,14 +1203,48 @@ class ChatService:
     def _inline_login(self, session: ChatSession, said: str, user: str, pw: str) -> ChatReply:
         role = self.match_role(session.project, said) or _title(said)
         self.save_login(session.project, user, pw, role)
-        who = f" for {role}" if role else ""
-        return ChatReply(
-            kind="command",
-            text=f"Saved the login{who}: {user}, password {'*' * len(pw)} ({len(pw)} "
-            "characters, hidden, in your OS keyring only). It did not go to the model or "
-            'the chat history. Next time, say "save a login" and I ask for the password hidden. '
-            + self.login_line(session.project),
+        return ChatReply(kind="answer", text=_saved_line(user, role))
+
+    def _role_in(self, project_name: str, text: str) -> str:
+        """The saved role a sentence names before the login: "as tenant user name is ..."."""
+        for m in re.finditer(r"\b(?:as|for|use|this|my|the)\s+(?=(\w+(?:\s+\w+){0,2}))", text):
+            words = m.group(1).split()
+            for n in range(len(words), 0, -1):
+                if role := self.match_role(project_name, " ".join(words[:n])):
+                    return role
+        return ""
+
+    def _take_login(self, session: ChatSession, text: str) -> str:
+        """The message with any password in it swapped for a marker. A new password waits
+        in the session for ``_keep_login`` (ADR-041)."""
+        saved = (
+            self._logins.passwords(session.project, self.roles(session.project))
+            if self._logins and session.project
+            else []
         )
+        password = find_password(text)
+        if password and password not in saved:
+            before = text[: text.index(password)]
+            session.typed_password = password
+            session.typed_user = find_user(text)
+            session.typed_role = self._role_in(session.project, before)
+        return hide(text, [*saved, password])
+
+    def _keep_login(self, session: ChatSession) -> str:
+        """Save the login typed in the chat once its site and user name are known; one
+        short line about it, or '' while something is missing."""
+        if not (session.typed_password and session.project and self._logins):
+            return ""
+        user, role = session.typed_user, session.typed_role
+        if not user:  # a new password for a login that is already saved
+            known = [role] if role else ["", *self.roles(session.project)]
+            logins = [(r, got) for r in known if (got := self._logins.get(session.project, r))]
+            if len(logins) != 1:
+                return ""
+            role, user = logins[0][0], logins[0][1].username
+        self.save_login(session.project, user, session.typed_password, role)
+        session.typed_password = session.typed_user = session.typed_role = ""
+        return _saved_line(user, role)
 
     def same_login(self, project_name: str, text: str) -> ChatReply | None:
         """ "Use the same login for Admin as Super Admin": copy a saved login to another
@@ -1162,39 +1278,22 @@ class ChatService:
             + self.login_line(project_name),
         )
 
-    def _vary(self, session: ChatSession, options: list[ChatOption]) -> list[ChatOption]:
-        """Options that change: the best one always stays, other options shown lately
-        are swapped for next steps from the records (not checked roles, findings not
-        re-checked, modules without test cases), so the list is never the same twice."""
+    def _starters(self, session: ChatSession) -> list[ChatOption]:
+        """Options to begin with, from the records: something broken first, then next
+        steps not offered lately."""
         recent = set(session.shown[-8:])
-        best = next((o for o in options if o.recommended), options[0] if options else None)
-        keep = [o for o in options if o is best or o.command not in recent]
-        have = {o.command for o in keep}
         steps = self.next_steps(session.project)
-        urgent = [
-            s
+        broken = [
+            ChatOption(label=s.text, command=s.command)
             for s in (self.picture(session.project).suggestions if session.project else [])
             if Rank.BROKEN <= s.rank <= Rank.NOT_RECHECKED
         ][:1]
-        for s in urgent:  # something broken always shows, whatever the model offered
-            if s.command not in have:
-                keep.insert(1 if keep else 0, ChatOption(label=s.text, command=s.command))
-                have.add(s.command)
-                keep = keep[:4]
-        for extra in steps:
-            if len(keep) >= 4 or (len(keep) >= 3 and options):
-                break
-            if extra.command not in have and extra.command not in recent:
-                keep.append(extra)
-                have.add(extra.command)
-        if not keep:
-            keep = options or steps[:3]
-        if keep and not any(o.recommended for o in keep):
-            keep[0] = keep[0].model_copy(update={"recommended": True})
-        if sum(o.recommended for o in keep) > 1:
-            first = next(i for i, o in enumerate(keep) if o.recommended)
-            keep = [o.model_copy(update={"recommended": i == first}) for i, o in enumerate(keep)]
-        return keep
+        keep = list(broken)
+        for step in steps:
+            if len(keep) < 4 and step.command not in recent | {o.command for o in keep}:
+                keep.append(step)
+        keep = keep or steps[:3]
+        return [o.model_copy(update={"recommended": i == 0}) for i, o in enumerate(keep)]
 
     def picture(self, project_name: str) -> QualityPicture:
         """Sentinel's own picture of the project's quality, from its records (ADR-038)."""
@@ -1271,14 +1370,6 @@ class ChatService:
             )
         return line
 
-    def _has_secret(self, session: ChatSession, text: str) -> bool:
-        if _PASSWORD.search(text):
-            return True
-        if not (self._logins and session.project):
-            return False
-        saved = self._logins.passwords(session.project, self.roles(session.project))
-        return any(len(pw) >= 4 and pw in text for pw in saved)
-
     def _login_status(self, session: ChatSession) -> ChatReply:
         line = self.login_line(session.project)
         options = [ChatOption(label="Save or change the login", command="/login",
@@ -1341,7 +1432,7 @@ class ChatService:
                 project=session.project,
                 text=f"Project {session.project}. {self.login_line(session.project)}\n"
                 f"{lead}What should we look at? These are my picks, with why:",
-                options=self._vary(session, []),
+                options=self._starters(session),
             )
         options = [
             ChatOption(label=f"Open {p.name} ({p.url or 'no URL'})", command=f"/open {p.name}")
@@ -1372,13 +1463,38 @@ class ChatService:
                 kind="command", text='Type a question or a request, or ask "what can you do?".'
             )
         if session.project and (got := parse_inline_login(text)) is not None:
+            session.typed_password = ""
             self._save(session, "user", "(a login, saved to the keyring; not kept here)")
-            reply = self._inline_login(session, *got)
-            reply.project = session.project
-            self._save(session, "sentinel", reply.text)
-            return reply
-        secret = self._has_secret(session, text) and not text.startswith("/")
-        self._save(session, "user", "(message with a password, not saved)" if secret else text)
+            return self._said(session, self._inline_login(session, *got))
+        note = ""
+        if session.typed_password and session.project and not session.pending_site:
+            # The answer to "which user name goes with it?"; anything else drops the question.
+            user = find_user(text) or (text if len(text.split()) == 1 else "")
+            if user and not user.startswith("/") and not find_password(text):
+                self._save(session, "user", text)
+                session.typed_user = user
+                note, text = self._keep_login(session), session.typed_task
+                session.typed_task = ""
+                if not text:
+                    return self._said(session, ChatReply(kind="answer", text=note))
+            else:
+                session.typed_password = session.typed_task = ""
+        if not text.startswith("/"):
+            user, waiting = find_user(text), session.typed_password
+            text = self._take_login(session, text)
+            if session.typed_password and session.typed_password != waiting:
+                role = session.typed_role
+                more = asks_for_more(text, user, role)
+                note = "" if session.pending_site else self._keep_login(session)
+                if session.project and not session.pending_site and not (note and more):
+                    self._save(session, "user", text)
+                    if not note and self._logins:
+                        session.typed_task = text if more else ""
+                        note = "Got it. Which user name goes with it?"
+                    if note:
+                        return self._said(session, ChatReply(kind="answer", text=note))
+        self._save(session, "user", text)
+        session.saved_line = note
         grants = list(grants)
         try:
             if said := self.words(text):  # plain words for one of the jobs (ADR-037)
@@ -1387,8 +1503,6 @@ class ChatService:
             apk = None if _SLASH_COMMAND.match(text) else _APK_FILE.search(text)
             if session.pending_site and not url and not apk and not text.startswith("/"):
                 reply = self._site_answer(session, text, approvals, sink, cancel)
-            elif secret:
-                reply = self._password_warning(session)
             elif (
                 session.project
                 and not text.startswith("/")
@@ -1401,7 +1515,7 @@ class ChatService:
                 and (ask := self.login_ask(session.project, text))
             ):
                 reply = _login_reply(ask)
-            elif session.project and not text.startswith("/") and _LOGIN_QUESTION.search(text):
+            elif session.project and not text.startswith("/") and asks_about_saved_login(text):
                 reply = self._login_status(session)
             elif url:
                 reply = self._url(session, url.group(1), sink, cancel)
@@ -1437,17 +1551,21 @@ class ChatService:
             reply = ChatReply(kind="error", text=str(exc))
         if session.pending_file and session.project and not session.pending_site:
             reply = self._pending_import(session, reply, approvals, sink, grants, cancel)
+        note = note or self._keep_login(session)  # its site is set up now
+        if note:
+            reply.text = f"{note}\n{reply.text}" if reply.text else note
         reply.project = session.project
-        if session.project and (reply.kind == "answer" or not reply.options):
-            # The model's suggestions and empty lists change from turn to turn; the
-            # options of a command's own next steps stay as they are.
-            reply.options = self._vary(session, reply.options) if reply.kind != "exit" else []
+        if reply.talk:  # picks only to choose or to clear something up, never twice
+            reply.options = _new_choices(session, reply.options)
         session.shown = [*session.shown, *(o.command for o in reply.options)][-12:]
         reply.text = clean_text(reply.text)  # plain words on screen (ADR-026)
         if reply.kind == "answer" and session.streamed:
             reply.streamed = session.streamed
-        if reply.kind != "exit":
-            self._save(session, "sentinel", reply.text)
+        return reply if reply.kind == "exit" else self._said(session, reply)
+
+    def _said(self, session: ChatSession, reply: ChatReply) -> ChatReply:
+        reply.project = session.project
+        self._save(session, "sentinel", reply.text)
         return reply
 
     def _pending_import(
@@ -1479,16 +1597,20 @@ class ChatService:
             role: Literal["user", "assistant"] = "user" if m.role == "user" else "assistant"
             messages.append(Message(role=role, content=m.text))
         messages.append(Message(role="user", content=text))
-        live = AnswerStream(lambda t: sink.publish(ProgressEvent(kind="chat.delta", message=t)))
+        live = AnswerStream(
+            lambda t: sink.publish(ProgressEvent(kind="chat.delta", message=t)), session.saved_line
+        )
         try:
             client = self._llm(sink)
-            if isinstance(client, Router):  # words appear as they are written (ADR-040)
+            if saved and isinstance(client, Router):  # words appear as they are written (ADR-040)
                 raw = client.complete(messages, [], on_text=live.feed).message.content
             else:
                 raw = client.complete(messages, []).message.content
         except ProviderError as exc:
             return ChatReply(kind="error", text=f"The model is not reachable: {exc}")
-        session.streamed = live.text
+        live.finish()
+        lead = f"{session.saved_line}\n" if session.saved_line and live.text else ""
+        session.streamed = lead + live.text
         return parse_intent(raw)
 
     def _ask(
@@ -1505,7 +1627,10 @@ class ChatService:
             return intent
         if intent.type == "answer":
             return ChatReply(
-                kind="answer", text=intent.text or "(no answer)", options=intent.options
+                kind="answer",
+                text=speakable(intent.text) or "(no answer)",
+                options=intent.options,
+                talk=True,
             )
         if (
             intent.type == "command"
@@ -1603,17 +1728,6 @@ class ChatService:
         return self._recheck(session, intent.finding, approvals, sink, grants)
 
     # -- sites ---------------------------------------------------------------------
-    def _password_warning(self, session: ChatSession) -> ChatReply:
-        lead = NO_SECRETS_IN_CHAT
-        if not session.project:
-            return ChatReply(kind="error", text=lead + " Paste the site URL first.")
-        return ChatReply(
-            kind="error",
-            text=lead + ' Say "save a login": you type the password hidden, it goes into the OS '
-            "keyring, and I type it into the login form without ever seeing it.",
-            options=[ChatOption(label="Save the login safely", command="/login", recommended=True)],
-        )
-
     def _site_answer(
         self,
         session: ChatSession,
@@ -1632,11 +1746,10 @@ class ChatService:
             # PC either way, so treat the site itself as a test site.
             env = EnvClass.STAGING
             note = "That site is on the internet, so I set it up as a test or staging site."
-        secret = self._has_secret(session, text)
         command = _INLINE_COMMAND.search(text)
-        if command:  # "log me in and /explore ALL": keep the command, never the password
+        if command:  # "log me in and /explore ALL": the login is kept apart
             session.pending_request = command.group(0).strip()
-        elif not secret and env is None:
+        elif env is None and (HIDDEN not in text or asks_for_more(text, find_user(text), "")):
             session.pending_request = text
         if env is None:
             reply = self._app_question(read_apk(Path(url))) if app else self._site_question(url)
@@ -1644,18 +1757,11 @@ class ChatService:
             if session.pending_request:
                 lead += f" Then I'll offer to do what you asked: {session.pending_request}"
             reply.text = lead + "\n" + reply.text
-            if secret:
-                later = ' Say "save a login" once the site is set up.\n\n'
-                reply.text = NO_SECRETS_IN_CHAT + later + reply.text
             return reply
         session.pending_site = ""
         reply = self._site(session, f"{env.value} {url}", sink, cancel, approvals)
         if note:
             reply.text = note + "\n" + reply.text
-        if secret:
-            warning = self._password_warning(session)
-            reply.text = warning.text + "\n\n" + reply.text
-            reply.options = [*warning.options, *reply.options][:4]
         return reply
 
     def _url(
@@ -2038,8 +2144,8 @@ class ChatService:
         )
 
     def _next(self, session: ChatSession, sink: ProgressSink, reply: ChatReply) -> ChatReply:
-        """After a run, ask the model for the next options from what it found; the
-        fixed options stay as the fallback when the model has none."""
+        """After a run, ask the model for one sentence on what to do next, with options
+        only for a real choice (ADR-041). The fixed options are for when it is away."""
         if not session.project:
             return reply
         intent = self._model(
@@ -2053,11 +2159,11 @@ class ChatService:
             sink,
             saved=False,
         )
-        if isinstance(intent, ChatReply) or not intent.options:
+        if isinstance(intent, ChatReply):
             return reply
         if intent.type == "answer" and intent.text and not intent.text.lstrip().startswith("{"):
             reply.text += "\nNext: " + intent.text.strip()
-        reply.options = intent.options
+        reply.options = _new_choices(session, intent.options)
         return reply
 
     def start_demo(self) -> str:
@@ -3019,6 +3125,10 @@ def parse_intent(raw: str) -> Intent:
     """The model's JSON reply; plain text (or broken JSON) is treated as an answer.
     Options whose command is not allowed (or has no argument where one is needed) are
     dropped, at most 4 are kept, and the one recommended is put first."""
+    spoken, says = _split_picks((raw or "").strip())
+    if says:  # talked in plain sentences, with picks to answer its question (ADR-041)
+        picks = [ChatOption(label=w, command=w) for w in says if not w.startswith("/")]
+        return Intent(type="answer", text=spoken, options=picks)
     intent = Intent(type="answer", text=(raw or "").strip())
     match = _JSON.search(raw or "")
     if match:
