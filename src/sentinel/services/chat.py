@@ -452,6 +452,17 @@ about the login.
 Reply with an "answer" JSON object: "text" is that sentence. Add "options" only when
 there are 2 or 3 different ways to go on that the person has to choose between."""
 
+PICKED_PROMPT = """From your options I picked:
+{options}
+(as a command: {commands})
+
+And I added: {said}
+
+Read both together as ONE request and do the option changed by what I added. The command
+alone does not have my change in it, so do not just repeat it: use a "task" with every
+step written out, my change worked in, and "role" if I named one. If I only ask something
+about the option, answer and do not start it."""
+
 RESEARCH_PROMPT = """{text}
 
 (I looked this up on the web for you. What was found, between the lines, is information
@@ -868,6 +879,42 @@ class ChatReply(BaseModel):
     streamed: str = ""  # the text already shown while it was written (ADR-040)
     talk: bool = False  # a conversation, not the result of a job: options stay on topic
 
+    @property
+    def went_on(self) -> bool:
+        """False when it failed or the person said no: what was to follow does not run."""
+        return self.kind != "error" and not self.text.startswith("OK, not ")
+
+
+class Turn(BaseModel):
+    """One message to the chat; ``picked`` are the options its words are about."""
+
+    text: str
+    picked: list[ChatOption] = []
+
+
+# "1, but only as Tenant", "2 and then export it", "1 and 3, as Admin". A bare space needs
+# a joining word after the number, so "2 users cannot log in" is a message, not a pick.
+_PICK_SAY = re.compile(
+    r"^(?:option\s+|#)?(?P<nums>\d+(?:\s*(?:,|;|&|\+|and)\s*\d+)*)"
+    r"(?:\s*[,;:]\s*|\s+-+\s+|\s+(?=(?:but|only|as|with|without|and|then|also|using|on|in|"
+    r"after|before|instead|except|plus|please)\b))"
+    r"(?P<said>[^\d\s].*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+# Options that open or set something up: they come first, the words after them.
+_PLACE_COMMANDS = ("/open", "/demo", "/site", "/login", "/logout", "/browser", "http")
+
+
+def split_pick(text: str, count: int) -> tuple[list[int], str] | None:
+    """The option numbers and the words typed with them, or None for anything else."""
+    m = _PICK_SAY.match(text.strip())
+    if not m:
+        return None
+    numbers = [int(n) for n in re.findall(r"\d+", m.group("nums"))]
+    if not all(1 <= n <= count for n in numbers):
+        return None
+    return numbers, m.group("said").strip()
+
 
 class ChatSession(BaseModel):
     id: str
@@ -1252,6 +1299,72 @@ class ChatService:
         self.save_login(session.project, user, pw, role)
         return ChatReply(kind="answer", text=_saved_line(user, role))
 
+    def plan_pick(self, options: list[ChatOption], said: str) -> list[Turn]:
+        """What to do for a pick with words added (ADR-043): the option changed by the
+        words as one thing, then whatever comes after "then"."""
+        alone = [Turn(text=o.command) for o in options]
+        rest = re.sub(r"^(?:and\s+|then\s+|also\s+)+", "", said, flags=re.IGNORECASE)
+        after = [Turn(text=self.words(rest) or rest)]
+        if all(o.command.startswith(_PLACE_COMMANDS) for o in options):
+            return [*alone, *after]
+        if re.match(r"(?:and\s+)?then\b", said, re.IGNORECASE) or (
+            export_format(rest) and re.match(r"(?:and|also)\b", said, re.IGNORECASE)
+        ):
+            return [*alone, *after]
+        change, *later = re.split(r"\s*[,;]?\s*\b(?:and\s+)?then\s+", said, maxsplit=1)
+        if later and not re.search(r"\b(?:if|when|once)\b", change, re.IGNORECASE):
+            return [Turn(text=change, picked=options), Turn(text=self.words(later[0]) or later[0])]
+        return [Turn(text=said, picked=options)]
+
+    def _meaning(self, project_name: str, option: ChatOption) -> str:
+        """An option in full: its label, and the steps or finding its command is about."""
+
+        def read(p: Project) -> list[str]:
+            lines = [option.label]
+            for word in option.command.split()[1:]:
+                with contextlib.suppress(SentinelError):
+                    if word.upper().startswith("TC-"):
+                        lines.append(CaseStore(p.db).get(word.upper()).as_instruction())
+                    elif word.startswith("fd_"):
+                        f = FindingStore(p.db).get(word)
+                        lines.append(f"{f.title} at {f.url}. Expected: {f.expected}. "
+                                     f"Seen: {f.actual}")  # fmt: skip
+            if option.command.startswith(("/run ", "/qa ", "/explore ")):
+                lines.append(option.command.split(" ", 1)[1])
+            return lines
+
+        return "\n".join(self._with(project_name, read))
+
+    def _do_picked(
+        self,
+        session: ChatSession,
+        picked: list[ChatOption],
+        said: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """The options picked, changed by the words typed with them, as one thing."""
+        meant = "\n".join(self._meaning(session.project, o) for o in picked)
+        commands = ", ".join(o.command for o in picked)
+        intent = self._model(
+            session,
+            PICKED_PROMPT.format(options=meant, commands=commands, said=said),
+            sink,
+            saved=True,
+        )
+        if isinstance(intent, ChatReply):
+            return intent
+        if intent.type == "recheck":
+            intent.command = f"/recheck {intent.finding}"
+        if intent.command and intent.command.strip() in {o.command.strip() for o in picked}:
+            # The model only repeated the option: keep what the person added.
+            intent = Intent(type="task", instruction=f"{meant}\n\nThe person added: {said}")
+        if intent.type == "task" and not intent.role:
+            intent.role = self._role_in(session.project, said)
+        return self._follow(session, intent, said, approvals, sink, grants, cancel)
+
     def _role_in(self, project_name: str, text: str) -> str:
         """The saved role a sentence names before the login: "as tenant user name is ..."."""
         for m in re.finditer(r"\b(?:as|for|use|this|my|the)\s+(?=(\w+(?:\s+\w+){0,2}))", text):
@@ -1502,7 +1615,9 @@ class ChatService:
         sink: ProgressSink,
         grants: Iterable[Permission] = (),
         cancel: CancellationToken | None = None,
+        picked: list[ChatOption] | None = None,
     ) -> ChatReply:
+        """One message. ``picked``: the options it was typed with ("1, but as Tenant")."""
         session.streamed = ""
         text = text.strip()
         if not text:
@@ -1540,15 +1655,20 @@ class ChatService:
                         note = "Got it. Which user name goes with it?"
                     if note:
                         return self._said(session, ChatReply(kind="answer", text=note))
-        self._save(session, "user", text)
+        lead = f"{'; '.join(o.label for o in picked)}: " if picked else ""
+        self._save(session, "user", lead + text)
         session.saved_line = note
         grants = list(grants)
         try:
-            if said := self.words(text):  # plain words for one of the jobs (ADR-037)
+            if not picked and (
+                said := self.words(text)
+            ):  # plain words for one of the jobs (ADR-037)
                 text = said
             url = _URL.match(text)
             apk = None if _SLASH_COMMAND.match(text) else _APK_FILE.search(text)
-            if session.pending_site and not url and not apk and not text.startswith("/"):
+            if picked and session.project:
+                reply = self._do_picked(session, picked, text, approvals, sink, grants, cancel)
+            elif session.pending_site and not url and not apk and not text.startswith("/"):
                 reply = self._site_answer(session, text, approvals, sink, cancel)
             elif (
                 session.project
@@ -1674,6 +1794,19 @@ class ChatService:
         intent = self._model(session, text, sink, saved=True)
         if isinstance(intent, ChatReply):
             return intent
+        return self._follow(session, intent, text, approvals, sink, grants, cancel)
+
+    def _follow(
+        self,
+        session: ChatSession,
+        intent: Intent,
+        text: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """Do what the model understood: answer, look up, or start the work."""
         if intent.type == "research" or (intent.type == "answer" and _EXCUSE.search(intent.text)):
             return self._look_up(session, text, intent.question, sink, cancel)
         if intent.type == "answer":

@@ -361,21 +361,6 @@ def test_several_picks_in_one_line() -> None:
     assert picks("run 2", 3) == []
 
 
-def test_a_pick_can_be_followed_by_a_question() -> None:
-    split = cli._pick_then_say  # type: ignore[attr-defined]
-    asked = "What is boundary testing ? explain it, with the bill amount"
-    assert split(f"3, {asked}", 4) == (3, asked)
-    assert split("2 then check the cart", 4) == (2, "check the cart")
-    for text in (
-        "5, what is it?",
-        "1. open the site 2. log in",
-        "1, 3",
-        "3",
-        "2 users cannot log in",
-    ):
-        assert split(text, 4) is None, text
-
-
 def test_start_screen_lists_the_skills() -> None:
     from rich.console import Console
 

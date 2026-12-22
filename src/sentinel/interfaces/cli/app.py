@@ -54,9 +54,11 @@ from sentinel.services.chat import (
     SKILLS,
     ChatOption,
     ChatReply,
+    Turn,
     command_hints,
     mask_inline_login,
     parse_inline_login,
+    split_pick,
 )
 from sentinel.services.qa import QaRunResult
 from sentinel.services.resume import Unfinished
@@ -1567,21 +1569,6 @@ def _picks(text: str, count: int) -> list[int]:
     return numbers if all(1 <= n <= count for n in numbers) else []
 
 
-_PICK_THEN = re.compile(
-    r"^(\d+)\s*(?:[,;]\s*(?:(?:and|then)\s+)?|(?:and|then)\s+)([^\d\s].*)$",
-    re.IGNORECASE | re.DOTALL,
-)
-
-
-def _pick_then_say(text: str, count: int) -> tuple[int, str] | None:
-    """A number and then words: "3, what is boundary testing?" picks option 3 and then
-    asks the question. None for anything else, such as "1. open the site 2. log in"."""
-    m = _PICK_THEN.match(text.strip())
-    if not m or not 1 <= int(m.group(1)) <= count:
-        return None
-    return int(m.group(1)), m.group(2).strip()
-
-
 def _ask_line(label: str, *, secret: bool = False, optional: bool = False) -> str:
     """One answer typed here. A password shows a * for each character typed, so you can
     see it is being taken, but never the characters themselves. ``optional``: Enter
@@ -1684,15 +1671,21 @@ def _chat_loop(
                 return
             if not text:
                 continue
-            picks, said = _picks(text, len(options)), text
-            if not picks and (both := _pick_then_say(text, len(options))):
-                picks, said = [both[0]], both[1]
-            commands = [options[n - 1].command for n in picks]
-            if not picks or said != text:
-                commands.append(services.chat.words(said) or said)  # plain words (ADR-037)
+            picks, said = _picks(text, len(options)), ""
+            if not picks and (both := split_pick(text, len(options))):  # "1, as Tenant"
+                picks, said = both
+            if said:
+                turns = services.chat.plan_pick([options[n - 1] for n in picks], said)
+            elif picks:
+                turns = [Turn(text=options[n - 1].command) for n in picks]
+            else:  # plain words (ADR-037)
+                turns = [Turn(text=services.chat.words(text) or text)]
             for n in picks:
                 console.print(f"[dim]-> {options[n - 1].label}[/]")
-            for command in commands:
+            if any(t.picked for t in turns):
+                console.print(f"[dim]   with: {escape_markup(_masked(said))}[/]")
+            for turn in turns:
+                command, picked = turn.text, turn.picked
                 verb, _, role = command.partition(" ")
                 if verb.lower() in ("/login", "/logout") and parse_inline_login(command) is None:
                     _login(
@@ -1706,9 +1699,9 @@ def _chat_loop(
                     continue
                 try:
                     reply = _background(
-                        lambda cancel, text=command: services.chat.turn(
+                        lambda cancel, text=command, picked=picked: services.chat.turn(
                             session, text, approvals=approvals, sink=sink, grants=allow,
-                            cancel=cancel,
+                            cancel=cancel, picked=picked,
                         )
                     )  # fmt: skip
                 except typer.Exit:  # the error is printed; the chat goes on
@@ -1728,6 +1721,8 @@ def _chat_loop(
                     _login(
                         services, session.project, forget=reply.login.forget, role=reply.login.role
                     )
+                if said and not reply.went_on:  # the first step did not happen
+                    break
     finally:
         services.chat.stop_demo()
 
