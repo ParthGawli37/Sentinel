@@ -18,5 +18,9 @@ Parth: "to make it more human like live chat ... what is necessary".
   model>`). When it is unset, the chat uses the planner's models, so nothing changes
   until a fast model is picked. The chat's models are also backups for the other roles
   (ADR-021).
-- Still to do in B5: cutting in while a run works (Esc already stops it), speaking first
-  when something happens in a run, and referring back to earlier days.
+- Cutting in (Windows terminal): starting to type while Sentinel works stops it after
+  the current step, as Esc does. What was typed is kept and fills the next prompt, so
+  the person just finishes the sentence. Keys typed while an approval question is open
+  are left alone.
+- Still to do in B5: speaking first when something happens in a run, and referring
+  back to earlier days.

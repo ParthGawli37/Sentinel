@@ -477,8 +477,8 @@ def test_esc_stops_a_run_after_the_current_step(monkeypatch: pytest.MonkeyPatch)
 
     from sentinel.runtime.cancellation import CancellationToken
 
-    presses = iter([False, True])
-    monkeypatch.setattr(cli, "_esc_pressed", lambda: next(presses, False))
+    presses = iter(["", "esc"])
+    monkeypatch.setattr(cli, "_keys_during_run", lambda: next(presses, ""))
     seen = threading.Event()
 
     def work(cancel: CancellationToken) -> str:
@@ -499,3 +499,27 @@ def test_the_esc_watcher_leaves_keys_alone_while_a_question_is_asked() -> None:
         assert cli._esc_pressed() is False
     finally:
         ASKING.clear()
+
+
+def test_typing_during_a_run_cuts_in_and_keeps_what_was_typed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sentinel.runtime.cancellation import CancellationToken
+
+    keys = iter(["", "typed"])
+    monkeypatch.setattr(cli, "_keys_during_run", lambda: next(keys, ""))
+
+    def work(cancel: CancellationToken) -> str:
+        while not cancel.cancelled:
+            cancel.wait(0.05)
+        return cancel.reason
+
+    assert "they started typing" in cli._background(work)
+    cli.TYPED_AHEAD.clear()
+    for key in "wait\bt, check bills":
+        cli._take_key(key)  # type: ignore[attr-defined]
+    assert cli._take_key(cli.ESC) == "esc" and cli._take_key("\xe0") == ""  # type: ignore[attr-defined]
+    assert "".join(cli.TYPED_AHEAD) == "wait, check bills"
+    monkeypatch.setattr(cli.console, "input", lambda _prompt: " now")
+    assert cli._read_line("you", None) == "wait, check bills now"  # type: ignore[attr-defined]
+    assert cli.TYPED_AHEAD == []

@@ -103,7 +103,7 @@ not built now.
 
 ## Slice B5: live chat (feels like talking to a person)
 
-Built so far (ADR-040): items 1 and 2. Items 3 to 6 are next.
+Built so far (ADR-040): items 1, 2 and 4 (and 3 in the persona). Items 5 and 6 are next.
 
 What it needs, in order of effect:
 1. Words appear as they are written (streaming), not after the whole answer is done.

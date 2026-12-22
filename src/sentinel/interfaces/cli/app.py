@@ -113,17 +113,40 @@ HeadedOpt = Annotated[bool, typer.Option(help="Show the browser window.")]
 ESC = "\x1b"
 
 
-def _esc_pressed() -> bool:
-    """Windows: was Esc pressed during a run? Keys typed while nothing is being asked are
-    read and dropped; while an approval question is on screen the keys are left alone."""
+TYPED_AHEAD: list[str] = []  # what the person typed while a run worked (ADR-040)
+
+
+def _keys_during_run() -> str:
+    """Windows: "esc" when Esc was pressed during a run, "typed" when the person started
+    typing (kept in TYPED_AHEAD for the next prompt), else "". While an approval question
+    is on screen the keys are left alone."""
     if sys.platform != "win32" or ASKING.is_set():
-        return False
+        return ""
     import msvcrt
 
-    hit = False
+    got = ""
     while msvcrt.kbhit():
-        hit = msvcrt.getwch() == ESC or hit
-    return hit
+        got = _take_key(msvcrt.getwch()) or got
+    return got
+
+
+def _take_key(key: str) -> str:
+    if key == ESC:
+        return "esc"
+    if key in ("\x00", "\xe0"):  # arrows and function keys come as two codes: skip
+        return ""
+    if key == "\b":
+        if TYPED_AHEAD:
+            TYPED_AHEAD.pop()
+        return ""
+    if key.isprintable():
+        TYPED_AHEAD.append(key)
+        return "typed"
+    return ""
+
+
+def _esc_pressed() -> bool:
+    return _keys_during_run() == "esc"
 
 
 def _background[T](work: Callable[[CancellationToken], T]) -> T:
@@ -156,9 +179,16 @@ def _background[T](work: Callable[[CancellationToken], T]) -> T:
     try:
         while worker.is_alive():
             worker.join(0.2)
-            if not cancel.cancelled and _esc_pressed():
+            key = "" if cancel.cancelled else _keys_during_run()
+            if key == "esc":
                 console.print("[yellow]Stopping after the current step...[/]")
                 cancel.cancel("stopped by a person (Esc)")
+            elif key == "typed":  # cutting in, like in a conversation
+                console.print(
+                    "\n[yellow]You started typing: I stop after this step and listen. "
+                    "Finish your message at the prompt.[/]"
+                )
+                cancel.cancel("stopped so the person could talk (they started typing)")
     except KeyboardInterrupt:
         console.print("[yellow]Cancelling after the current step... (Ctrl+C again to quit)[/]")
         cancel.cancel()
@@ -1229,9 +1259,11 @@ class SkillCompleter(Completer):
 def _read_line(prompt: str, session: PromptSession[str] | None) -> str:
     """One line from the person: with skill suggestions in a real terminal, plain
     input otherwise (pipes, tests)."""
+    ahead = "".join(TYPED_AHEAD)  # typed while a run worked: carry it on (ADR-040)
+    TYPED_AHEAD.clear()
     if session is None:
-        return console.input(f"[bold cyan]{prompt}>[/] ")
-    return session.prompt(HTML(f"<ansicyan><b>{escape(prompt)}&gt;</b></ansicyan> "))
+        return ahead + console.input(f"[bold cyan]{prompt}>[/] {escape_markup(ahead)}")
+    return session.prompt(HTML(f"<ansicyan><b>{escape(prompt)}&gt;</b></ansicyan> "), default=ahead)
 
 
 def _hide_typed_password(text: str, prompt: str, session: PromptSession[str] | None) -> None:
