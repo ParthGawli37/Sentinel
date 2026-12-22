@@ -6,7 +6,9 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-ROLES = ("planner", "actor", "backup")  # backup: tried when a role's own models fail
+ROLES = ("planner", "actor", "backup", "chat")
+# backup: tried when a role's own models fail. chat: a fast model for talking in the chat
+# (ADR-040); unset, the chat uses the planner's models.
 
 
 class Settings(BaseModel):

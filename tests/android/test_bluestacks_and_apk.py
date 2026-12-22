@@ -349,7 +349,7 @@ def test_drop_an_apk_pick_test_build_and_the_app_opens(tmp_path: Path) -> None:
     assert opened.project == "notes" and session.project == "notes"
     assert "Notes is installed and open on 127.0.0.1:5555" in opened.text
     assert "A notes app with a sign-in screen." in opened.text
-    assert [o.command for o in opened.options] == ["/qa sign in"]
+    assert opened.options[0].command == "/qa sign in"
     assert [r.action for r in yes.asked] == ["turn on ADB in BlueStacks"]
     target = ProjectStore(home).get("notes").targets[0]
     assert (target.url, target.env, target.apk) == (

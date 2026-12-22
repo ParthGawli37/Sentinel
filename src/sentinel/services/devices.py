@@ -62,6 +62,14 @@ class DeviceService:
     def _ready_devices(self) -> list[Device]:
         return [d for d in self._adb.devices() if d.state == "device"]
 
+    def connected(self) -> list[Device] | None:
+        """Devices ready now, without starting or connecting anything; None when ADB
+        cannot be run here (ADR-039)."""
+        try:
+            return self._ready_devices()
+        except Exception:  # no adb on this PC, or it broke: just say so
+            return None
+
     def list(self) -> list[Device]:
         devices = self._adb.devices()
         if not any(d.state == "device" for d in devices):

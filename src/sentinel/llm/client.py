@@ -169,6 +169,7 @@ class OpenAICompatClient:
         tools: list[ToolSchema],
         on_first: Callable[[], None],
         stop: StopSignal | None = None,
+        on_text: Callable[[str], None] | None = None,
     ) -> Completion:
         """Like ``complete``, but streamed: ``on_first`` is called as soon as the model
         starts answering, so a router can tell a slow model from a dead one (ADR-021).
@@ -226,6 +227,8 @@ class OpenAICompatClient:
                     delta = chunk.choices[0].delta
                     if delta.content:
                         text.append(delta.content)
+                        if on_text is not None:
+                            on_text(delta.content)  # shown as it is written (ADR-040)
                     extra: dict[str, Any] = delta.model_extra or {}
                     for key in ("reasoning_content", "reasoning"):  # thinking models
                         if isinstance(extra.get(key), str):

@@ -191,7 +191,7 @@ def test_declined_and_unreachable_model(shop: Path) -> None:
     reply = down.turn(session, "hi", approvals=_Yes(), sink=RecordingProgressSink())
     assert reply.kind == "error" and "not reachable" in reply.text
     blank = down.turn(session, "  ", approvals=_Yes(), sink=RecordingProgressSink())
-    assert "/help" in blank.text
+    assert "what can you do" in blank.text
 
 
 def test_slash_commands(shop: Path) -> None:
@@ -231,7 +231,9 @@ def test_slash_commands(shop: Path) -> None:
             session, text, approvals=HeadlessApprovalPort(), sink=RecordingProgressSink()
         ).text
 
-    assert "/recheck ID" in say("/help")
+    assert "/recheck ID" in say("/help all")  # the hidden shortcuts too
+    assert "/login [ROLE]" in say("/help commands") and "/recheck" not in say("/help commands")
+    assert "/" not in say("/help").split("For example:")[0] and "save a login" in say("help")
     assert say("/status") == "No runs yet."
     assert say("/findings") == "No findings yet."
     assert "No test cases" in say("/cases")
@@ -255,7 +257,7 @@ def test_slash_commands(shop: Path) -> None:
     assert "Scenario: General" in say("/qa cart")
     assert "TC-01" in say("/cases")
     assert "Approved: TC-01" in say("/approve all")
-    assert "Unknown command" in say("/dance")
+    assert "I don't know /dance" in say("/dance")
     assert (
         chat.turn(
             session, "/exit", approvals=HeadlessApprovalPort(), sink=RecordingProgressSink()
@@ -306,6 +308,7 @@ def test_home_status_and_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         "planner": ["groq:c/llama-8b"],
         "actor": ["groq:a/llama-70b"],
         "backup": [],
+        "chat": [],
     }
     chat._providers.set_routes("actor", ["nim:x"])  # type: ignore[union-attr]
     assert [(n.kind, n.provider) for n in chat.home().needs] == [("key", "nim")]
@@ -347,7 +350,7 @@ def test_paste_url_pick_site_type_first_look_and_options(tmp_path: Path) -> None
     say = lambda text: chat.turn(session, text, approvals=_Yes(), sink=sink)  # noqa: E731
 
     early = say("what can you do?")
-    assert "paste the URL" in early.text and early.options[-1].command == "/demo"
+    assert "paste a site URL" in early.text and early.options[-1].command == "/demo"
     assert "Pick a project first" in say("/status").text
 
     site = say(f"url: {SITE}/")
@@ -357,7 +360,7 @@ def test_paste_url_pick_site_type_first_look_and_options(tmp_path: Path) -> None
     ready = say(site.options[0].command)
     assert ready.project == "shop" and session.project == "shop"
     assert "A shop with a cart page." in ready.text and "A small shop." in ready.text
-    assert [o.command for o in ready.options] == ["/qa cart", "/run Open every page"]
+    assert [o.command for o in ready.options][:2] == ["/qa cart", "/run Open every page"]
     assert ready.options[0].recommended and not ready.options[1].recommended
     look = chat._tasks.list("shop")[0]  # type: ignore[attr-defined]
     assert look.instruction.startswith("First look at") and "(read-only)" in look.instruction
@@ -374,7 +377,7 @@ def test_paste_url_pick_site_type_first_look_and_options(tmp_path: Path) -> None
     assert "shop: https://shop.test" in say("/projects").text
     assert say("/open nope").kind == "error"
     opened = say("/open example")
-    assert opened.project == "example" and opened.options[0].command == "/suggest"
+    assert opened.project == "example" and opened.options[0].command == "/login"
 
 
 def test_demo_schedule_and_case_options(tmp_path: Path) -> None:
@@ -500,7 +503,7 @@ def test_site_type_in_words_logins_and_the_password_guard(tmp_path: Path) -> Non
     )
     assert not any("fake-pass" in m.text for m in history)
     assert "(message with a password, not saved)" in [m.text for m in history]
-    assert "/login" in say("/login").text
+    assert "save a login" in say("/login").text
 
     assert "Saved test login: none" in chat.context("example")
     with pytest.raises(ConfigError):
@@ -791,7 +794,7 @@ def test_auto_learns_designs_runs_and_saves_with_one_yes(shop: Path) -> None:
     assert "shop-test-cases.docx" in reply.text
     assert [o.command for o in reply.options] == ["/findings"]
     again = chat.turn(session, "/auto resume", approvals=yes, sink=RecordingProgressSink())
-    assert again.kind == "error" and "No stopped autonomous job" in again.text
+    assert again.kind == "error" and "No stopped autopilot run" in again.text
     usage = chat.turn(session, "/auto --every 5", approvals=yes, sink=RecordingProgressSink())
     assert usage.kind == "error" and "Usage: /auto" in usage.text
 
@@ -809,7 +812,7 @@ def test_every_skill_on_the_start_screen_is_a_real_command() -> None:
             name = command.split()[0]
             assert f"  {name}" in HELP, name  # documented in /help too
             word = name[1:]
-            assert f'case "{word}"' in handled or f'"{word}"' in handled, name
+            assert any(f in handled for f in (f'case "{word}"', f'"{word}"', f'"{name}"')), name
 
 
 def test_login_questions_demo_urls_and_requests_kept_across_the_site_question(
@@ -853,7 +856,7 @@ def test_login_questions_demo_urls_and_requests_kept_across_the_site_question(
     ready = say("/site staging https://my-app-staging.web.app/login")
     assert session.project == "my-app-staging" and session.pending_request == ""
     assert ready.options[0].command == "/explore ALL" and ready.options[0].recommended
-    assert "save a test account with /login" in ready.text
+    assert 'say "save a login" first' in ready.text
 
     # Asking about the login answers it; it never shows the password.
     status = say("is password saved")
@@ -959,7 +962,6 @@ def test_plain_words_work_like_the_commands(shop: Path) -> None:
             *run,
             said("/runcases TC-02"),
             *run,
-            said("/login"),
             said("/verify fd_1"),  # not allowed from plain words
             said("/explore remap"),  # asks first; refused here
             said("/suite"),
@@ -973,15 +975,15 @@ def test_plain_words_work_like_the_commands(shop: Path) -> None:
     assert "shown live" in say("show me the browser").text
     assert "hidden" in say("hide the browser").text
     saved = say("lock the approved cases as Release 1.4")
-    assert saved.text.startswith('(/suite save "Release 1.4")\nSuite Release 1.4 locked')
+    assert saved.text.startswith("Suite Release 1.4 locked")  # no /command on screen
     ran = say("run the Release 1.4 suite, only Cart")
     assert ran.text.startswith("Suite Release 1.4 (Cart): 1 of 1 passed.")
     assert len(yes.asked) == 1  # the suite asked once itself, nothing more
     again = say("run TC-02 again")
     assert len(yes.asked) == 2 and yes.asked[1].action == "run /runcases TC-02"
     assert "1 of 1 passed" in again.text
-    assert say("save my login").options[0].command == "/login"
-    assert "could not tell" in say("verify fd_1").text
+    assert say("save my login").login is not None  # asked at the hidden prompt, no model
+    assert say("verify fd_1").text == "No finding 'fd_1'."  # said in words, run as such
     assert say("read the menu again", no).text == "OK, not running it."
     listed = say("what suites do I have?")
     assert "Release 1.4: 2 cases" in listed.text

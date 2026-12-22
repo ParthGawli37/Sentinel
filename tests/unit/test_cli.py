@@ -77,6 +77,22 @@ def test_chat_login_is_asked_hidden_and_never_echoed(
     assert "Both a user name and a password are needed." in out.output
 
 
+def test_chat_login_role_keeps_the_login_saved_before(
+    home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
+    _with_fake(monkeypatch, home, http, FakeLLM([]))
+    out = runner.invoke(
+        cli.app,
+        ["chat", "-p", "demo"],
+        input="/login\nroot\nfake-pass-7\n/login Super Admin\n\n\n/logout Super Admin\n/exit\n",
+    )
+    assert out.exit_code == 0, out.output
+    assert "Use the login already saved (root) as Super Admin?" in out.output
+    assert "Kept as the Super Admin login." in out.output and "fake-pass-7" not in out.output
+    assert "Super Admin: root" in " ".join(out.output.split())
+
+
 def test_version() -> None:
     result = runner.invoke(cli.app, ["version"])
     assert result.exit_code == 0 and __version__ in result.output
@@ -294,14 +310,16 @@ def test_bare_sentinel_start_screen_setup_and_numbers(
 ) -> None:
     runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
     _with_fake(monkeypatch, home, http, FakeLLM([]))
-    # provider 1, empty key (skipped), then pick option 1 (open demo), then 2 (status)
-    out = runner.invoke(cli.app, [], input="1\n\n1\n2\n9\n/exit\n")
+    # provider 1, empty key (skipped), then pick option 1 (open demo), then /status
+    out = runner.invoke(cli.app, [], input="1\n\n1\n/status\n9\n/exit\n")
     assert out.exit_code == 0, out.output
     assert "███" in out.output and "No model key is saved" in out.output
     assert "Skipped" in out.output and "Add a key first" in out.output
     assert "-> Open demo (https://demo.test)" in out.output
-    assert "Project demo. No saved login yet" in out.output and "What should I do?" in out.output
-    assert "No runs yet." in out.output
+    assert (
+        "Project demo. No saved login yet" in out.output and "What should we look at?" in out.output
+    )
+    assert "No runs yet." in out.output and "1) Save a test login" in out.output
     assert "★ recommended" in out.output and "Bye." in out.output
 
 
@@ -317,6 +335,7 @@ def test_setup_saves_key_and_models(home: Path, monkeypatch: pytest.MonkeyPatch)
         "planner": ["groq:x/nemotron-a"],
         "actor": ["groq:x/nemotron-a"],
         "backup": [],
+        "chat": [],
     }
 
 
@@ -348,9 +367,11 @@ def test_start_screen_lists_the_skills() -> None:
     out = Console(width=120, record=True, file=io.StringIO())
     out.print(cli._skills_panel())  # type: ignore[attr-defined]
     text = out.export_text()
-    assert "Skills: type one instead of a long message" in text
-    for command in ("/auto A, B", "/qa AREA", "/export excel|word", "/login", "/explore"):
+    assert "Setup and quick actions" in text
+    for command in ("/login", "/models", "/browser show|hide", "/status", "/help"):
         assert command in text
+    for task_command in ("/auto", "/qa", "/export", "/explore"):  # said in words now
+        assert task_command not in text
 
 
 def test_typing_a_slash_suggests_the_skills() -> None:
@@ -364,13 +385,14 @@ def test_typing_a_slash_suggests_the_skills() -> None:
         return [(c.text, c.display_text) for c in found]
 
     everything = shown("/")
-    assert len(everything) > 20 and ("/qa ", "/qa AREA") in everything
-    assert shown("/a") == [
-        ("/approve ", "/approve IDS|all"),
-        ("/auto ", "/auto A, B [--every MIN]"),
-        ("/auto resume", "/auto resume"),
+    assert len(everything) == 10 and ("/login ", "/login [ROLE]") in everything
+    assert ("/qa ", "/qa AREA") not in everything  # testing is said in words
+    assert shown("/lo") == [
+        ("/login ", "/login [ROLE]"),
+        ("/logout ", "/logout [ROLE]"),
+        ("/logs", "/logs"),
     ]
-    assert [t for t, _ in shown("/ex")] == ["/export ", "/explore ", "/exit"]
+    assert [t for t, _ in shown("/ex")] == ["/exit"]
     assert shown("/qa login") == [] and shown("hello") == []
     assert cli._prompt_session() is None  # type: ignore[attr-defined]  # not a terminal in tests
 

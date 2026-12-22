@@ -10,6 +10,7 @@ import sys
 import threading
 from collections.abc import Callable, Iterator
 from datetime import datetime
+from difflib import SequenceMatcher
 from html import escape
 from pathlib import Path
 from typing import Annotated
@@ -20,6 +21,7 @@ from prompt_toolkit import prompt as pt_prompt
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.formatted_text import HTML
+from prompt_toolkit.history import InMemoryHistory
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.markup import escape as escape_markup
@@ -48,7 +50,14 @@ from sentinel.services import (
     build_services,
 )
 from sentinel.services.auto import summary as auto_summary
-from sentinel.services.chat import SKILLS, ChatOption, ChatReply, command_hints
+from sentinel.services.chat import (
+    SKILLS,
+    ChatOption,
+    ChatReply,
+    command_hints,
+    mask_inline_login,
+    parse_inline_login,
+)
 from sentinel.services.qa import QaRunResult
 from sentinel.services.resume import Unfinished
 
@@ -1185,10 +1194,10 @@ FACE = r"""
 EYE = "▄▄▄▄"
 
 GUIDE = (
-    "[bold]Paste a site URL[/], type a [cyan]number[/] to pick "
-    "([yellow]★[/] = recommended), use a [cyan]/skill[/] below, or just type in plain words.\n"
-    "[cyan]/help[/] every command · [cyan]/exit[/] leave · "
-    "Nothing runs until you pick it or say yes. Esc stops a run (Ctrl+C quits)."
+    "[bold]Paste a site URL[/] or just tell me in your own words what to do. "
+    "A [cyan]number[/] picks a suggestion ([yellow]★[/] = my pick).\n"
+    'Not sure? Ask "what can you do?" · Nothing runs until you say yes · '
+    'Esc stops a run · "bye" leaves.'
 )
 
 
@@ -1225,6 +1234,21 @@ def _read_line(prompt: str, session: PromptSession[str] | None) -> str:
     return session.prompt(HTML(f"<ansicyan><b>{escape(prompt)}&gt;</b></ansicyan> "))
 
 
+def _hide_typed_password(text: str, prompt: str, session: PromptSession[str] | None) -> None:
+    """A login typed in one line: redraw that line with the password as *, and take it
+    out of the up-arrow history, so it is not on screen or recalled later."""
+    if sys.stdout.isatty():
+        sys.stdout.write("\x1b[1A\x1b[2K")
+        sys.stdout.flush()
+        console.print(f"[bold cyan]{prompt}>[/] {escape_markup(mask_inline_login(text))}")
+    if session is not None:
+        kept = InMemoryHistory()
+        for line in session.history.get_strings():
+            if line.strip() != text:
+                kept.append_string(line)
+        session.history = kept
+
+
 def _prompt_session() -> PromptSession[str] | None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return None
@@ -1249,8 +1273,8 @@ def _skills_panel() -> Panel:
         blocks.append(f"[bold green]{title}[/]\n{body}")
     for i in range(0, len(blocks), 2):
         grid.add_row(*blocks[i : i + 2], *([""] if i + 1 >= len(blocks) else []))
-    return Panel(grid, title="Skills: type one instead of a long message", expand=False,
-                 border_style="green")  # fmt: skip
+    return Panel(grid, title="Setup and quick actions (for everything else, just say it)",
+                 expand=False, border_style="green")  # fmt: skip
 
 
 def _logo() -> None:
@@ -1315,7 +1339,7 @@ def _logs_command(services: Services, text: str) -> bool:
         console.print(
             "Each step now also shows the technical view (tool, arguments, evidence IDs)."
             if on
-            else "Back to plain words only. The technical view is still in /logs and reports."
+            else "Back to plain words only. The technical view is still in the log and reports."
         )
         return True
     if not words or words[0] not in ("/logs", "/log", "/debug"):
@@ -1348,7 +1372,9 @@ def _offer_unfinished(services: Services) -> str:
             choice = 1 if _pick(2, "  Pick", default=1) == 1 else 3
         if choice == 3:
             services.resume.leave(item.project, item.job_id)
-            console.print("[dim]Left as it is. /auto resume still continues it later.[/]")
+            console.print(
+                '[dim]Left as it is. Say "continue the autopilot run" to pick it up later.[/]'
+            )
             continue
         _continue(services, item)
         opened = item.project
@@ -1372,14 +1398,15 @@ def _home_screen(services: Services) -> None:
     actor = " -> ".join(routes.get("actor") or []) or "[red]not set[/]"
     planner = " -> ".join(routes.get("planner") or []) or "same as actor"
     backup = " -> ".join(routes.get("backup") or []) or "the other role's models"
+    talk = " -> ".join(routes.get("chat") or []) or "same as planner"
     keys = ", ".join(home.keys) or "[red]none[/]"
     browser = "[green]shown live[/]" if home.show_browser else "hidden (background)"
     _logo()
     console.print(
         f"[dim]v{__version__} · QA agent for web and Android · everything stays on this PC[/]\n"
-        f"  models  actor {actor}  ·  planner {planner}  ·  backup {backup}\n"
+        f"  models  actor {actor}  ·  planner {planner}  ·  backup {backup}  ·  chat {talk}\n"
         f"  keys    {keys}\n"
-        f"  browser {browser}  ·  /browser show or /browser hide to switch"
+        f'  browser {browser}  ·  say "show me the browser" or "run in the background"'
     )
     console.print(Panel(GUIDE, expand=False, border_style="green"))
     console.print(_skills_panel())
@@ -1463,13 +1490,25 @@ def _pick(count: int, question: str, default: int = 1) -> int:
         console.print(f"  Type a number from 1 to {count}.")
 
 
+def _already_shown(reply: ChatReply) -> bool:
+    """The answer was written on screen as it came (ADR-040). If another model's answer
+    was used in the end, it differs, and is shown in full."""
+    if not reply.streamed:
+        return False
+    seen, final = " ".join(reply.streamed.split()), " ".join(reply.text.split())
+    return SequenceMatcher(None, seen, final).quick_ratio() >= 0.9
+
+
 def _show_reply(reply: ChatReply) -> list[ChatOption]:
     style = "red" if reply.kind == "error" else "green"
-    console.print(f"[bold {style}]sentinel>[/]")
-    if reply.kind == "answer":
-        console.print(Markdown(reply.text))
+    if _already_shown(reply):
+        console.print()  # end the line it was written on
     else:
-        console.print(reply.text, markup=False, highlight=False)
+        console.print(f"[bold {style}]sentinel>[/]")
+        if reply.kind == "answer":
+            console.print(Markdown(reply.text))
+        else:
+            console.print(reply.text, markup=False, highlight=False)
     for i, o in enumerate(reply.options, 1):
         star = " [yellow]★ recommended[/]" if o.recommended else ""
         console.print(f"  [bold cyan]{i})[/] {o.label}{star}", highlight=False)
@@ -1490,11 +1529,14 @@ def _picks(text: str, count: int) -> list[int]:
     return numbers if all(1 <= n <= count for n in numbers) else []
 
 
-def _ask_line(label: str, *, secret: bool = False) -> str:
+def _ask_line(label: str, *, secret: bool = False, optional: bool = False) -> str:
     """One answer typed here. A password shows a * for each character typed, so you can
-    see it is being taken, but never the characters themselves."""
+    see it is being taken, but never the characters themselves. ``optional``: Enter
+    alone is an answer."""
     if sys.stdin.isatty() and sys.stdout.isatty():
         return pt_prompt(f"{label}: ", is_password=secret)
+    if optional:
+        return str(typer.prompt(label, default="", show_default=False, hide_input=secret))
     return typer.prompt(label, hide_input=secret)
 
 
@@ -1502,7 +1544,7 @@ def _login(services: Services, project: str, *, forget: bool, role: str = "") ->
     """Ask for a test login here, so the password never goes through the chat.
     ``/login Tenant`` saves the login for that role (ADR-033)."""
     if not project:
-        console.print("Paste the site's URL first, then type /login.")
+        console.print('Paste the site\'s URL first, then say "save a login".')
         return
     if forget:
         done = services.chat.forget_login(project, role)
@@ -1511,16 +1553,35 @@ def _login(services: Services, project: str, *, forget: bool, role: str = "") ->
     who = f" as {role}" if role else ""
     console.print(
         f"[dim]Test account for {project}{who}. It is kept in your OS keyring and only "
-        "typed into the site's login form. For another role, type /login ROLE "
-        "(e.g. /login Tenant).[/]"
+        "typed into the site's login form. For another role, say \"save a login for "
+        'Tenant".[/]'
     )
+    old = services.chat.unnamed_login(project) if role else ""
+    if old and not any(r.lower() == role.lower() for r in services.chat.roles(project)):
+        try:
+            keep = _ask_line(
+                f"Use the login already saved ({old}) as {role}? [Y/n]", optional=True
+            ).strip()
+            if keep.lower() in ("", "y", "yes"):
+                pick = _ask_line(
+                    f"Role to choose in the site's login list (Enter for '{role}')", optional=True
+                ).strip()
+                services.chat.name_login(project, role, pick)
+                console.print(
+                    f"[green]Kept as the {role} login.[/] No password typed again. "
+                    f"{services.chat.login_line(project)}"
+                )
+                return
+        except (typer.Abort, EOFError, KeyboardInterrupt):
+            console.print("\nNot saved.")
+            return
     try:
         username = _ask_line("User name (email or mobile number)").strip()
         password = _ask_line("Password (shown as *)", secret=True)
         pick = ""
         if role:
             pick = _ask_line(
-                f"Role to choose in the site's login list (Enter for '{role}')"
+                f"Role to choose in the site's login list (Enter for '{role}')", optional=True
             ).strip()
         services.chat.save_login(project, username, password, role, pick)
     except (typer.Abort, EOFError, KeyboardInterrupt):
@@ -1550,7 +1611,6 @@ def _chat_loop(
         raise _fail(exc) from exc
     if not start:
         console.print(Panel(GUIDE, title=f"Sentinel chat · {session.project}", expand=False))
-        console.print(_skills_panel())
     for m in session.history[-6:]:
         who = "[bold cyan]you[/]" if m.role == "user" else "[bold green]sentinel[/]"
         console.print(f"[dim]{who}: {m.text[:200]}[/]")
@@ -1558,26 +1618,30 @@ def _chat_loop(
     sink = ConsoleProgressSink(console)
     options = _show_reply(services.chat.welcome(session))
     typing = _prompt_session()
-    if typing is not None:
-        console.print("[dim]Tip: type / to see the skills, /a for those starting with a.[/]")
     try:
         while True:
             where = f" ({session.project})" if session.project else ""
             try:
                 console.print()
                 text = _read_line(f"you{where}", typing).strip()
+                if parse_inline_login(text) is not None:
+                    _hide_typed_password(text, f"you{where}", typing)
             except (EOFError, KeyboardInterrupt):
                 console.print("\nBye.")
                 return
             if not text:
                 continue
             picks = _picks(text, len(options))
-            commands = [options[n - 1].command for n in picks] if picks else [text]
+            commands = (
+                [options[n - 1].command for n in picks]
+                if picks
+                else [services.chat.words(text) or text]  # plain words (ADR-037)
+            )
             for n in picks:
                 console.print(f"[dim]-> {options[n - 1].label}[/]")
             for command in commands:
                 verb, _, role = command.partition(" ")
-                if verb.lower() in ("/login", "/logout"):
+                if verb.lower() in ("/login", "/logout") and parse_inline_login(command) is None:
                     _login(
                         services,
                         session.project,
@@ -1597,13 +1661,20 @@ def _chat_loop(
                 except typer.Exit:  # the error is printed; the chat goes on
                     console.print(
                         "[yellow]That stopped early. You are still in the chat: "
-                        "/auto resume continues an autonomous run.[/]"
+                        'say "continue the autopilot run" to pick a hands-off run up again.[/]'
                     )
                     break
                 if reply.kind == "exit":
                     console.print(reply.text)
                     return
+                if sink.speaking and not _already_shown(reply):
+                    console.print("\n[dim](another model answered; its answer:)[/]")
+                sink.speaking = False
                 options = _show_reply(reply)
+                if reply.login is not None:  # asked in plain words: ask it here, hidden
+                    _login(
+                        services, session.project, forget=reply.login.forget, role=reply.login.role
+                    )
     finally:
         services.chat.stop_demo()
 
