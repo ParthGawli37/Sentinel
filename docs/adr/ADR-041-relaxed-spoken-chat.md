@@ -31,6 +31,9 @@ and the "broken always shows" rule of ADR-038 for conversations.
   next step is one sentence, with options only for a real choice. The start screen still
   offers first steps, and setup questions still list their answers.
 
+- From the second test: "3, what is boundary testing?" picks option 3 and then answers the
+  question. The chat model runs at temperature 0.7, the agent stays at 0.2.
+
 ## Limits
 
 - A plain word given as "the password is sunshine" counts as a password only when it ends

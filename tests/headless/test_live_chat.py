@@ -104,6 +104,20 @@ def test_the_chat_role_uses_its_own_fast_model_else_the_planners(tmp_path: Path)
     assert "nim:fast" in providers.router("actor").labels  # also a backup, like any model
 
 
+def test_the_chat_talks_more_freely_than_the_agent_works(tmp_path: Path) -> None:
+    from sentinel.llm.client import OpenAICompatClient
+
+    providers = ProviderService(tmp_path, {"NVIDIA_API_KEY": "k"})
+    providers.set_routes("planner", ["nim:big"])
+
+    def heat(role: str) -> float:
+        client = providers.router(role)._chain[0][1]  # type: ignore[attr-defined]
+        assert isinstance(client, OpenAICompatClient)
+        return client.temperature
+
+    assert heat("chat") > heat("planner") == 0.2
+
+
 def test_the_terminal_does_not_print_an_answer_twice() -> None:
     from sentinel.interfaces.cli.app import _already_shown  # type: ignore[attr-defined]
     from sentinel.services.chat import ChatReply

@@ -225,3 +225,9 @@ def test_the_voice_and_no_invented_limits_come_last_in_the_prompt(tmp_path: Path
 
 def test_a_long_reason_is_cut_between_words() -> None:
     assert _short("Onboard society with missing fields", 24) == "Onboard society with..."
+
+
+def test_it_is_told_never_to_hide_behind_the_project(tmp_path: Path) -> None:
+    _shop(tmp_path)
+    system = _build(tmp_path, FakeLLM([]), MemoryKeyStore(), []).context("shop")
+    assert "Never say you are limited to this\nproject" in system

@@ -103,6 +103,8 @@ not built now.
 
 ## Slice B5: live chat (feels like talking to a person)
 
+Web research on its own (ADR-042), asked for on 22 Dec after the second test.
+
 After Parth's first text-chat test: relaxed logins, spoken answers, and picks
 only when there is a choice to make (ADR-041).
 

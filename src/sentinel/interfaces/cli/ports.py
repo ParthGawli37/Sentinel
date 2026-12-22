@@ -165,6 +165,8 @@ class ConsoleProgressSink:
                 c.print(f"[bold {colour}]Result[/] {event.message}")
             case "investigate.step":
                 c.print(f"\n[bold magenta]Investigating[/] {escape(event.message)}", soft_wrap=True)
+            case "research.step":
+                c.print(f"[dim]Looking it up online: {escape(event.message)}[/]", soft_wrap=True)
             case "app.step":
                 c.print(f"[bold green]App[/] {escape(event.message)}", soft_wrap=True)
             case "explore.map":

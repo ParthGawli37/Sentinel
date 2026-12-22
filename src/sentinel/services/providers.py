@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import threading
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 from pydantic import BaseModel
 
-from sentinel.core.errors import ConfigError, SentinelError
+from sentinel.core.errors import ConfigError, ProviderError, SentinelError
 from sentinel.llm.client import LLMClient, OpenAICompatClient
 from sentinel.llm.exam import ExamResult, run_exam
 from sentinel.llm.providers import PROVIDERS, ModelRoute, get_provider, resolve_key
@@ -68,6 +70,8 @@ ClientFactory = Callable[[ModelRoute, bool], LLMClient]
 # chat; the last route of a chain waits longer and retries.
 FIRST_TIMEOUT = 60.0  # a silent route is hedged after a few seconds anyway (router)
 LAST_TIMEOUT = 90.0
+TEMPERATURE = 0.2
+CHAT_TEMPERATURE = 0.7  # talking needs some life; the agent stays careful (ADR-041)
 
 
 class ProviderService:
@@ -188,7 +192,9 @@ class ProviderService:
                 "  sentinel models list nim\n"
                 "  sentinel models use actor nim:<model-id>"
             )
-        make = factory or self._client
+        make = factory or partial(
+            self._client, temperature=CHAT_TEMPERATURE if role == "chat" else TEMPERATURE
+        )
         usable: list[ModelRoute] = []
         for spec in self.chain(role, specs):
             route = ModelRoute.parse(spec)
@@ -350,11 +356,32 @@ class ProviderService:
         """Configured key values, so they can be redacted everywhere."""
         return [k for p in PROVIDERS.values() if p.key_env and (k := self._env.get(p.key_env))]
 
+    def web_search(self, question: str) -> str:
+        """Search the web with the first saved provider that has its own search
+        (ADR-042), largest model first."""
+        problem = ""
+        for provider in PROVIDERS.values():
+            if not provider.search_tool or resolve_key(provider, self._env) is None:
+                continue
+            fitting = [
+                m for m in self.list_models(provider.name) if re.search(provider.search_models, m)
+            ]
+            fitting.sort(key=lambda m: int(re.findall(r"\d+", m)[-1]), reverse=True)
+            for model in fitting:
+                route = ModelRoute(provider=provider.name, model=model)
+                try:
+                    return self._client(route).web_search(question, provider.search_tool)
+                except ProviderError as exc:
+                    problem = str(exc)
+        raise ProviderError(problem or "web search needs a Groq key, and none is saved")
+
     def client(self, spec: str) -> OpenAICompatClient:
         """One model's client with its saved key (diagnostics, e.g. the stream-stop check)."""
         return self._client(ModelRoute.parse(spec))
 
-    def _client(self, route: ModelRoute, last: bool = True) -> OpenAICompatClient:
+    def _client(
+        self, route: ModelRoute, last: bool = True, temperature: float = TEMPERATURE
+    ) -> OpenAICompatClient:
         provider = get_provider(route.provider)
         key = resolve_key(provider, self._env)
         if key is None:
@@ -366,4 +393,5 @@ class ProviderService:
             model=route.model,
             timeout=LAST_TIMEOUT if last else FIRST_TIMEOUT,
             max_retries=1 if last else 0,
+            temperature=temperature,
         )

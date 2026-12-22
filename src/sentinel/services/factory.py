@@ -29,6 +29,7 @@ from sentinel.services.projects import ProjectService
 from sentinel.services.providers import ProviderService
 from sentinel.services.qa import QAService
 from sentinel.services.reports import FindingsService, ReportService
+from sentinel.services.research import ResearchService
 from sentinel.services.resume import ResumeService
 from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskService
@@ -194,8 +195,18 @@ def build_services(
         reporter=lambda project, task: Path(reports.build(project, task).html),
         guide=guide.build,
     )
+
+    def private(name: str) -> list[str]:
+        saved = [logins.get(name, role) for role in ["", *_roles(home, name)]]
+        return [
+            *providers.secrets(),
+            *(v for got in saved if got is not None for v in (got.username, got.password)),
+        ]
+
+    research = ResearchService(home, search=providers.web_search, private=private)
     chat = ChatService(
         home,
+        research=research,
         llm=talk,
         tasks=tasks,
         qa=qa,

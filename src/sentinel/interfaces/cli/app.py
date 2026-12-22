@@ -1567,6 +1567,21 @@ def _picks(text: str, count: int) -> list[int]:
     return numbers if all(1 <= n <= count for n in numbers) else []
 
 
+_PICK_THEN = re.compile(
+    r"^(\d+)\s*(?:[,;]\s*(?:(?:and|then)\s+)?|(?:and|then)\s+)([^\d\s].*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _pick_then_say(text: str, count: int) -> tuple[int, str] | None:
+    """A number and then words: "3, what is boundary testing?" picks option 3 and then
+    asks the question. None for anything else, such as "1. open the site 2. log in"."""
+    m = _PICK_THEN.match(text.strip())
+    if not m or not 1 <= int(m.group(1)) <= count:
+        return None
+    return int(m.group(1)), m.group(2).strip()
+
+
 def _ask_line(label: str, *, secret: bool = False, optional: bool = False) -> str:
     """One answer typed here. A password shows a * for each character typed, so you can
     see it is being taken, but never the characters themselves. ``optional``: Enter
@@ -1669,12 +1684,12 @@ def _chat_loop(
                 return
             if not text:
                 continue
-            picks = _picks(text, len(options))
-            commands = (
-                [options[n - 1].command for n in picks]
-                if picks
-                else [services.chat.words(text) or text]  # plain words (ADR-037)
-            )
+            picks, said = _picks(text, len(options)), text
+            if not picks and (both := _pick_then_say(text, len(options))):
+                picks, said = [both[0]], both[1]
+            commands = [options[n - 1].command for n in picks]
+            if not picks or said != text:
+                commands.append(services.chat.words(said) or said)  # plain words (ADR-037)
             for n in picks:
                 console.print(f"[dim]-> {options[n - 1].label}[/]")
             for command in commands:
