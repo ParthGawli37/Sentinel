@@ -2,7 +2,7 @@
 
 Models do not always follow style rules, so the screen gets a deterministic clean-up:
 JSON tool calls become nothing, tool names become plain verbs, element numbers and
-evidence IDs go (they stay in logs and reports). URLs, finding IDs (fd_...), test case
+evidence IDs go (they stay in logs and reports). URLs, bug codes (BUG-01), test case
 IDs (TC-..) and task IDs stay, because people type them.
 """
 

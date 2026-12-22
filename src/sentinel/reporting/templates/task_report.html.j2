@@ -100,7 +100,7 @@
       <tr>
         <td class="num">{{ loop.index }}</td>
         <td><span class="sev sev-{{ f.severity.value }}">{{ f.severity.value }}</span></td>
-        <td><a href="#{{ f.id }}">{{ f.title }}</a></td>
+        <td><a href="#{{ f.id }}">{{ f.code }} {{ f.title }}</a></td>
         <td><span class="status status-{{ f.status.value }}">{{ f.status.value }}</span></td>
         {% set page = r.finding_page(f) %}<td class="small">{% if page %}<a href="{{ page }}">{{ page.rstrip('/').split('/')[-1] or page }}</a>{% else %}<span class="muted">-</span>{% endif %}</td>
         <td class="num">{{ f.evidence_ids | length }}</td>
@@ -117,7 +117,7 @@
       <span class="sev sev-{{ f.severity.value }}">{{ f.severity.value }}</span>
       <span class="status status-{{ f.status.value }}">{{ f.status.value }}</span>
       <h3>{{ loop.index }}. {{ f.title }}</h3>
-      {% set page = r.finding_page(f) %}<div class="muted small">{{ f.id }}{% if page %} · <a href="{{ page }}">{{ page }}</a>{% endif %}</div>
+      {% set page = r.finding_page(f) %}<div class="muted small">{{ f.code }}{% if page %} · <a href="{{ page }}">{{ page }}</a>{% endif %}</div>
       <dl>
         <dt>What</dt><dd>{{ f.description }}</dd>
         <dt>Expected</dt><dd>{{ f.expected }}</dd>

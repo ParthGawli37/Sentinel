@@ -10,7 +10,14 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
-_ID = r"(?:fd|task)_[0-9a-f]{6,}"
+from sentinel.reporting.bugs import bug_code, bug_number
+
+_ID = r"(?:(?:fd|task)_[0-9a-f]{6,}|bug[\s#-]*\d+)"
+_BUGS = r"(?:bugs|findings|defects|issues)"
+_ALL = (
+    rf"(?:them(?:\s+all)?|(?:all\s+)?(?:of\s+)?(?:the\s+|these\s+|those\s+|my\s+)?(?:open\s+)?"
+    rf"{_BUGS})"
+)
 _CASES = r"TC-\d+(?:\s*(?:,|and|&|\s)\s*TC-\d+)*"
 
 
@@ -50,11 +57,52 @@ _ROUTES: list[tuple[re.Pattern[str], str]] = [
         _one(rf"(?P<id>{_ID})\s+is\s+(?:not\s+a\s+bug|not\s+real|wrong|a\s+false\s+alarm|fine)"),
         "/reject {id}",
     ),
-    (_one(rf"(?:re-?check|check|test|try)\s+(?P<id>{_ID})(?:\s+again)?"), "/recheck {id}"),
+    (
+        _one(rf"(?:re-?check|check|test|try|verify|confirm)\s+(?P<id>{_ID})(?:\s+again)?"),
+        "/recheck {id}",
+    ),
+    (  # "verify them are they bug"
+        _one(
+            rf"(?:(?:re-?check|verify|confirm)\s+{_ALL}(?:\s+again)?|"
+            rf"check\s+(?:all\s+(?:of\s+)?(?:the\s+)?{_BUGS}|the\s+{_BUGS}\s+again))"
+            r"(?:\s*,?\s*(?:if\s+)?(?:are\s+they|they\s+are)(?:\s+(?:really|real|actual))*"
+            r"(?:\s+bugs?)?)?\??|"
+            r"(?:check|see|verify)\s+(?:if|whether)\s+(?:they|these|those)\s+are"
+            r"(?:\s+(?:really|real|actual))*(?:\s+bugs?)?\??|"
+            r"are\s+(?:they|these|those)\s+(?:real|really|actual)(?:\s+bugs?)?\??"
+        ),
+        "/recheck all",
+    ),
+    (
+        re.compile(
+            r"^\s*(?:please\s+|pls\s+|can\s+you\s+|could\s+you\s+|now\s+)*fix\s+"
+            rf"(?:(?:all|the|these|those|my|of|open)\s+)*(?:bugs?|{_BUGS}|{_ID})\b",
+            re.IGNORECASE,
+        ),
+        "/fix",
+    ),
+    (
+        _one(rf"(?P<id>{_ID})\s+is\s+(?:the\s+)?same\s+(?:bug\s+)?as\s+(?P<other>{_ID})"),
+        "/same {id} {other}",
+    ),
+    (
+        _one(
+            rf"(?:(?:make|set|mark|rate)\s+)?(?P<id>{_ID})\s+(?:(?:is|as|to)\s+)?(?:only\s+)?"
+            r"(?P<level>critical|high|medium|low)(?:\s+(?:severity|priority))?"
+        ),
+        "/severity {id} {level}",
+    ),
+    (_one(r"what\s+(?:did|have)\s+we\s+agreed?(?:\s+on)?\??"), "/agreed"),
+    (
+        _one(r"forget\s+(?:what\s+we\s+agreed(?:\s+on)?|our\s+agreements?)"),
+        "/agreed forget",
+    ),
     (
         _one(
             r"(?:what|which|show|list)(?:\s+me)?\s+(?:the\s+)?(?:bugs|findings|defects|issues)"
-            r"(?:\s+(?:did\s+you\s+find|have\s+you\s+found|found|are\s+open))?\??"
+            r"(?:\s+(?:did\s+you\s+find|have\s+you\s+found|found|are\s+open))?"
+            r"(?:\s+(?:by|in|with|sorted\s+by)\s+(?:order\s+of\s+)?(?:severity|priority)"
+            r"(?:\s+order)?)?\??"
         ),
         "/findings",
     ),
@@ -140,6 +188,9 @@ def plain_command(text: str, projects: Iterable[str] = ()) -> str:
         if m := pattern.match(text):
             groups = {k: " ".join(re.split(r"\s*(?:,|and|&)\s*|\s+", v)) for k, v in
                       m.groupdict().items() if v}  # fmt: skip
+            for name in ("id", "other"):
+                if number := bug_number(groups.get(name, "")):
+                    groups[name] = bug_code(number)
             return command.format(**groups)
     if (m := _OPEN.match(text)) and (name := m.group("name").strip().lower()):
         for project in projects:

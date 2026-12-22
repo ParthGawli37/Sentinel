@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from collections.abc import Callable
@@ -10,8 +11,10 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field, field_validator
 
+from sentinel.core.errors import NotFoundError
 from sentinel.policy.engine import Permission
-from sentinel.reporting.findings import FindingStore, Severity
+from sentinel.reporting.bugs import SEVERITY_RULE, Severity
+from sentinel.reporting.findings import FindingStore
 from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
 from sentinel.workspace.knowledge import KnowledgeStore, NavItem, NavStatus, Workflow
 
@@ -24,14 +27,18 @@ class ScreenTracker:
 
 
 class FindingArgs(BaseModel):
-    title: str = Field(description="Short title of the problem.")
-    severity: Severity
+    title: str = Field(description="Short title: what is wrong and where, in the words on screen.")
+    severity: Severity = Field(description=SEVERITY_RULE)
     description: str = Field(description="What is wrong and how to reproduce it.")
     expected: str
     actual: str
     evidence_ids: list[str] = Field(
         default_factory=list[str],
         description="Evidence IDs (from earlier observations) that show the problem.",
+    )
+    same_as: str = Field(
+        default="",
+        description="Code of a bug already in the list (BUG-03) when this is that same bug.",
     )
 
     @field_validator("evidence_ids", mode="before")
@@ -147,7 +154,7 @@ def common_tools(
 
         def link(ids: list[str]) -> None:
             cited = [i for i in a.evidence_ids if i.startswith("ev_")]
-            findings.add(
+            found = findings.add(
                 task_id=ctx.task_id,
                 title=a.title,
                 severity=a.severity,
@@ -157,6 +164,9 @@ def common_tools(
                 url=where,
                 evidence_ids=[*ids[1:], *cited] or ids,
             )
+            if a.same_as.strip():
+                with contextlib.suppress(NotFoundError):  # a code the model made up
+                    findings.merge(found.id, a.same_as)
 
         return ToolOutput(
             observation=f"Finding recorded (unverified): {a.title}",

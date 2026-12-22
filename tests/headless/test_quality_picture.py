@@ -75,7 +75,7 @@ def test_broken_comes_first_and_every_pick_says_why(tmp_path: Path) -> None:
 
     pic = picture(p, ["Tenant"], has_login=True)
     commands = [s.command for s in pic.suggestions]
-    assert commands[:3] == [f"/runcases {cart.id}", f"/recheck {high.id}", f"/recheck {low.id}"]
+    assert commands[:3] == [f"/runcases {cart.id}", f"/recheck {high.code}", f"/recheck {low.code}"]
     assert pic.suggestions[1].rank is Rank.BROKEN and pic.suggestions[2].rank is Rank.NOT_RECHECKED
     assert "total shows 0" in pic.suggestions[0].why
     assert commands[3] == f"/runcases {login.id}" and "flaky" in pic.suggestions[3].why
@@ -119,7 +119,7 @@ def test_the_chat_opens_with_since_last_time(tmp_path: Path) -> None:
     session = chat.start("shop")
     hello = chat.welcome(session)
     assert "Since last time:\n- Last run just now failed: Cart did not load." in hello.text
-    assert hello.options[0].command == f"/recheck {found.id}" and hello.options[0].recommended
+    assert hello.options[0].command == f"/recheck {found.code}" and hello.options[0].recommended
     reply = chat.turn(
         session, "tell me about the cart", approvals=_Yes(), sink=RecordingProgressSink()
     )

@@ -97,7 +97,7 @@ class Replayer:
             self._sink.publish(
                 ProgressEvent(
                     kind="replay.step",
-                    message=f"{step.tool} (was step {step.seq})",
+                    message=obs.plain or step.tool.replace("_", " "),
                     data={"task_id": task_id, "ok": obs.ok, "evidence": obs.evidence_ids},
                 )
             )

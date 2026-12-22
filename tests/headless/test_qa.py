@@ -180,7 +180,7 @@ def test_design_approve_run_recheck_report(shop: Path) -> None:
     assert cases_ws["E5"].value == "Home page loads"
     assert [cases_ws.cell(row=r, column=13).value for r in (5, 6)] == ["Pass", "Fail"]
     assert str(wb["Summary"]["C17"].value).startswith("=")  # live formula, not pasted
-    assert wb["Defects"]["A5"].value == "BUG-001"
+    assert wb["Defects"]["A5"].value == "BUG-01"
     assert not any(
         "{{" in str(c.value) for ws in wb.worksheets for row in ws.iter_rows() for c in row
     )

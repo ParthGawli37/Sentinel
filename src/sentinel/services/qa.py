@@ -10,9 +10,11 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import re
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -48,7 +50,7 @@ from sentinel.reporting.html import render_qa
 from sentinel.reporting.qa import QaReport, build_qa_report
 from sentinel.reporting.qa_docs import QaDocData, build_doc_data, fill_excel, fill_word, templates
 from sentinel.runtime.cancellation import CancellationToken
-from sentinel.services.tasks import TaskService
+from sentinel.services.tasks import TaskService, role_of
 from sentinel.tools.contract import ToolSpec
 from sentinel.tools.qa import CaseOutcome, design_tools, result_tools
 from sentinel.workspace.knowledge import KnowledgeStore
@@ -89,6 +91,24 @@ step; if they went somewhere else, tell them with `wait_for_person` how to get b
 (for example: That is the Notices page; click 'Bills' in the left menu instead).
 Never click or type for them. At the end compare the page with the expected result,
 call `case_result` (passed, failed or blocked, citing evidence IDs), then `finish`."""
+
+
+log = logging.getLogger(__name__)
+
+LOOK_PROMPT = """Look again at one bug from an earlier run: is it still there?
+Bug: {title}
+Page: {page}
+How to see it: {how}
+Expected: {expected}
+What was seen then: {actual}
+
+Open that page (log in if it asks and `browser_login` is offered) and do only what is
+needed to see this one thing. Do not test anything else and do not record a finding. Do
+not save, send, delete or pay unless the bug cannot be seen without it. Then call
+`finish` with one or two plain sentences on what you saw, quoting any error text exactly:
+passed = true if it works as expected now, passed = false if the bug is still there. If
+you could not get to the place, start the summary with "Could not check"."""
+_NO_LOOK = re.compile(r"\s*could\s?n[o']t\s+check|\s*could not check", re.IGNORECASE)
 
 
 class GuidedApprovals:
@@ -147,10 +167,25 @@ class SuiteRunResult(BaseModel):
     run: QaRunResult
 
 
+class BugOutcome(StrEnum):
+    REAL = "real"  # the recording showed it again: confirmed
+    STILL_THERE = "still there"  # seen on the page by the model: a person decides
+    NOT_SEEN = "not seen"
+    NOT_CHECKED = "not checked"
+
+
 class RecheckReport(BaseModel):
     finding: Finding
     replay_task: str
     result: RecheckResult
+
+
+class BugCheck(BaseModel):
+    """What checking one bug again showed (ADR-044)."""
+
+    finding: Finding
+    outcome: BugOutcome
+    saw: str  # one plain sentence
 
 
 class QAService:
@@ -681,8 +716,17 @@ class QAService:
             grants=grants,
             upto_seq=upto,
         )
+        # Only what the steps this bug cites showed: an unrelated error that is on every
+        # page must not confirm it.
+        cited = [
+            s for s in replay.original
+            if s.tool != "record_finding" and set(s.evidence_ids) & set(finding.evidence_ids)
+        ]  # fmt: skip
         verdict = compare(
-            replay.original, replay.replayed, completed=replay.completed, actual=finding.actual
+            cited or replay.original,
+            replay.replayed,
+            completed=replay.completed,
+            actual=finding.actual,
         )
         if (
             verdict.verdict is RecheckVerdict.REPRODUCED
@@ -694,6 +738,85 @@ class QAService:
                 lambda p: FindingStore(p.db).set_status(finding.id, Verification.VERIFIED, note),
             )
         return RecheckReport(finding=finding, replay_task=replay.task_id, result=verdict)
+
+    LOOK_STEPS = 15  # looking at one bug's page is a short job
+
+    def check_bugs(
+        self,
+        project_name: str,
+        codes: Iterable[str],
+        *,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: Iterable[Permission] = (),
+        cancel: CancellationToken | None = None,
+    ) -> list[BugCheck]:
+        """Check bugs one after another; a problem with one never stops the rest."""
+        codes, grants = list(codes), list(grants)
+        cancel = cancel or CancellationToken()
+        out: list[BugCheck] = []
+        for i, code in enumerate(codes, 1):
+            if cancel.cancelled:
+                break
+            bug = self._with(project_name, lambda p, c=code: FindingStore(p.db).get(c))
+            sink.publish(
+                ProgressEvent(
+                    kind="bug.check", message=f"{i} of {len(codes)}: {bug.code} {bug.title}"
+                )
+            )
+            out.append(self._check_bug(project_name, bug, approvals, sink, grants, cancel))
+        return out
+
+    def _check_bug(
+        self,
+        project_name: str,
+        bug: Finding,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken,
+    ) -> BugCheck:
+        """The recorded steps first (no model). When they do not settle it, open the page
+        and look: that never confirms a bug by itself (CLAUDE.md rule 5)."""
+        try:
+            rep = self.recheck_finding(
+                project_name, bug.id, approvals=approvals, sink=sink, grants=grants
+            )
+            if rep.result.verdict is RecheckVerdict.REPRODUCED:
+                saw = "the same problem came back when I repeated the steps"
+                return BugCheck(finding=rep.finding, outcome=BugOutcome.REAL, saw=saw)
+        except SentinelError as exc:  # nothing recorded to repeat: look at the page
+            log.info("Replay for %s: %s", bug.code, exc)
+        if cancel.cancelled:
+            return BugCheck(finding=bug, outcome=BugOutcome.NOT_CHECKED, saw="stopped")
+        role = ""
+        with contextlib.suppress(NotFoundError):  # the same login as the run that found it
+            role = self._with(
+                project_name,
+                lambda p: role_of(HistoryStore(p.db, p.log_dir).get(bug.task_id).instruction),
+            )
+        sink.publish(ProgressEvent(kind="bug.look", message="looking at the page itself"))
+        try:
+            look = self._tasks.run(
+                project_name,
+                LOOK_PROMPT.format(
+                    title=bug.title, page=bug.url or "the app's start page",
+                    how=bug.description, expected=bug.expected, actual=bug.actual,
+                ),
+                approvals=approvals, sink=sink, grants=grants, cancel=cancel,
+                max_steps=self.LOOK_STEPS, report=False, role=role,
+            )  # fmt: skip
+        except SentinelError as exc:
+            return BugCheck(finding=bug, outcome=BugOutcome.NOT_CHECKED, saw=str(exc))
+        saw = look.summary.strip() or "nothing was written down"
+        if look.status is not TaskStatus.DONE or look.passed is None or _NO_LOOK.match(saw):
+            outcome = BugOutcome.NOT_CHECKED
+        else:
+            outcome = BugOutcome.NOT_SEEN if look.passed else BugOutcome.STILL_THERE
+        note = f"Looked again on {datetime.now(UTC):%Y-%m-%d} ({outcome.value}): {saw[:300]}"
+        if bug.status is Verification.UNVERIFIED:
+            bug = self._with(project_name, lambda p: FindingStore(p.db).set_note(bug.id, note))
+        return BugCheck(finding=bug, outcome=outcome, saw=saw)
 
     # -- Suites (ADR-020) ------------------------------------------------------------
     def save_suite(self, project_name: str, name: str) -> Suite:
@@ -827,7 +950,7 @@ class QAService:
         if kind not in ("excel", "xlsx", "word", "docx"):
             raise ConfigError("Export as excel or word.")
         data = self._doc_data(project_name)
-        if not data.tables["tc"]:
+        if not data.tables["tc"] and not data.tables["bug"]:
             raise NotFoundError("No test cases yet. Design some first.")
         excel_tpl, word_tpl = templates(self._home / "templates")
         folder = self._with(project_name, lambda p: p.root / "reports")

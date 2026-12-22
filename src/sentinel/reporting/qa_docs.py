@@ -75,7 +75,7 @@ def build_doc_data(
     latest: dict[str, CaseRun] = {}
     for r in sorted(runs, key=lambda r: r.created_at):
         latest[r.case_id] = r
-    bug_ids = {f.id: f"BUG-{i:03d}" for i, f in enumerate(findings, 1)}
+    bug_ids = {f.id: f.code for f in findings}
     bugs_by_task: dict[str, list[str]] = {}
     for f in findings:
         bugs_by_task.setdefault(f.task_id, []).append(bug_ids[f.id])
@@ -138,6 +138,7 @@ def build_doc_data(
             "ref": f.id,
         }
         for f in findings
+        if not f.same_as  # a bug seen again is one row (ADR-044)
     ]
     mod_rows = [
         {

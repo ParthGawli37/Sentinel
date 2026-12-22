@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -10,12 +10,13 @@ from pydantic import BaseModel
 
 from sentinel.evidence.store import EvidenceStore
 from sentinel.history.store import HistoryStore, TaskStatus
-from sentinel.reporting.findings import Finding, FindingStore, Verification
+from sentinel.reporting.findings import Finding, FindingStore, Severity, Verification
 from sentinel.reporting.html import render_html, render_summary
 from sentinel.reporting.model import build_task_report, finding_page
 from sentinel.reporting.summary import RunInput, build_summary
 from sentinel.workspace.profiles import ProjectStore
 
+Bugs = list[Finding]
 PdfPrinter = Callable[[Path, Path], None]
 _ACTIVE = {TaskStatus.QUEUED, TaskStatus.PLANNING, TaskStatus.EXECUTING}
 
@@ -101,6 +102,31 @@ class FindingsService:
         project = self._projects.open(project_name)
         try:
             return FindingStore(project.db).list(task_id)
+        finally:
+            project.close()
+
+    def bugs(self, project_name: str) -> Bugs:
+        """Each bug once, however often it was recorded (ADR-044)."""
+        project = self._projects.open(project_name)
+        try:
+            return FindingStore(project.db).bugs()
+        finally:
+            project.close()
+
+    def merge(self, project_name: str, codes: Iterable[str], into: str) -> Finding:
+        project = self._projects.open(project_name)
+        try:
+            store = FindingStore(project.db)
+            for code in codes:
+                store.merge(code, into)
+            return store.get(into)
+        finally:
+            project.close()
+
+    def set_severity(self, project_name: str, finding_id: str, severity: Severity) -> Finding:
+        project = self._projects.open(project_name)
+        try:
+            return FindingStore(project.db).set_severity(finding_id, severity)
         finally:
             project.close()
 

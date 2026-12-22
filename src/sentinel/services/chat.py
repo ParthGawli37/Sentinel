@@ -39,7 +39,8 @@ from sentinel.ports.contracts import (
     ProgressEvent,
     ProgressSink,
 )
-from sentinel.reporting.findings import FindingStore, Verification
+from sentinel.reporting.bugs import Severity, bug_number
+from sentinel.reporting.findings import Finding, FindingStore, Verification
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.runtime.demo_server import DemoServer
 from sentinel.services.auto import AutoService, split_features, summary
@@ -50,11 +51,12 @@ from sentinel.services.guide import GuideService
 from sentinel.services.investigate import (
     InvestigateService,
     Investigation,
+    LookOnlyApprovals,
     Verdict,
     describe,
 )
 from sentinel.services.providers import ProviderService
-from sentinel.services.qa import ImportSummary, QaRunResult, QAService
+from sentinel.services.qa import BugCheck, BugOutcome, ImportSummary, QaRunResult, QAService
 from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.research import ResearchService
 from sentinel.services.schedules import ScheduleService
@@ -90,7 +92,7 @@ online. Well known testing ideas you simply explain. Keep answers
 short and plain: everyday words a tester reads at a glance, what happened, what it
 means, what to do next. Name pages and buttons by the words on screen; you may quote
 URLs. Never write tool names (browser_click), element numbers (e12), evidence IDs
-(ev_...) or JSON in "text". Quote IDs a person types (task_..., fd_..., TC-..) exactly.
+(ev_...) or JSON in "text". Quote IDs a person types (task_..., BUG-01, TC-..) exactly.
 
 There are two ways to reply. Pick one.
 
@@ -116,7 +118,9 @@ Never use PICK to suggest things to do next, and never offer the same picks twic
 - {{"type": "explore", "area": "...", "why": "..."}} when they ask to explore the app,
   its navigation or modules, or to learn and list the users' workflows. It saves each
   module's workflow as it goes and resumes where an earlier run stopped.
-- {{"type": "recheck", "finding": "fd_...", "why": "..."}} to re-check a finding.
+- {{"type": "recheck", "finding": "BUG-01", "why": "..."}} to check a bug again. Use
+  "all" as the finding when they ask you to verify or check the bugs ("are they real?"):
+  every open bug is then checked one after another, after one yes.
 - {{"type": "investigate", "why": "..."}} when they ask whether the app works, to check
   it (again), or "is it working now?". Sentinel checks it on its own, look-only.
 - {{"type": "steps", "title": "...", "role": "...", "area": "...", "steps": ["..."],
@@ -141,7 +145,11 @@ Never use PICK to suggest things to do next, and never offer the same picks twic
   they say autopilot, hands-off or on its own; never for steps to do now).
   Allowed: /suite, /import, /runfile, /runcases, /runall, /browser, /explore, /workflows,
   /auto, /export, /findings, /cases, /status, /report, /summary, /approve, /guide,
-  /login, /open, /projects, /demo, /verify, /reject, /recheck, /suggest, /models.
+  /login, /open, /projects, /demo, /verify, /reject, /recheck, /suggest, /models, /same,
+  /severity, /fix. "/same BUG-01 BUG-04" keeps two entries of one bug as one: propose it
+  when two bugs in the list are clearly the same thing.
+You test the app; you cannot change its code. When they ask you to fix bugs, use /fix:
+it says so, ranks the bugs and offers what you can do (check them, write them up).
 When the person names a role ("as Tenant", "log in as the society manager", "for
 admin"), add "role" with the saved role it means, spelled as in "Saved test login",
 to a "task" or "investigate" object. People write loosely: match the meaning, not the
@@ -178,10 +186,13 @@ Targets:
 {targets}
 Saved test login: {login}
 
+Agreed with this person ("from now on..."; always keep to these):
+{agreed}
+
 Recent runs (newest first):
 {runs}
 
-Findings:
+Bugs, worst first (call them by their code and title, never by any other ID):
 {findings}
 
 Test cases:
@@ -297,9 +308,9 @@ SAID_COMMANDS = {
     "suite", "suites", "import", "runfile", "runcases", "runall", "browser", "explore",
     "workflows", "auto", "export", "findings", "cases", "status", "report", "summary",
     "approve", "guide", "login", "do", "show", "steps", "guideme", "open", "projects",
-    "demo", "verify", "reject", "recheck", "suggest", "models",
+    "demo", "verify", "reject", "recheck", "suggest", "models", "same", "severity", "fix",
 }  # fmt: skip
-SAID_NEEDS_YES = {"runcases", "runall", "explore"}
+SAID_NEEDS_YES = {"runcases", "runall", "explore", "same"}
 
 # Commands that do more than look: a site checked on its own is asked its kind first.
 _RUN_COMMANDS = {
@@ -311,6 +322,13 @@ _KIND_WORDS = {
     EnvClass.LOCAL: "running on your PC. I act freely",
     EnvClass.UNCLASSIFIED: "not classified",
 }
+
+_BUG_IDS = re.compile(r"\b(?:bug[\s#-]*\d+|fd_[0-9a-f]+)\b", re.IGNORECASE)
+_FROM_NOW_ON = re.compile(
+    r"\b(from\s+(?:now|today|here)\s+on(?:wards?)?|in\s+(?:the\s+)?future|every\s+time\s+from\s+now)\b",
+    re.IGNORECASE,
+)
+_POINTS_BACK = re.compile(r"\b(this|that|these|those|it|same)\b", re.IGNORECASE)
 
 _ROLE_WORD = re.compile(r"[a-z0-9]+")
 # "save a login for Society Manager", "add tenant login", "forget the admin login",
@@ -488,7 +506,8 @@ HELP_WORDS = """Just tell me in your own words. For example:
   Test        "write test cases for Bills", "run all the cases", "run TC-02 and TC-05",
               "use my file C:\\QA\\cases.xlsx", "lock these cases as Release 1.4",
               "test Bills and Complaints on autopilot"
-  Results     "what bugs did you find", "check fd_... again", "fd_... is real",
+  Results     "what bugs did you find", "verify them", "check BUG-01 again",
+              "BUG-01 is real", "BUG-02 is low", "BUG-03 is the same as BUG-01",
               "how did the last run go", "give me the Excel", "make the report"
   Browser     "show me the browser", "run in the background"
 Pick a numbered option by typing its number: options are only suggestions, what you type
@@ -532,7 +551,11 @@ Commands:
   /auto A, B [--every MIN]  test features hands-off: learn, design, run, save
                       (Esc stops; --every repeats the cases until stopped)
   /auto resume        continue the last stopped autonomous run
-  /recheck ID         replay a finding's run without the model
+  /recheck ID|all     check a bug again: the recorded steps, then the page itself
+  /same ID ID         two entries are the same bug (keeps the first code)
+  /severity ID LEVEL  rate a bug yourself: critical, high, medium or low
+  /fix                the bugs in the order to fix them, and what I can do about them
+  /agreed [forget]    what you told me to do "from now on"
   /schedule MIN TEXT  run TEXT every MIN minutes (needs `sentinel watch`)
   /suggest            ask Sentinel what to test next
   /models             model routes
@@ -1302,6 +1325,8 @@ class ChatService:
     def plan_pick(self, options: list[ChatOption], said: str) -> list[Turn]:
         """What to do for a pick with words added (ADR-043): the option changed by the
         words as one thing, then whatever comes after "then"."""
+        if self.words(said) == "/fix":  # says it all; the option adds nothing
+            return [Turn(text="/fix")]
         alone = [Turn(text=o.command) for o in options]
         rest = re.sub(r"^(?:and\s+|then\s+|also\s+)+", "", said, flags=re.IGNORECASE)
         after = [Turn(text=self.words(rest) or rest)]
@@ -1325,7 +1350,7 @@ class ChatService:
                 with contextlib.suppress(SentinelError):
                     if word.upper().startswith("TC-"):
                         lines.append(CaseStore(p.db).get(word.upper()).as_instruction())
-                    elif word.startswith("fd_"):
+                    elif word.startswith("fd_") or bug_number(word):
                         f = FindingStore(p.db).get(word)
                         lines.append(f"{f.title} at {f.url}. Expected: {f.expected}. "
                                      f"Seen: {f.actual}")  # fmt: skip
@@ -1655,6 +1680,7 @@ class ChatService:
                         note = "Got it. Which user name goes with it?"
                     if note:
                         return self._said(session, ChatReply(kind="answer", text=note))
+        self._agree(session, text)
         lead = f"{'; '.join(o.label for o in picked)}: " if picked else ""
         self._save(session, "user", lead + text)
         session.saved_line = note
@@ -1734,6 +1760,21 @@ class ChatService:
         reply.project = session.project
         self._save(session, "sentinel", reply.text)
         return reply
+
+    def _agree(self, session: ChatSession, text: str) -> None:
+        """Keep a "from now on ..." for every later chat, with what it was about when it
+        only points back ("use this pattern")."""
+        if not _FROM_NOW_ON.search(text) or text.startswith("/") or text.endswith("?"):
+            return
+        rule = " ".join(text.split())[:300]
+        if session.project and _POINTS_BACK.search(text):
+            said = self._with(session.project, lambda p: CaseStore(p.db).messages(session.id, 2))
+            last = next((m.text for m in reversed(said) if m.role != "user"), "")
+            if last:
+                rule += f' (about: "{" ".join(last.split())[:400]}")'
+        settings = self._settings.load()
+        settings.agreements = [*(a for a in settings.agreements if a != rule), rule][-20:]
+        self._settings.save(settings)
 
     def _pending_import(
         self,
@@ -1915,10 +1956,12 @@ class ChatService:
             "task": (f"run this task{who}", intent.instruction),
             "qa": ("plan scenarios and write test cases for", intent.area),
             "explore": ("explore and write down the workflows of", intent.area),
-            "recheck": ("re-check this finding without the model", intent.finding),
+            "recheck": ("check this bug again", intent.finding),
         }[intent.type]
         if not what[1].strip():
             return ChatReply(kind="answer", text=_UNSURE)
+        if intent.type == "recheck" and len(_BUG_IDS.findall(intent.finding)) != 1:
+            return self._recheck(session, intent.finding, approvals, sink, grants, cancel)
         if intent.type != "recheck" and not self._kind_known(session.project):
             verb = {"task": "/run", "qa": "/qa", "explore": "/explore"}[intent.type]
             return self._kind_question(session, f"{verb} {what[1]}")
@@ -1944,7 +1987,7 @@ class ChatService:
             return self._run_qa(session, intent.area, approvals, sink, grants, cancel)
         if intent.type == "explore":
             return self._explore(session, intent.area, approvals, sink, grants, cancel)
-        return self._recheck(session, intent.finding, approvals, sink, grants)
+        return self._recheck(session, intent.finding, approvals, sink, grants, cancel)
 
     # -- sites ---------------------------------------------------------------------
     def _site_answer(
@@ -2522,8 +2565,8 @@ class ChatService:
             options += [
                 ChatOption(label=f"Show the {len(found)} finding(s)", command="/findings"),
                 ChatOption(
-                    label=f"Re-check {found[0].id} without the model",
-                    command=f"/recheck {found[0].id}",
+                    label=f"Check {found[0].code} again: {found[0].title}",
+                    command=f"/recheck {found[0].code}",
                 ),
             ]
         options.append(ChatOption(label="Rebuild the report", command="/report"))
@@ -2946,28 +2989,57 @@ class ChatService:
             options.insert(0, ChatOption(label=label, command="/auto resume", recommended=True))
         return ChatReply(kind="command", ran=True, text=summary(job), options=options)
 
+    def _to_check(self, session: ChatSession, which: str) -> list[str]:
+        """The bugs to check: the ones named, or every open one not confirmed yet."""
+        named = [m.group(0) for m in _BUG_IDS.finditer(which)]
+        if named:
+            return list(dict.fromkeys(self._bug(session.project, n).code for n in named))
+        if which.strip().lower() not in ("all", "them", "all bugs", "all of them"):
+            return [self._bug(session.project, which.strip()).code]
+        bugs = self._findings.bugs(session.project)
+        return [b.code for b in bugs if b.status is Verification.UNVERIFIED]
+
+    def _bug(self, project_name: str, code: str) -> Finding:
+        return self._with(project_name, lambda p: FindingStore(p.db).get(code))
+
     def _recheck(
         self,
         session: ChatSession,
-        finding: str,
+        which: str,
         approvals: ApprovalPort,
         sink: ProgressSink,
         grants: list[Permission],
+        cancel: CancellationToken | None,
     ) -> ChatReply:
-        rep = self._qa.recheck_finding(
-            session.project, finding, approvals=approvals, sink=sink, grants=grants
+        """Check bugs one after another. Several take one yes for all of them."""
+        project = session.project
+        codes = self._to_check(session, which)
+        if not codes:
+            return ChatReply(kind="command", text="There is no bug left to check.")
+        if len(_BUG_IDS.findall(which)) != 1:
+            answer = approvals.request(
+                ApprovalRequest(
+                    action=f"check {len(codes)} bug(s), one after another",
+                    target=f"{project}: {', '.join(codes)}",
+                    permission="review",
+                    reason="I repeat the recorded steps, and look at the page when they no "
+                    "longer fit. Esc stops",
+                )
+            )
+            if answer is not ApprovalDecision.ALLOW:
+                return ChatReply(kind="command", text="OK, not checking them.")
+        allowed = self._qa.run_grants(project, grants)
+        if Permission.EXECUTE not in allowed or not self._kind_known(project):
+            approvals, allowed = LookOnlyApprovals(), grants  # a live or unknown site
+        checks = self._qa.check_bugs(
+            project, codes, approvals=approvals, sink=sink, grants=allowed, cancel=cancel
         )
         reply = ChatReply(
-            kind="recheck",
-            ran=True,
-            task_id=rep.replay_task,
-            text=f"{rep.result.verdict.value}: {rep.result.reason}\n"
-            f"{rep.finding.id} is now {rep.finding.status.value}.",
-            options=[
-                ChatOption(label="Show findings", command="/findings", recommended=True),
-                ChatOption(label="Rebuild the report", command="/report"),
+            kind="recheck", ran=True, text=_checked(checks, len(codes)), options=[
+                ChatOption(label="Show the bug list", command="/findings", recommended=True),
+                ChatOption(label="Write them up in Excel", command="/export excel"),
             ],
-        )
+        )  # fmt: skip
         return self._next(session, sink, reply)
 
     # -- slash commands --------------------------------------------------------------
@@ -3045,6 +3117,14 @@ class ChatService:
                     [ChatOption(label="Hide the browser" if live else "Show the browser live",
                                 command="/browser hide" if live else "/browser show")],
                 )  # fmt: skip
+            case "agreed":
+                settings = self._settings.load()
+                if arg.strip().lower() == "forget":
+                    settings.agreements = []
+                    self._settings.save(settings)
+                    return done("Forgotten. Nothing is agreed any more.")
+                agreed = "\n".join(f"- {a}" for a in settings.agreements)
+                return done(agreed or 'Nothing yet. Say "from now on ..." and I keep to it.')
             case "models":
                 routes = self._routes()
                 body = "\n".join(f"{r}: {' -> '.join(c) or '(not set)'}" for r, c in routes.items())
@@ -3135,9 +3215,36 @@ class ChatService:
             case "verify" | "reject":
                 status = Verification.VERIFIED if name == "verify" else Verification.REJECTED
                 f = self._findings.set_status(
-                    project, need("FINDING_ID"), status, "set in chat by a person"
+                    project, need("BUG_ID"), status, "set in chat by a person"
                 )
-                return done(f"{f.id} is now {f.status.value}: {f.title}")
+                word = "confirmed" if f.status is Verification.VERIFIED else "rejected, not a bug"
+                return done(f"{f.code} is now {word}: {f.title}")
+            case "same":
+                codes = sorted({self._bug(project, i).code for i in need("ID ID").split()})
+                if len(codes) < 2:
+                    return done("Those are already the same bug.")
+                kept = self._findings.merge(project, codes[1:], into=codes[0])
+                return done(f"{', '.join(codes[1:])} is now part of {kept.code}: {kept.title}")
+            case "severity":
+                code, _, level = need("ID LEVEL").partition(" ")
+                if level.strip().lower() not in list(Severity):
+                    return done("Say which: critical, high, medium or low.")
+                f = self._findings.set_severity(project, code, Severity(level.strip().lower()))
+                return done(f"{f.code} is now {f.severity.value}: {f.title}")
+            case "fix":
+                bugs = self._with(project, _findings)
+                if not bugs:
+                    return done("There are no open bugs to fix. I have found none so far.")
+                return done(
+                    "I can't change the app's code. I test it, and a developer fixes it. What I "
+                    "can do is check that each bug is real, and write them up so the "
+                    f"developer needs no questions. This is the order I would fix them in.\n{bugs}",
+                    [
+                        ChatOption(label="Check which ones are real", command="/recheck all",
+                                   recommended=True),
+                        ChatOption(label="Write them up in Excel", command="/export excel"),
+                    ],
+                )  # fmt: skip
             case "approve":
                 changed = self._qa.set_status(project, need("IDS|all").split(), CaseStatus.APPROVED)
                 run_them = ChatOption(
@@ -3158,7 +3265,7 @@ class ChatService:
                 scenarios = {c.scenario or c.area or "General" for c in cases}
                 return done(
                     f"Saved {len(scenarios)} test scenarios (TS) and {len(cases)} test cases "
-                    f"(TC): {path}",
+                    f"(TC){_bug_count(self._findings.bugs(project))}: {path}",
                     [
                         ChatOption(label="Run all cases now", command="/runall", recommended=True),
                         ChatOption(label="Save the other format", command="/export "
@@ -3243,7 +3350,7 @@ class ChatService:
                 head = ["Navigation map, in the app's order:", *nav, ""] if nav else []
                 return done("\n".join(head) + "\n\n".join(f.markdown() for f in flows))
             case "recheck":
-                return self._recheck(session, need("FINDING_ID"), approvals, sink, grants)
+                return self._recheck(session, need("BUG_ID|all"), approvals, sink, grants, cancel)
             case "auto":
                 return self._run_auto(session, need("FEATURES"), approvals, sink, grants, cancel)
             case _:
@@ -3296,6 +3403,7 @@ class ChatService:
                 or "(none)",
                 runs=_runs(p) or "(none)",
                 findings=_findings(p) or "(none)",
+                agreed="\n".join(f"- {a}" for a in self._settings.load().agreements) or "(nothing)",
                 cases=_cases(p) or "(none)",
                 suites=_suites(p) or "(none)",
                 qa=_qa_summary(p) or "(none)",
@@ -3529,11 +3637,52 @@ def _runs(p: Project, limit: int = 8) -> str:
     )
 
 
-def _findings(p: Project, limit: int = 15) -> str:
-    return "\n".join(
-        f"- {f.id} [{f.severity.value}, {f.status.value}] {f.title} (run {f.task_id})"
-        for f in FindingStore(p.db).list()[-limit:]
-    )
+def _bug_count(bugs: Sequence[Finding]) -> str:
+    return f" and {len(bugs)} bug{'s' if len(bugs) > 1 else ''}" if bugs else ""
+
+
+_STATE = {Verification.VERIFIED: "confirmed", Verification.UNVERIFIED: "not confirmed yet"}
+
+
+def _findings(p: Project) -> str:
+    """Every open bug once, worst first, under its severity (ADR-044)."""
+    bugs = FindingStore(p.db).bugs()
+    open_ = [b for b in bugs if b.status is not Verification.REJECTED]
+    if not open_:
+        return "No open bugs; every one was rejected." if bugs else ""
+    lines = [f"{len(open_)} open bug{'s' if len(open_) > 1 else ''}, worst first."]
+    for level in Severity:
+        group = [b for b in open_ if b.severity is level]
+        if group:
+            lines.append(f"{level.value.title()}:")
+        for b in group:
+            seen = f", seen {b.seen} times" if b.seen > 1 else ""
+            lines.append(f"- {b.code} {b.title} ({_STATE[b.status]}{seen})")
+    if left := len(bugs) - len(open_):
+        lines.append(f"{left} more {'was' if left == 1 else 'were'} rejected as not a bug.")
+    return "\n".join(lines)
+
+
+def _checked(checks: list[BugCheck], asked: int) -> str:
+    """What checking the bugs showed, one line each, and what is left for the person."""
+    words = {
+        BugOutcome.REAL: "real",
+        BugOutcome.STILL_THERE: "still there when I looked",
+        BugOutcome.NOT_SEEN: "I did not see it this time, it may be fixed",
+        BugOutcome.NOT_CHECKED: "I could not check it",
+    }
+    lines = [f"- {c.finding.code} {c.finding.title}: {words[c.outcome]}. {c.saw}" for c in checks]
+    if len(checks) > 1:
+        lines.insert(0, f"I checked {len(checks)} bugs, one after another.")
+    if len(checks) < asked:
+        lines.append(f"Stopped before the other {asked - len(checks)}.")
+    mine = [c.finding.code for c in checks if c.outcome is BugOutcome.STILL_THERE]
+    if mine:
+        lines.append(
+            f"I saw {', '.join(mine)} myself, but the last word is yours: "
+            f'say "{mine[0]} is real" to confirm.'
+        )
+    return "\n".join(lines)
 
 
 def _suites(p: Project) -> str:

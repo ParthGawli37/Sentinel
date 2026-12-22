@@ -16,6 +16,8 @@ class Settings(BaseModel):
     show_browser: bool = False  # watch runs live in a browser window (/browser show)
     # Skill tier of each model, 1 = best (`sentinel models tier ROUTE N`, ADR-021).
     tiers: dict[str, int] = Field(default_factory=dict[str, int])
+    # What the person said should hold "from now on", in every chat (ADR-044).
+    agreements: list[str] = Field(default_factory=list[str])
 
 
 class SettingsStore:

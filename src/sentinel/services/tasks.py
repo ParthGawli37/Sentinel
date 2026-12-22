@@ -23,7 +23,7 @@ from sentinel.orchestrator.replay import Replayer
 from sentinel.policy.audit import AuditLog
 from sentinel.policy.engine import EnvClass, Permission, PolicyEngine
 from sentinel.ports.contracts import ApprovalPort, ProgressEvent, ProgressSink
-from sentinel.reporting.findings import Finding, FindingStore
+from sentinel.reporting.findings import Finding, FindingStore, Verification
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.tools.contract import Toolkit, ToolSpec
 from sentinel.tools.pipeline import ToolPipeline
@@ -161,7 +161,7 @@ class TaskService:
                 project=project.profile.name,
                 targets=[f"{t.name}: {t.url} ({t.env.value})" for t in project.profile.targets],
                 cancel=cancel or CancellationToken(),
-                knowledge=KnowledgeStore(project.db).prompt_context(),
+                knowledge=KnowledgeStore(project.db).prompt_context() + known_bugs(project),
             )
             toolkit.close()
             toolkit = None
@@ -310,6 +310,17 @@ def _classifier(project: Project) -> Callable[[str], EnvClass]:
 
 
 _AS_ROLE = re.compile(r"^\[as ([^\]]+)\] ")
+
+
+def known_bugs(project: Project, limit: int = 40) -> str:
+    """The open bugs, so a run does not write one of them down as a new one."""
+    bugs = [b for b in FindingStore(project.db).bugs() if b.status is not Verification.REJECTED]
+    if not bugs:
+        return ""
+    lines = [f"- {b.code} {b.title} ({b.url})" for b in bugs[-limit:]]
+    return "\n".join(
+        ["\nBugs already recorded (if you see one again, give its code as `same_as`):", *lines]
+    )
 
 
 def role_of(instruction: str) -> str:

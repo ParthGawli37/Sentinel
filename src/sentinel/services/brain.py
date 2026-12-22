@@ -109,7 +109,7 @@ def picture(
     """The quality picture of one project, from its records."""
     now = now or datetime.now(UTC)
     tasks = HistoryStore(project.db, project.log_dir).list(200)
-    findings = [f for f in FindingStore(project.db).list() if f.status is Verification.UNVERIFIED]
+    findings = [f for f in FindingStore(project.db).bugs() if f.status is Verification.UNVERIFIED]
     cases_store = CaseStore(project.db)
     cases = cases_store.list()
     runs = cases_store.runs()
@@ -177,9 +177,9 @@ def picture(
         out.append(
             Suggestion(
                 rank=Rank.BROKEN if f.severity in serious else Rank.NOT_RECHECKED,
-                label=f"Check '{_short(f.title, 50)}' again",
+                label=f"Check {f.code} again: {_short(f.title, 50)}",
                 why=f"{f.severity.value} bug found {_ago(f.created_at, now)}, not re-checked yet",
-                command=f"/recheck {f.id}",
+                command=f"/recheck {f.code}",
             )
         )
     for case_id in flaky[:1]:

@@ -86,7 +86,7 @@
           <details><summary>{{ r.case.steps | length }} steps</summary><ol class="steps">{% for st in r.case.steps %}<li>{{ st }}</li>{% endfor %}</ol>{% if r.case.data %}<div class="muted small">Data: {{ r.case.data }}</div>{% endif %}</details></td>
         <td class="small">{{ r.case.expected }}</td>
         <td><span class="res res-{{ {'passed':'ok','failed':'problem','blocked':'denied','error':'denied'}[s] }}">{{ {'passed':'✔ passed','failed':'✖ failed','blocked':'! blocked','error':'! error'}[s] }}</span></td>
-        <td class="small">{{ r.run.actual }}{% for f in r.findings %}<div><span class="sev sev-{{ f.severity.value }}">{{ f.severity.value }}</span> <span class="status status-{{ f.status.value }}">{{ f.status.value }}</span> {{ f.id }}</div>{% endfor %}</td>
+        <td class="small">{{ r.run.actual }}{% for f in r.findings %}<div><span class="sev sev-{{ f.severity.value }}">{{ f.severity.value }}</span> <span class="status status-{{ f.status.value }}">{{ f.status.value }}</span> {{ f.code }}</div>{% endfor %}</td>
         <td>{% if r.run.recheck.value %}<span class="state rc-{{ r.run.recheck.value.replace(' ','-') }}">{{ r.run.recheck.value }}</span>{% if r.run.recheck_task %}<div class="small"><a href="../{{ r.run.recheck_task }}/index.html">replay</a></div>{% endif %}{% else %}<span class="muted">-</span>{% endif %}</td>
       </tr>
       {% endfor %}

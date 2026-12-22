@@ -248,10 +248,11 @@ def test_slash_commands(shop: Path) -> None:
     )
     assert "failed" in ran.text and ran.options == []  # said in a sentence, no menu
     assert "[done]" in say("/status")
-    fid = say("/findings").split()[1]
-    assert "verified" in say(f"/recheck {fid}")
+    fid = "BUG-01"
+    assert fid in say("/findings")
+    assert "real" in say(f"/recheck {fid}")
     assert "rejected" in say(f"/reject {fid}")
-    assert "verified" in say(f"/verify {fid}")
+    assert "confirmed" in say(f"/verify {fid}")
     assert say("/report").startswith("Report: ")
     assert say("/summary").startswith("Summary: ")
     assert "actor: nim:m" in say("/models")

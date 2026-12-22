@@ -603,7 +603,7 @@ def findings_list(
         raise _fail(exc) from exc
     table = Table("Finding", "Severity", "Status", "Title", "Evidence")
     for f in items:
-        table.add_row(f.id, f.severity.value, f.status.value, f.title, str(len(f.evidence_ids)))
+        table.add_row(f.code, f.severity.value, f.status.value, f.title, str(len(f.evidence_ids)))
     console.print(table)
 
 
@@ -612,7 +612,7 @@ def _set_status(project: str, finding_id: str, status: Verification, note: str) 
         f = _services().findings.set_status(project, finding_id, status, note)
     except SentinelError as exc:
         raise _fail(exc) from exc
-    console.print(f"{f.id}: {f.status.value}")
+    console.print(f"{f.code}: {f.status.value}")
 
 
 @findings_app.command("verify")
@@ -1107,7 +1107,7 @@ def qa_recheck(finding_id: str, project: ProjectOpt, allow: AllowOpt = None) -> 
     )
     console.print(
         f"[bold {colour}]{rep.result.verdict.value}[/]: {rep.result.reason}\n"
-        f"{rep.finding.id} is now [bold]{rep.finding.status.value}[/] (replay {rep.replay_task})"
+        f"{rep.finding.code} is now [bold]{rep.finding.status.value}[/] (replay {rep.replay_task})"
     )
 
 
