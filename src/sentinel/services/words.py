@@ -111,6 +111,18 @@ _ROUTES: list[tuple[re.Pattern[str], str]] = [
     ),
 ]
 
+_ROUTES.append(
+    (
+        _one(
+            r"(?:what\s+can\s+you\s+(?:control|reach|see|use|access)"
+            r"(?:\s+(?:here|now|right\s+now))?|where\s+are\s+(?:we|you)"
+            r"|what(?:'s|\s+is)\s+(?:set\s+up|connected|available)"
+            r"|what\s+do\s+you\s+have\s+access\s+to|(?:your\s+)?surroundings)\??"
+        ),
+        "/around",
+    )
+)
+
 _OPEN = re.compile(
     r"^\s*(?:open|switch\s+to|go\s+to|use)\s+(?:the\s+)?(?:project\s+)?(?P<name>[\w.\- ]+?)"
     r"(?:\s+project)?[\s.!]*$",

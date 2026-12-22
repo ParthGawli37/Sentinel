@@ -1,6 +1,6 @@
 # Plan: Sentinel as a QA brain, plain words only
 
-Status: B1 built (ADR-037) and B2 built (ADR-038), 22 Dec 2026. B3 and B4 wait for Parth's review.
+Status: B1 (ADR-037), B2 (ADR-038) and B2b (ADR-039) built, 22 Dec 2026. B3 and B4 (voice) wait for Parth's review; B4 also needs his OK to change rule 10.
 
 ## What Parth asked
 

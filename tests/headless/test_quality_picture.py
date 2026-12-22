@@ -126,3 +126,24 @@ def test_the_chat_opens_with_since_last_time_and_keeps_what_is_broken(tmp_path: 
     assert [o.command for o in reply.options][:2] == ["/qa cart", f"/recheck {found.id}"]
     assert "Quality picture" in str(llm.requests[0][0].content)
     assert "Cart returns 500" in str(llm.requests[0][0].content)
+
+
+def test_it_knows_its_surroundings_and_says_what_it_cannot_do(tmp_path: Path) -> None:
+    from sentinel.services.words import plain_command
+
+    _project(tmp_path)
+    assert plain_command("what can you control?") == "/around"
+    assert plain_command("where are we") == "/around"
+    chat = _build(tmp_path, FakeLLM([]), MemoryKeyStore(), [])
+    session = chat.start("shop")
+    reply = chat.turn(session, "what can you control right now?", approvals=_Yes(),
+                      sink=RecordingProgressSink())  # fmt: skip
+    assert reply.text.startswith("What I can reach right now:")
+    assert f"Project shop: {SITE}/ (test site)" in reply.text
+    assert "Web browser: open, click, type" in reply.text
+    assert "No test login saved" in reply.text and "Other programs on this PC" in reply.text
+    assert "Android: ADB is not set up" in reply.text or "Android:" in reply.text
+    nowhere = chat.start("")
+    assert "No project open" in chat.turn(nowhere, "/around", approvals=_Yes(),
+                                          sink=RecordingProgressSink()).text  # fmt: skip
+    assert "Your surroundings" in chat.context("shop")

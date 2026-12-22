@@ -186,6 +186,10 @@ Quality picture (from the records, most important first; build options on it and
 say why in plain words):
 {picture}
 
+Your surroundings (plan only with what is there; if one way is blocked, try another
+that is there, and say what is missing):
+{around}
+
 Options shown lately (offer different ones):
 {shown}
 
@@ -794,6 +798,58 @@ class ChatService:
             needs=needs,
             show_browser=self._settings.load().show_browser,
         )
+
+    def surroundings(self, session: ChatSession) -> tuple[list[str], list[str]]:
+        """Where Sentinel is and what it can reach right now: (can, cannot), in plain
+        words. Nothing is started or changed to find out (ADR-039)."""
+        can: list[str] = []
+        cannot: list[str] = []
+        project = session.project
+        if project:
+            targets = self._projects.get(project).targets
+            for t in targets:
+                kind = {"production": "live site: look only", "staging": "test site",
+                        "local": "on this PC"}.get(t.env.value, t.env.value)  # fmt: skip
+                where = t.url if not t.url.startswith("android://") else f"app {t.apk or t.url}"
+                can.append(f"Project {project}: {where} ({kind})")
+            roles = self.roles(project)
+            if roles:
+                can.append("Logins saved for: " + ", ".join(roles))
+            elif self.has_login(project):
+                can.append("One test login saved (no role)")
+            else:
+                cannot.append('No test login saved: pages behind the login are out of reach '
+                              '(say "save a login")')  # fmt: skip
+        else:
+            cannot.append("No project open: paste a site URL or name one")
+        live = "shown live" if self.show_browser() else "hidden, in the background"
+        can.append(f"Web browser: open, click, type, pick, read pages ({live})")
+        devices = self._devices.connected() if self._devices is not None else None
+        if devices:
+            names = ", ".join(d.model or d.serial for d in devices)
+            can.append(f"Android: {names} connected (tap, type, swipe, read screens)")
+        elif devices is None:
+            cannot.append("Android: ADB is not set up on this PC")
+        else:
+            cannot.append("Android: no device or emulator connected now")
+        routes = self._routes()
+        models = [m for role in ("planner", "actor") for m in routes.get(role, [])[:1]]
+        if models:
+            can.append("Thinking with: " + ", ".join(dict.fromkeys(models)))
+        else:
+            cannot.append("No model set up: I cannot plan or act until one is added")
+        can.append("Files: read your test case files (Excel, CSV, Word); write Excel, Word "
+                   "and HTML reports")  # fmt: skip
+        cannot.append("Other programs on this PC (desktop apps): not yet")
+        cannot.append("Changing the app's code: never, I only test it")
+        return can, cannot
+
+    def _surroundings_text(self, session: ChatSession) -> str:
+        can, cannot = self.surroundings(session)
+        return "\n".join(
+            ["What I can reach right now:", *(f"- {c}" for c in can),
+             "What I cannot do right now:", *(f"- {c}" for c in cannot)]
+        )  # fmt: skip
 
     def show_browser(self, on: bool | None = None) -> bool:
         """Watch runs live in a browser window, or run it in the background. Saved, so it
@@ -2543,6 +2599,8 @@ class ChatService:
         match name:
             case "exit" | "quit" | "q":
                 return ChatReply(kind="exit", text="Bye.")
+            case "around":
+                return done(self._surroundings_text(session))
             case "help" | "?":
                 if arg.lower() in ("commands", "all", "/"):
                     return done(HELP)
@@ -2851,6 +2909,9 @@ class ChatService:
                 guide=guide,
                 shown="\n".join(f"- {c}" for c in shown[-12:]) or "(none)",
                 picture=self._picture_text(p),
+                around=self._surroundings_text(
+                    ChatSession(id="", project=p.profile.name, history=[])
+                ),
                 draft=_draft(p),
             )
 
