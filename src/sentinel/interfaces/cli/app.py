@@ -10,6 +10,7 @@ import sys
 import threading
 from collections.abc import Callable, Iterator
 from datetime import datetime
+from difflib import SequenceMatcher
 from html import escape
 from pathlib import Path
 from typing import Annotated
@@ -1397,12 +1398,13 @@ def _home_screen(services: Services) -> None:
     actor = " -> ".join(routes.get("actor") or []) or "[red]not set[/]"
     planner = " -> ".join(routes.get("planner") or []) or "same as actor"
     backup = " -> ".join(routes.get("backup") or []) or "the other role's models"
+    talk = " -> ".join(routes.get("chat") or []) or "same as planner"
     keys = ", ".join(home.keys) or "[red]none[/]"
     browser = "[green]shown live[/]" if home.show_browser else "hidden (background)"
     _logo()
     console.print(
         f"[dim]v{__version__} · QA agent for web and Android · everything stays on this PC[/]\n"
-        f"  models  actor {actor}  ·  planner {planner}  ·  backup {backup}\n"
+        f"  models  actor {actor}  ·  planner {planner}  ·  backup {backup}  ·  chat {talk}\n"
         f"  keys    {keys}\n"
         f'  browser {browser}  ·  say "show me the browser" or "run in the background"'
     )
@@ -1488,13 +1490,25 @@ def _pick(count: int, question: str, default: int = 1) -> int:
         console.print(f"  Type a number from 1 to {count}.")
 
 
+def _already_shown(reply: ChatReply) -> bool:
+    """The answer was written on screen as it came (ADR-040). If another model's answer
+    was used in the end, it differs, and is shown in full."""
+    if not reply.streamed:
+        return False
+    seen, final = " ".join(reply.streamed.split()), " ".join(reply.text.split())
+    return SequenceMatcher(None, seen, final).quick_ratio() >= 0.9
+
+
 def _show_reply(reply: ChatReply) -> list[ChatOption]:
     style = "red" if reply.kind == "error" else "green"
-    console.print(f"[bold {style}]sentinel>[/]")
-    if reply.kind == "answer":
-        console.print(Markdown(reply.text))
+    if _already_shown(reply):
+        console.print()  # end the line it was written on
     else:
-        console.print(reply.text, markup=False, highlight=False)
+        console.print(f"[bold {style}]sentinel>[/]")
+        if reply.kind == "answer":
+            console.print(Markdown(reply.text))
+        else:
+            console.print(reply.text, markup=False, highlight=False)
     for i, o in enumerate(reply.options, 1):
         star = " [yellow]★ recommended[/]" if o.recommended else ""
         console.print(f"  [bold cyan]{i})[/] {o.label}{star}", highlight=False)
@@ -1653,6 +1667,9 @@ def _chat_loop(
                 if reply.kind == "exit":
                     console.print(reply.text)
                     return
+                if sink.speaking and not _already_shown(reply):
+                    console.print("\n[dim](another model answered; its answer:)[/]")
+                sink.speaking = False
                 options = _show_reply(reply)
                 if reply.login is not None:  # asked in plain words: ask it here, hidden
                     _login(

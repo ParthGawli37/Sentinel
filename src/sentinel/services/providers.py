@@ -181,7 +181,7 @@ class ProviderService:
         on_backup: FallbackHook | None = None,
     ) -> Router:
         routes = self.routes()
-        specs = routes.get(role) or routes.get("actor") or []
+        specs = self._own(role, routes)
         if not specs:
             raise ConfigError(
                 "No model is set up yet. Pick one with, for example:\n"
@@ -213,13 +213,23 @@ class ProviderService:
             tier=self.tier,
         )
 
+    @staticmethod
+    def _own(role: str, routes: dict[str, list[str]]) -> list[str]:
+        """A role's own models; the chat falls back to the planner's, others to the
+        actor's (ADR-040)."""
+        fallback = ("planner", "actor") if role == "chat" else ("actor",)
+        for name in (role, *fallback):
+            if routes.get(name):
+                return routes[name]
+        return []
+
     def chain(self, role: str, specs: list[str] | None = None) -> list[str]:
         """The role's own models, then the backups: the `backup` role and the other
         roles' models. Backups as good as the primary (by skill tier) come first, the
         faster first; weaker ones are a last resort. Without tiers, models of the
         primary's provider come first, so one NIM key keeps working (ADR-021)."""
         routes = self.routes()
-        own = specs if specs is not None else (routes.get(role) or routes.get("actor") or [])
+        own = specs if specs is not None else self._own(role, routes)
         extra = [*routes.get("backup", []), *(s for r in ROLES if r != role for s in routes[r])]
         first = own[0].split(":", 1)[0] if own else ""
         top = self.tier(own[0]) if own else None

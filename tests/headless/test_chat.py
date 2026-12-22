@@ -308,6 +308,7 @@ def test_home_status_and_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         "planner": ["groq:c/llama-8b"],
         "actor": ["groq:a/llama-70b"],
         "backup": [],
+        "chat": [],
     }
     chat._providers.set_routes("actor", ["nim:x"])  # type: ignore[union-attr]
     assert [(n.kind, n.provider) for n in chat.home().needs] == [("key", "nim")]

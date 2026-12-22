@@ -29,6 +29,7 @@ from sentinel.history.cases import CaseStatus, CaseStore, ChatMessage, Priority,
 from sentinel.history.store import HistoryStore, TaskStatus
 from sentinel.history.suites import Suite, SuiteStore
 from sentinel.llm.client import LLMClient
+from sentinel.llm.router import Router
 from sentinel.llm.types import Message
 from sentinel.policy.engine import EnvClass, Permission
 from sentinel.ports.contracts import (
@@ -89,6 +90,9 @@ person is stuck or upset: then just help. Clear, short
 explanations come first; at most one question, story or joke per answer, never a speech. All
 wording is your own: no lines from films or shows, no claim to be any character or real
 person. Test cases, steps and reports stay neutral and exact.
+Write answers so they also sound natural read aloud (they may be spoken later): full
+sentences, no tables, no symbols or arrows standing for words, lists only when there
+are real steps, and say IDs once.
 Answer only from the records below and the conversation. If the records do not say,
 say you do not know and suggest a command or task that would find out. Keep answers
 short and plain: everyday words a tester reads at a glance, what happened, what it
@@ -626,6 +630,57 @@ _AS_ROLE = re.compile(
 )
 
 
+class AnswerStream:
+    """Shows the "text" of an answer while the model is still writing its JSON reply:
+    ``feed`` takes each piece; only the decoded answer text is passed on (ADR-040)."""
+
+    def __init__(self, emit: Callable[[str], None]) -> None:
+        self._emit = emit
+        self._buf = ""
+        self.text = ""
+
+    def feed(self, piece: str) -> None:
+        self._buf += piece
+        shown = _answer_so_far(self._buf)
+        if len(shown) > len(self.text):
+            self._emit(shown[len(self.text) :])
+            self.text = shown
+
+
+_ESCAPES = {"n": "\n", "t": "\t", "r": "", '"': '"', "\\": "\\", "/": "/"}
+
+
+def _answer_so_far(buf: str) -> str:
+    """The decoded "text" of a {"type": "answer", ...} reply written so far."""
+    body = buf.lstrip()
+    if body.startswith("```"):
+        body = body.split("\n", 1)[1].lstrip() if "\n" in body else ""
+    kind = re.match(r'\{\s*"type"\s*:\s*"(\w+)"', body)
+    start = re.search(r'"text"\s*:\s*"', body)
+    if not kind or kind.group(1) != "answer" or not start:
+        return ""
+    out: list[str] = []
+    i = start.end()
+    while i < len(body) and body[i] != '"':
+        if body[i] != "\\":
+            out.append(body[i])
+            i += 1
+            continue
+        if i + 1 >= len(body):
+            break
+        if body[i + 1] == "u":
+            if i + 6 > len(body):
+                break
+            code = body[i + 2 : i + 6]
+            if all(c in "0123456789abcdefABCDEF" for c in code):
+                out.append(chr(int(code, 16)))
+            i += 6
+            continue
+        out.append(_ESCAPES.get(body[i + 1], body[i + 1]))
+        i += 2
+    return "".join(out)
+
+
 def ordered_steps(text: str) -> list[str]:
     """The steps of a message that tells Sentinel what to do, in order: two or more
     clauses that start with an action ("open", "login", "select", "search" ...), the
@@ -693,6 +748,7 @@ class ChatReply(BaseModel):
     options: list[ChatOption] = []
     project: str = ""
     login: LoginAsk | None = None  # the terminal asks for this login now, hidden
+    streamed: str = ""  # the text already shown while it was written (ADR-040)
 
 
 class ChatSession(BaseModel):
@@ -700,6 +756,7 @@ class ChatSession(BaseModel):
     project: str
     history: list[ChatMessage]
     pending_site: str = ""  # a pasted URL waiting for its site type
+    streamed: str = ""  # this turn's answer as already shown while it was written
     pending_request: str = ""  # what the person asked for while that question was open
     pending_file: str = ""  # a test case file given before a project was picked
     shown: list[str] = []  # commands of the options shown lately, newest last
@@ -1308,6 +1365,7 @@ class ChatService:
         grants: Iterable[Permission] = (),
         cancel: CancellationToken | None = None,
     ) -> ChatReply:
+        session.streamed = ""
         text = text.strip()
         if not text:
             return ChatReply(
@@ -1386,6 +1444,8 @@ class ChatService:
             reply.options = self._vary(session, reply.options) if reply.kind != "exit" else []
         session.shown = [*session.shown, *(o.command for o in reply.options)][-12:]
         reply.text = clean_text(reply.text)  # plain words on screen (ADR-026)
+        if reply.kind == "answer" and session.streamed:
+            reply.streamed = session.streamed
         if reply.kind != "exit":
             self._save(session, "sentinel", reply.text)
         return reply
@@ -1419,10 +1479,16 @@ class ChatService:
             role: Literal["user", "assistant"] = "user" if m.role == "user" else "assistant"
             messages.append(Message(role=role, content=m.text))
         messages.append(Message(role="user", content=text))
+        live = AnswerStream(lambda t: sink.publish(ProgressEvent(kind="chat.delta", message=t)))
         try:
-            raw = self._llm(sink).complete(messages, []).message.content
+            client = self._llm(sink)
+            if isinstance(client, Router):  # words appear as they are written (ADR-040)
+                raw = client.complete(messages, [], on_text=live.feed).message.content
+            else:
+                raw = client.complete(messages, []).message.content
         except ProviderError as exc:
             return ChatReply(kind="error", text=f"The model is not reachable: {exc}")
+        session.streamed = live.text
         return parse_intent(raw)
 
     def _ask(

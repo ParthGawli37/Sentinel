@@ -102,9 +102,19 @@ def step_outcome(event: ProgressEvent) -> str:
 class ConsoleProgressSink:
     def __init__(self, console: Console) -> None:
         self._console = console
+        self.speaking = False  # a chat answer is being written on screen (ADR-040)
 
     def publish(self, event: ProgressEvent) -> None:
         c = self._console
+        if event.kind == "chat.delta":
+            if not self.speaking:
+                self.speaking = True
+                c.print("[bold green]sentinel>[/]")
+            c.print(event.message, end="", markup=False, highlight=False, soft_wrap=True)
+            return
+        if self.speaking:  # something else to show: end the line being written first
+            self.speaking = False
+            c.print()
         match event.kind:
             case "task.planning":
                 c.print("[dim]Planning...[/]")

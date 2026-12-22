@@ -103,6 +103,8 @@ not built now.
 
 ## Slice B5: live chat (feels like talking to a person)
 
+Built so far (ADR-040): items 1 and 2. Items 3 to 6 are next.
+
 What it needs, in order of effect:
 1. Words appear as they are written (streaming), not after the whole answer is done.
    The first words should show in about 1 second.
@@ -117,11 +119,13 @@ What it needs, in order of effect:
 6. Remembers the conversation across days (chat history is already saved per project)
    and refers back to it ("yesterday you asked about Bills").
 
-## Slice B4: speaking and listening (Fish Audio), needs a decision first
+## Slice B4: speaking and listening (Fish Audio)
 
-Parth wants spoken conversation through the Fish Audio API. This goes against
-non-negotiable rule 10 ("v1.0 is CLI-only: no voice before v1.0"), so it needs his
-explicit OK and a new ADR before any code. Proposed shape if he agrees:
+Parth wants spoken conversation through the Fish Audio API. He said yes to changing
+rule 10 for this (22 Dec), so CLAUDE.md now allows optional voice. Order: first he
+checks the text chat (does it talk well, explain clearly, do QA tasks properly), then
+the Fish Audio key and voice model are added and voice is built. Chat answers are
+already written to sound natural read aloud. Shape:
 - Typing stays the main way in (Parth: talk when alone and quiet, type when not). The
   reply matches the input: a typed message gets a text reply and no sound; a spoken one
   gets a spoken reply. The reply is always shown as text too.

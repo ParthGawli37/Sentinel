@@ -111,6 +111,7 @@ def build_services(
 
     llm = routed("actor")
     planner = routed("planner")  # falls back to the actor chain when unset
+    talk = routed("chat")  # a fast model for talking; the planner's when unset (ADR-040)
 
     # BlueStacks is looked up only for a real run; tests pass an env and get none.
     found_bs = find_bluestacks(env=env) if real else None
@@ -195,7 +196,7 @@ def build_services(
     )
     chat = ChatService(
         home,
-        llm=planner,
+        llm=talk,
         tasks=tasks,
         qa=qa,
         findings=findings,

@@ -24,7 +24,7 @@ def test_provider_status_routes_and_secrets(tmp_path: Path) -> None:
     status = {p.name: p.configured for p in s.providers.status()}
     assert status == {"nim": True, "groq": False, "openrouter": False, "ollama": True}
     assert s.providers.secrets() == ["nvapi-abcdefghijk"]
-    assert s.providers.routes() == {"planner": [], "actor": [], "backup": []}
+    assert s.providers.routes() == {"planner": [], "actor": [], "backup": [], "chat": []}
     with pytest.raises(ConfigError, match="No model is set up"):
         s.providers.router("actor")
     with pytest.raises(ConfigError, match="Unknown role"):
