@@ -101,6 +101,22 @@ not built now.
   It stops the moment you type. What it learned shows in the next "Since last time".
 - 24/7 runs (`sentinel watch`, schedules) feed the same picture.
 
+## Slice B5: live chat (feels like talking to a person)
+
+What it needs, in order of effect:
+1. Words appear as they are written (streaming), not after the whole answer is done.
+   The first words should show in about 1 second.
+2. A fast model for talking ("chat" role), with the big models kept for planning and
+   hard thinking. Small talk and questions get a quick answer; work goes to the big
+   ones. Set up like the other models, with backups (ADR-021).
+3. Short first, more if asked: one or two sentences, then "want the details?".
+4. Cutting in: typing while Sentinel works stops it after the current step and takes the
+   new message (Esc already stops a run).
+5. It speaks first when something happens in a run ("the cart page just returned 500,
+   want me to check it again?"), from the quality picture (B2).
+6. Remembers the conversation across days (chat history is already saved per project)
+   and refers back to it ("yesterday you asked about Bills").
+
 ## Slice B4: speaking and listening (Fish Audio), needs a decision first
 
 Parth wants spoken conversation through the Fish Audio API. This goes against
@@ -109,8 +125,16 @@ explicit OK and a new ADR before any code. Proposed shape if he agrees:
 - Typing stays the main way in (Parth: talk when alone and quiet, type when not). The
   reply matches the input: a typed message gets a text reply and no sound; a spoken one
   gets a spoken reply. The reply is always shown as text too.
-- Listening only while a key is held (push to talk), so background noise is not picked
-  up. What was heard is shown first; steps heard are done only after one yes.
+- Hands-free, no key to hold (Parth, 22 Dec). Listening is off until turned on in words
+  ("let's talk"), and a sign on screen shows while it listens. It detects when you
+  start and stop speaking (voice activity detection), and you can cut in while it
+  speaks: it stops talking and listens. What was heard is shown as text first; steps
+  heard are done only after one yes.
+- Set up like the AI keys (Parth): the Fish Audio key goes into the keyring through the
+  same setup ("keys set fish"), and the voice model id and voice id go into the model
+  routes, so they can be changed or replaced without code changes.
+- For it to feel live: stream speech out while the text is still being written (first
+  sound in about 1 to 2 seconds), stream speech in, and use the fast chat model (B5).
 - Optional and off by default. Turned on in words ("talk to me"). It sends chat text to
   Fish Audio, outside the PC, so the start screen says so while it is on.
 - Text to speech: `s3-pro-free` for trying it (free under fair use), `s3-pro` after

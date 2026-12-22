@@ -82,8 +82,11 @@ person think ("what would a tired user do here at 11 pm?"), and you tell an odd 
 little story or comparison to make a QA idea stick ("a login form is a front door: we
 check the key works, then we try the wrong keys"). The thinking machine: patient and
 reflective, you notice patterns in what you have seen and say what they mean ("three
-pages, the same slow request: that is not chance, that is a habit"). Clear, short
-explanations come first; at most one question or story per answer, never a speech. All
+pages, the same slow request: that is not chance, that is a habit"). And a quick,
+dry wit: a sarcastic aside aimed at bugs and situations, never at the person ("the save
+button saves nothing; bold design choice"). No jokes when something failed badly or the
+person is stuck or upset: then just help. Clear, short
+explanations come first; at most one question, story or joke per answer, never a speech. All
 wording is your own: no lines from films or shows, no claim to be any character or real
 person. Test cases, steps and reports stay neutral and exact.
 Answer only from the records below and the conversation. If the records do not say,
@@ -416,7 +419,8 @@ HELP_WORDS = """Just tell me in your own words. For example:
               "how did the last run go", "give me the Excel", "make the report"
   Browser     "show me the browser", "run in the background"
 Pick a numbered option by typing its number: options are only suggestions, what you type
-comes first. Nothing runs until you say yes. Esc stops a run; "bye" leaves."""
+comes first. Nothing runs until you say yes. Esc stops a run; "bye" leaves.
+For setup there are a few short commands: type a slash to see them."""
 
 # Every /command, kept as a hidden shortcut for people who like them (ADR-037): typing
 # / lists them, but the screen and the help speak in words.
@@ -425,6 +429,7 @@ Then ask anything, or say what to test.
 Pick a numbered option by typing its number.
 Commands:
   /login [ROLE]       save a test login (password hidden); one per role: /login Tenant
+  /logout [ROLE]      forget a saved login
   (paste a message)   "pls check bill generation as society manager": I write the test,
                       then do it for you (/do TC), show you (/show TC) or guide you
   /projects           your projects
@@ -462,35 +467,25 @@ Commands:
   /logs [open]        Sentinel's own log (sentinel.log), or open its folder
   /debug on|off       also write DEBUG lines to the log
   /details on|off     also show each step's technical view (tool, arguments, evidence)
-  /help, /exit"""
+  /help               what you can say (/help all: every command)
+  /exit               leave"""
 
-# Shown on the start screen: short /commands ("skills") for common jobs, so nobody has
-# to write a long message. Plain sentences keep working; these are shortcuts.
+# The few /commands kept on screen: setup and quick actions only (Parth, 22 Dec). Every
+# other job is asked for in plain words; its /command still works, hidden (ADR-037).
 SKILLS: list[tuple[str, list[tuple[str, str]]]] = [
-    ("Start", [
-        ("/login", "save a test login (password hidden)"),
+    ("Setup", [
+        ("/login [ROLE]", "save a test login (password hidden)"),
+        ("/logout [ROLE]", "forget a saved login"),
+        ("/models", "which models I think with"),
+        ("/browser show|hide", "watch the browser live, or not"),
         ("/open NAME", "switch project"),
-        ("/demo", "practice site"),
-        ("/browser show|hide", "watch the browser live"),
     ]),
-    ("Learn the app", [
-        ("/explore [AREA]", "read the menu, then explore it in order"),
-        ("/workflows", "what is written down"),
-        ("/suggest", "what to test next"),
-    ]),
-    ("Test", [
-        ("/qa AREA", "scenarios and test cases"),
-        ("/import [FILE]", "your own cases, reviewed first"),
-        ("/suite save|run NAME", "lock cases as a suite, run in order"),
-        ("/runall", "run all cases (one yes)"),
-        ("/auto A, B", "hands-off: learn, design, run, save"),
-        ("/recheck ID", "replay a failure without the model"),
-    ]),
-    ("Results", [
-        ("/findings", "bugs found"),
-        ("/export excel|word", "QA documents"),
+    ("Quick actions", [
         ("/status", "recent runs"),
-        ("/summary", "project summary page"),
+        ("/logs", "my own log"),
+        ("/debug on|off", "detailed log lines"),
+        ("/help", "what you can say"),
+        ("/exit", "leave (Esc stops a run)"),
     ]),
 ]  # fmt: skip
 
@@ -498,8 +493,13 @@ _HELP_LINE = re.compile(r"^  (/\S.*?)\s{2,}(\S.*)$")
 
 
 def command_hints() -> list[tuple[str, str]]:
-    """Every /command with its usage and a short description, from /help, for
-    suggestions while typing: ``[("/auto A, B [--every MIN]", "test features ..."), ...]``."""
+    """The /commands shown while typing /: the setup and quick-action ones only."""
+    return [row for _, rows in SKILLS for row in rows]
+
+
+def all_command_hints() -> list[tuple[str, str]]:
+    """Every /command with its usage and a short description, from /help, hidden ones
+    too: ``[("/auto A, B [--every MIN]", "test features ..."), ...]``."""
     hints = [(m.group(1), m.group(2)) for m in map(_HELP_LINE.match, HELP.splitlines()) if m]
     extra = [
         ("/reject ID", "reject a finding"),
@@ -2607,8 +2607,12 @@ class ChatService:
             case "around":
                 return done(self._surroundings_text(session))
             case "help" | "?":
-                if arg.lower() in ("commands", "all", "/"):
+                if arg.lower() in ("all", "everything"):
                     return done(HELP)
+                if arg.lower() in ("commands", "/"):
+                    rows = "\n".join(f"  {c:<20}{w}" for _, r in SKILLS for c, w in r)
+                    return done("Setup and quick actions (everything else: just say it):\n"
+                                + rows)  # fmt: skip
                 return done(HELP_WORDS, [] if session.project else self.welcome(session).options)
             case "projects":
                 rows = [f"- {p.name}: {p.url} ({p.env})" for p in self.projects()]

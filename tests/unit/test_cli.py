@@ -366,9 +366,11 @@ def test_start_screen_lists_the_skills() -> None:
     out = Console(width=120, record=True, file=io.StringIO())
     out.print(cli._skills_panel())  # type: ignore[attr-defined]
     text = out.export_text()
-    assert "Skills: type one instead of a long message" in text
-    for command in ("/auto A, B", "/qa AREA", "/export excel|word", "/login", "/explore"):
+    assert "Setup and quick actions" in text
+    for command in ("/login", "/models", "/browser show|hide", "/status", "/help"):
         assert command in text
+    for task_command in ("/auto", "/qa", "/export", "/explore"):  # said in words now
+        assert task_command not in text
 
 
 def test_typing_a_slash_suggests_the_skills() -> None:
@@ -382,13 +384,14 @@ def test_typing_a_slash_suggests_the_skills() -> None:
         return [(c.text, c.display_text) for c in found]
 
     everything = shown("/")
-    assert len(everything) > 20 and ("/qa ", "/qa AREA") in everything
-    assert shown("/a") == [
-        ("/approve ", "/approve IDS|all"),
-        ("/auto ", "/auto A, B [--every MIN]"),
-        ("/auto resume", "/auto resume"),
+    assert len(everything) == 10 and ("/login ", "/login [ROLE]") in everything
+    assert ("/qa ", "/qa AREA") not in everything  # testing is said in words
+    assert shown("/lo") == [
+        ("/login ", "/login [ROLE]"),
+        ("/logout ", "/logout [ROLE]"),
+        ("/logs", "/logs"),
     ]
-    assert [t for t, _ in shown("/ex")] == ["/export ", "/explore ", "/exit"]
+    assert [t for t, _ in shown("/ex")] == ["/exit"]
     assert shown("/qa login") == [] and shown("hello") == []
     assert cli._prompt_session() is None  # type: ignore[attr-defined]  # not a terminal in tests
 

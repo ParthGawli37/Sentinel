@@ -1272,8 +1272,8 @@ def _skills_panel() -> Panel:
         blocks.append(f"[bold green]{title}[/]\n{body}")
     for i in range(0, len(blocks), 2):
         grid.add_row(*blocks[i : i + 2], *([""] if i + 1 >= len(blocks) else []))
-    return Panel(grid, title="Skills: type one instead of a long message", expand=False,
-                 border_style="green")  # fmt: skip
+    return Panel(grid, title="Setup and quick actions (for everything else, just say it)",
+                 expand=False, border_style="green")  # fmt: skip
 
 
 def _logo() -> None:
@@ -1407,6 +1407,7 @@ def _home_screen(services: Services) -> None:
         f'  browser {browser}  ·  say "show me the browser" or "run in the background"'
     )
     console.print(Panel(GUIDE, expand=False, border_style="green"))
+    console.print(_skills_panel())
     if sys.stdin.isatty():  # a person at the keyboard: rank new models while they type
         todo = services.providers.test_in_background()
         if todo:

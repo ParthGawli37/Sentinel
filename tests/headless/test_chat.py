@@ -231,7 +231,8 @@ def test_slash_commands(shop: Path) -> None:
             session, text, approvals=HeadlessApprovalPort(), sink=RecordingProgressSink()
         ).text
 
-    assert "/recheck ID" in say("/help commands")  # the hidden shortcuts
+    assert "/recheck ID" in say("/help all")  # the hidden shortcuts too
+    assert "/login [ROLE]" in say("/help commands") and "/recheck" not in say("/help commands")
     assert "/" not in say("/help").split("For example:")[0] and "save a login" in say("help")
     assert say("/status") == "No runs yet."
     assert say("/findings") == "No findings yet."
@@ -810,7 +811,7 @@ def test_every_skill_on_the_start_screen_is_a_real_command() -> None:
             name = command.split()[0]
             assert f"  {name}" in HELP, name  # documented in /help too
             word = name[1:]
-            assert f'case "{word}"' in handled or f'"{word}"' in handled, name
+            assert any(f in handled for f in (f'case "{word}"', f'"{word}"', f'"{name}"')), name
 
 
 def test_login_questions_demo_urls_and_requests_kept_across_the_site_question(

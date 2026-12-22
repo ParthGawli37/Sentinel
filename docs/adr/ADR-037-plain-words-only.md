@@ -22,7 +22,12 @@ recommended option in the plan), and that is easy to change.
   verify, reject, recheck, suggest and models. The prompt tells it never to tell the
   person to type a /command.
 - "help" or "what can you do?" answers with examples in words. With no project it also
-  offers the start options. "help commands" lists the hidden shortcuts.
+  offers the start options. "help all" lists every shortcut, hidden ones too.
+- Update (Parth, 22 Dec): a short list of /commands stays on screen, for setup and
+  quick actions only. That list is /login, /logout, /models, /browser, /open, /status,
+  /logs, /debug, /help and /exit (Esc stops a run). The start screen shows it, typing /
+  suggests only these, and "help commands" lists them. Each still has a plain-words way
+  in. Every other job (testing, exploring, cases, reports) is asked for in words.
 - Logins in words, as before (ADR-033): "save a login for Tenant" opens the same hidden
   password prompt. The password never enters the chat.
 - The /commands still work when typed, and typing / still lists them. The numbered
