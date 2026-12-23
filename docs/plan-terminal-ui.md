@@ -1,6 +1,17 @@
 # Plan: a polished, organised terminal
 
-Status: draft, 23 Dec 2026. Waiting for Parth's OK. Nothing is built yet.
+Status: approved ("Build it as in the pictures") and built, 23 Dec 2026 (ADR-050). The try in
+Parth's own cmd window is open.
+
+Changed while building:
+- **The welcome box shows once a site is open.** `sentinel` alone starts with the list of
+  sites, as before; picking one shows the box with one suggestion. The other ideas are still
+  there with the down arrow.
+- **The amber box keeps the grey line with the page and the element**, so it is clear what a
+  yes is for.
+- **Long report paths go under the result box**, in one piece, so they can be copied.
+- **Settings mode is a box too.** It is a screen of its own.
+- The logo sits in its own file, so new art can replace it without touching the layout.
 
 ## What Parth asked
 

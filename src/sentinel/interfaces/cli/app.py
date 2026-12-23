@@ -12,7 +12,6 @@ import threading
 from collections.abc import Callable, Iterator
 from datetime import datetime
 from difflib import SequenceMatcher
-from html import escape
 from pathlib import Path
 from typing import Annotated
 
@@ -25,20 +24,22 @@ from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
-from prompt_toolkit.formatted_text import HTML
+from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
+from prompt_toolkit.output import ColorDepth
 from prompt_toolkit.styles import Style
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.markup import escape as escape_markup
-from rich.panel import Panel
 from rich.table import Table
 
 from sentinel import __version__
 from sentinel.core.errors import SentinelError
 from sentinel.history.cases import CaseStatus, TestCase
 from sentinel.history.suites import Suite
+from sentinel.interfaces.cli import logo, look
+from sentinel.interfaces.cli.look import WORKING, speaker
 from sentinel.interfaces.cli.ports import (
     ASKING,
     DETAILS,
@@ -74,6 +75,7 @@ from sentinel.services.resume import Unfinished
 from sentinel.services.settings_mode import Switch
 from sentinel.services.typeahead import TypeAhead
 from sentinel.services.typed_login import mask_typed_password
+from sentinel.services.view import Standing, View
 
 log = logging.getLogger("sentinel.cli")
 
@@ -101,7 +103,9 @@ app.add_typer(schedule_app, name="schedule")
 app.add_typer(qa_app, name="qa")
 app.add_typer(cases_app, name="cases")
 app.add_typer(suite_app, name="suite")
-console = Console(emoji=False)  # model names like "nim:a:b" are not emoji codes
+look.wake_colours()
+# No emoji: model names like "nim:a:b" are not emoji codes.
+console = Console(emoji=False, highlight=False, theme=look.THEME)
 
 _STYLE = {CheckStatus.OK: "green", CheckStatus.WARN: "yellow", CheckStatus.MISSING: "red"}
 ProjectOpt = Annotated[str, typer.Option("--project", "-p", help="Project name.")]
@@ -127,6 +131,7 @@ HeadedOpt = Annotated[bool, typer.Option(help="Show the browser window.")]
 
 
 ESC = "\x1b"
+STOP_HINT = ("Esc" if sys.platform == "win32" else "Ctrl+C") + " stops after this step"
 
 
 TYPED_AHEAD: list[str] = []  # what the person typed while a run worked (ADR-040)
@@ -189,26 +194,30 @@ def _background[T](work: Callable[[CancellationToken], T]) -> T:
             )
 
     worker = threading.Thread(target=target, daemon=True)
-    worker.start()
-    if sys.platform == "win32":
-        console.print("[dim]Esc: stop after this step.[/]")
-    try:
-        while worker.is_alive():
-            worker.join(0.2)
-            key = "" if cancel.cancelled else _keys_during_run()
-            if key == "esc":
-                console.print("[yellow]Stopping after the current step...[/]")
-                cancel.cancel("stopped by a person (Esc)")
-            elif key == "typed":  # cutting in, like in a conversation
-                console.print(
-                    "\n[yellow]You started typing: I stop after this step and listen. "
-                    "Finish your message at the prompt.[/]"
-                )
-                cancel.cancel("stopped so the person could talk (they started typing)")
-    except KeyboardInterrupt:
-        console.print("[yellow]Cancelling after the current step... (Ctrl+C again to quit)[/]")
-        cancel.cancel()
-        worker.join()
+    with WORKING.on(console, STOP_HINT):
+        worker.start()
+        if sys.platform == "win32" and not WORKING.shown:
+            console.print("[dim]Esc: stop after this step.[/]")
+        try:
+            while worker.is_alive():
+                worker.join(0.2)
+                key = "" if cancel.cancelled else _keys_during_run()
+                if key == "esc":
+                    console.print("[yellow]Stopping after the current step...[/]")
+                    WORKING.stopping = True
+                    cancel.cancel("stopped by a person (Esc)")
+                elif key == "typed":  # cutting in, like in a conversation
+                    console.print(
+                        "\n[yellow]You started typing: I stop after this step and listen. "
+                        "Finish your message at the prompt.[/]"
+                    )
+                    WORKING.stopping = True
+                    cancel.cancel("stopped so the person could talk (they started typing)")
+        except KeyboardInterrupt:
+            console.print("[yellow]Cancelling after the current step... (Ctrl+C again to quit)[/]")
+            WORKING.stopping = True
+            cancel.cancel()
+            worker.join()
     if not outcome:
         raise typer.Exit(code=2)
     result = outcome[0]
@@ -227,7 +236,7 @@ def version() -> None:
 def doctor() -> None:
     """Check this machine for everything Sentinel's capabilities need."""
     report = DoctorService().check()
-    table = Table(title=f"Sentinel doctor ({report.platform})")
+    table = look.table(title=f"Sentinel doctor ({report.platform})")
     for col in ("Check", "Status", "Detail", "Needed for"):
         table.add_column(col)
     for c in report.checks:
@@ -274,7 +283,7 @@ def project_target(
 @project_app.command("list")
 def project_list() -> None:
     """List projects and their targets."""
-    table = Table("Project", "Targets")
+    table = look.table("Project", "Targets")
     for p in _services().projects.list():
         targets = "\n".join(f"{t.name}: {t.url} ({t.env.value})" for t in p.targets)
         table.add_row(p.name, targets or "-")
@@ -284,7 +293,7 @@ def project_list() -> None:
 @app.command()
 def providers() -> None:
     """Show model providers and whether their API key is set."""
-    table = Table("Provider", "Key", "Endpoint")
+    table = look.table("Provider", "Key", "Endpoint")
     for p in _services().providers.status():
         key = (
             f"[green]set[/] ({p.key_source})"
@@ -311,7 +320,7 @@ def keys_set(
 @keys_app.command("list")
 def keys_list() -> None:
     """Show where each provider's key comes from. Never shows the key itself."""
-    table = Table("Provider", "Key from")
+    table = look.table("Provider", "Key from")
     for p in _services().providers.status():
         table.add_row(p.name, p.key_source or "[red]missing[/]")
     console.print(table)
@@ -385,7 +394,7 @@ def models_tier(
 @models_app.command("rank")
 def models_rank() -> None:
     """Your models by skill tier (measured), with their score, speed and failure rate."""
-    table = Table("Tier", "Score", "Model", "Roles", "Start", "Slow", "Calls", "Fails")
+    table = look.table("Tier", "Score", "Model", "Roles", "Start", "Slow", "Calls", "Fails")
     table.columns[2].overflow = "fold"  # show the whole model name, over two lines if needed
     secs = lambda v: f"{v:.1f} s" if v is not None else "-"  # noqa: E731
     ranked = _services().providers.rank()
@@ -483,14 +492,16 @@ def run(
             outcome.append(exc)
 
     worker = threading.Thread(target=work, daemon=True)
-    worker.start()
-    try:
-        while worker.is_alive():
-            worker.join(0.2)
-    except KeyboardInterrupt:
-        console.print("[yellow]Cancelling after the current step... (Ctrl+C again to quit)[/]")
-        cancel.cancel()
-        worker.join()
+    with WORKING.on(console, "Ctrl+C stops after this step"):
+        worker.start()
+        try:
+            while worker.is_alive():
+                worker.join(0.2)
+        except KeyboardInterrupt:
+            console.print("[yellow]Cancelling after the current step... (Ctrl+C again to quit)[/]")
+            WORKING.stopping = True
+            cancel.cancel()
+            worker.join()
     result = outcome[0] if outcome else None
     if isinstance(result, SentinelError):
         raise _fail(result)
@@ -516,7 +527,7 @@ def status(project: ProjectOpt, limit: int = 20) -> None:
         tasks = _services().tasks.list(project, limit)
     except SentinelError as exc:
         raise _fail(exc) from exc
-    table = Table("Task", "Status", "Updated", "Instruction")
+    table = look.table("Task", "Status", "Updated", "Instruction")
     for t in tasks:
         table.add_row(t.id, t.status.value, t.updated_at[:19], t.instruction[:60])
     console.print(table)
@@ -532,13 +543,13 @@ def show(task_id: str, project: ProjectOpt) -> None:
     console.print(f"[bold]{d.task.id}[/] {d.task.status.value}: {d.task.instruction}")
     if d.task.plan:
         console.print(f"\n[bold]Plan[/]\n{d.task.plan}")
-    steps = Table("#", "Tool", "Decision", "OK", "Evidence")
+    steps = look.table("#", "Tool", "Decision", "OK", "Evidence")
     for s in d.steps:
         steps.add_row(
             str(s.seq), s.tool, s.decision, "yes" if s.ok else "no", ", ".join(s.evidence_ids)
         )
     console.print(steps)
-    ev = Table("Evidence", "Kind", "Type", "Bytes", "SHA-256")
+    ev = look.table("Evidence", "Kind", "Type", "Bytes", "SHA-256")
     for e in d.evidence:
         ev.add_row(e.id, e.kind, e.media_type, str(e.size), e.sha256[:16])
     console.print(ev)
@@ -614,7 +625,7 @@ def findings_list(
         items = _services().findings.list(project, task)
     except SentinelError as exc:
         raise _fail(exc) from exc
-    table = Table("Finding", "Severity", "Status", "Title", "Evidence")
+    table = look.table("Finding", "Severity", "Status", "Title", "Evidence")
     for f in items:
         table.add_row(f.code, f.severity.value, f.status.value, f.title, str(len(f.evidence_ids)))
     console.print(table)
@@ -647,7 +658,7 @@ def knowledge_show(project: ProjectOpt) -> None:
         k = _services().knowledge.show(project)
     except SentinelError as exc:
         raise _fail(exc) from exc
-    pages = Table("Page", "Title", "Visits", "Last seen")
+    pages = look.table("Page", "Title", "Visits", "Last seen")
     for p in k.pages:
         pages.add_row(p.url, p.title, str(p.visits), p.last_seen[:19])
     console.print(pages)
@@ -689,7 +700,7 @@ def devices() -> None:
             "its own Android phone."
         )
         return
-    table = Table("Serial", "State", "Model", "Emulator")
+    table = look.table("Serial", "State", "Model", "Emulator")
     for d in found:
         table.add_row(d.serial, d.state, d.model, "yes" if d.emulator else "no")
     console.print(table)
@@ -725,7 +736,7 @@ def schedule_list(
         by_project = _services().schedules.list(project)
     except SentinelError as exc:
         raise _fail(exc) from exc
-    table = Table("Project", "Schedule", "Every", "Next run (UTC)", "Last", "State", "Task")
+    table = look.table("Project", "Schedule", "Every", "Next run (UTC)", "Last", "State", "Task")
     for name, items in by_project.items():
         for s in items:
             state = "on" if s.enabled else ("paused after failures" if s.failures else "paused")
@@ -827,14 +838,14 @@ def _print_cases(cases: list[TestCase]) -> None:
     if not cases:
         console.print("No test cases yet. Write some with `sentinel qa design AREA`.")
         return
-    table = Table("Case", "Priority", "Status", "Area", "Title")
+    table = look.table("Case", "Priority", "Status", "Area", "Title")
     for c in cases:
         table.add_row(c.id, c.priority.value, c.status.value, c.area[:24], c.title)
     console.print(table)
 
 
 def _print_qa_run(result: QaRunResult) -> None:
-    table = Table("Case", "Result", "Re-check", "Actual")
+    table = look.table("Case", "Result", "Re-check", "Actual")
     colours = {"passed": "green", "failed": "red", "blocked": "yellow", "error": "yellow"}
     for v in result.runs:
         st = v.run.status.value
@@ -986,7 +997,7 @@ def suite_save(
 @suite_app.command("list")
 def suite_list(project: ProjectOpt) -> None:
     """Every suite with its size and last result."""
-    table = Table("Suite", "Cases", "Modules", "Runs", "Last result")
+    table = look.table("Suite", "Cases", "Modules", "Runs", "Last result")
     for v in _services().qa.suites(project):
         last = f"{v.last_passed}/{v.last_total} passed" if v.runs else "-"
         table.add_row(
@@ -1055,7 +1066,7 @@ def suite_export(
 
 
 def _print_suite(suite: Suite) -> None:
-    table = Table("#", "Module", "Scenario", "Case", "Title")
+    table = look.table("#", "Module", "Scenario", "Case", "Title")
     for i, c in enumerate(suite.cases, 1):
         table.add_row(str(i), c.area, c.scenario, c.id, c.title)
     console.print(table)
@@ -1217,35 +1228,9 @@ def cases_export(project: ProjectOpt) -> None:
 
 # -- chat --------------------------------------------------------------------------
 
-LOGO = r"""
- ███████ ███████ ███    ██ ████████ ██ ███    ██ ███████ ██
- ██      ██      ████   ██    ██    ██ ████   ██ ██      ██
- ███████ █████   ██ ██  ██    ██    ██ ██ ██  ██ █████   ██
-      ██ ██      ██  ██ ██    ██    ██ ██  ██ ██ ██      ██
- ███████ ███████ ██   ████    ██    ██ ██   ████ ███████ ███████"""
-
-# Sentinel's own guardian face (an original drawing): an armored faceplate with a
-# heavy brow, two glowing slit eyes ({eye} marks them) and a grille for a mouth.
-FACE = r"""
-     ▄▄▄█████████▄▄▄
-   ▄██▀▀▀▀▀▀▀▀▀▀▀▀▀██▄
-  ██  ▄▄▄▄▄▄▄▄▄▄▄▄▄  ██
-██  ██▀▀▀▄▄▄▄▄▄▄▀▀▀██  ██
-██  ██ {eye}▀▀▀{eye} ██  ██
-██  ██      █      ██  ██
-██  ▀█▄    ▐█▌    ▄█▀  ██
- ██   █▄ ▐▌▌▌▌▌▌ ▄█   ██
-  ▀█▄  ▀▀▄▄▄▄▄▄▄▀▀  ▄█▀
-     ▀▀▀▄▄▄▄▄▄▄▄▄▀▀▀"""
-EYE = "▄▄▄▄"
-
 GUIDE = (
-    "[bold]Paste a site URL[/] or just tell me in your own words what to do. "
-    "A [cyan]number[/] picks a suggestion ([yellow]★[/] = my pick).\n"
-    "[dim]Grey text[/] is my guess at what you mean: [cyan]Tab[/] takes it, Enter sends only "
-    "what you typed. A slash shows the settings.\n"
-    'Not sure? Ask "what can you do?" · Nothing runs until you say yes · '
-    'Esc stops a run · "bye" leaves.'
+    "Tell me what to do in your own words, or paste a site address.\n"
+    "Tab takes the grey text. Nothing runs until you say yes."
 )
 
 
@@ -1257,6 +1242,7 @@ class LineHelper(Completer, AutoSuggest):
         self.ahead = TypeAhead([], [])
         self._settings = command_hints()
         self._last = ("", "")
+        self.standing: Standing | None = None  # what the status bar shows; None = no bar
 
     def fixed(self, text: str) -> str:
         if self._last[0] != text:  # the screen asks several times for one key
@@ -1286,12 +1272,22 @@ class LineHelper(Completer, AutoSuggest):
                     display_meta=what,
                 )
 
-    def under(self) -> HTML | None:
-        """The line under the one being typed."""
-        better = self.fixed(get_app().current_buffer.text)
-        if not better:
-            return None
-        return HTML("  Did you mean: <b>{}</b>   Tab = use it").format(better)
+    def under(self) -> StyleAndTextTuples | None:
+        """What is under the line being typed: the corrected line, then the status bar."""
+        app = get_app()
+        out: StyleAndTextTuples = []
+        if better := self.fixed(app.current_buffer.text):
+            out += [
+                ("class:better", "      Did you mean: "),
+                ("bold", better),
+                ("class:quiet", "   Tab = use it"),
+            ]
+        if self.standing is not None:
+            left, right = look.standing_parts(self.standing)
+            room = max(20, app.output.get_size().columns - 1)
+            bar = look.bar_text(left, right, min(room, look.WIDEST))
+            out += [("", "\n\n" if better else "\n"), ("class:bar", bar)]
+        return out or None
 
     def keys(self) -> KeyBindings:
         keys = KeyBindings()
@@ -1336,9 +1332,21 @@ class LineReader:
             bottom_toolbar=self.help.under,
             key_bindings=self.help.keys(),
             style=Style.from_dict(
-                {"auto-suggestion": "ansibrightblack", "bottom-toolbar": "noreverse ansiyellow"}
+                {
+                    "auto-suggestion": look.QUIET,
+                    "bottom-toolbar": "noreverse",
+                    "better": look.WARN,
+                    "quiet": look.QUIET,
+                    "bar": f"{look.BAR} bg:{look.BAR_BACK}",
+                    "completion-menu.completion": f"{look.BAR} bg:{look.BAR_BACK}",
+                    "completion-menu.completion.current": f"#0c0c0c bg:{look.GOOD}",
+                    "completion-menu.meta.completion": f"{look.QUIET} bg:{look.BAR_BACK}",
+                    "completion-menu.meta.completion.current": f"#0c0c0c bg:{look.GOOD}",
+                }
             ),
             reserve_space_for_menu=8,
+            # the same colours as the rest; prompt-toolkit alone would round them to 256
+            color_depth=ColorDepth.TRUE_COLOR if console.color_system == "truecolor" else None,
         )
 
 
@@ -1350,9 +1358,9 @@ def _read_line(prompt: str, reader: LineReader | None, ahead: TypeAhead | None =
     if reader is not None:
         reader.help.ahead = ahead or TypeAhead([], [])
         return reader.session.prompt(
-            HTML(f"<ansicyan><b>{escape(prompt)}&gt;</b></ansicyan> "), default=started
+            [(f"bold {look.YOU}", f"{prompt} >"), ("", " ")], default=started
         )
-    text = started + console.input(f"[bold cyan]{prompt}>[/] {escape_markup(started)}")
+    text = started + console.input(f"{speaker(prompt)} {escape_markup(started)}")
     better = ahead.fixed(text) if ahead is not None and sys.stdin.isatty() else ""
     if better:
         console.print(f"Did you mean: [bold]{escape_markup(better)}[/]")
@@ -1373,7 +1381,7 @@ def _hide_typed_password(text: str, prompt: str, reader: LineReader | None) -> N
     if sys.stdout.isatty():
         sys.stdout.write("\x1b[1A\x1b[2K")
         sys.stdout.flush()
-        console.print(f"[bold cyan]{prompt}>[/] {escape_markup(_masked(text))}")
+        console.print(f"{speaker(prompt)} {escape_markup(_masked(text))}")
     if reader is not None:
         session = reader.session
         kept = InMemoryHistory()
@@ -1390,31 +1398,6 @@ def _line_reader() -> LineReader | None:
         return LineReader()
     except Exception:  # an odd terminal: fall back to plain input
         return None
-
-
-def _logo() -> None:
-    """The guardian face beside the word SENTINEL; above it in a narrow window."""
-    eye = f"[bold #e6ffb3]{EYE}[/][#00c853]"
-    face = [f"[#00c853]{f.replace('{eye}', eye)}[/]" for f in FACE.strip("\n").splitlines()]
-    colours = ["#87ff5f", "#5fff5f", "#00e676", "#00c853", "#00a844"]
-    word = [
-        f"[bold {c}]{line}[/]"
-        for line, c in zip(LOGO.strip("\n").splitlines(), colours, strict=False)
-    ]
-    plain = FACE.strip("\n").replace("{eye}", EYE).splitlines()
-    width = max(len(p) for p in plain) + 2
-    if console.width >= width + 4 + max(len(w) for w in LOGO.strip("\n").splitlines()):
-        top = (len(face) - len(word)) // 2
-        for i, line in enumerate(face):
-            pad = " " * (width - len(plain[i]))
-            j = i - top
-            right = word[j] if 0 <= j < len(word) else ""
-            console.print(f"{line}{pad}  {right}", highlight=False)
-        return
-    for line in face:
-        console.print(" " * 20 + line, highlight=False)
-    for line in word:
-        console.print(line, highlight=False)
 
 
 def _print_log(view: LogView) -> None:
@@ -1505,26 +1488,12 @@ def _continue(services: Services, item: Unfinished) -> None:
 
 
 def _home_screen(services: Services) -> None:
-    home = services.chat.home()
-    routes = home.routes
-    actor = " -> ".join(routes.get("actor") or []) or "[red]not set[/]"
-    planner = " -> ".join(routes.get("planner") or []) or "same as actor"
-    backup = " -> ".join(routes.get("backup") or []) or "the other role's models"
-    talk = " -> ".join(routes.get("chat") or []) or "same as planner"
-    keys = ", ".join(home.keys) or "[red]none[/]"
-    browser = "[green]shown live[/]" if home.show_browser else "hidden (background)"
-    _logo()
-    console.print(
-        f"[dim]v{__version__} · QA agent for web and Android · everything stays on this PC[/]\n"
-        f"  models  actor {actor}  ·  planner {planner}  ·  backup {backup}  ·  chat {talk}\n"
-        f"  keys    {keys}\n"
-        f'  browser {browser}  ·  say "show me the browser" or "run in the background"'
-    )
-    console.print(Panel(GUIDE, expand=False, border_style="green"))
+    """The logo and two lines of help. Models, keys and the browser are in /settings; what
+    is missing is asked for right after this."""
+    logo.show(console)
+    console.print(f"\n[dim]{GUIDE}[/]")
     if sys.stdin.isatty():  # a person at the keyboard: rank new models while they type
-        todo = services.providers.test_in_background()
-        if todo:
-            console.print(f"[dim]Ranking {len(todo)} new model(s) in the background.[/]")
+        services.providers.test_in_background()
 
 
 def _setup(services: Services) -> Services:
@@ -1648,21 +1617,55 @@ def _already_shown(reply: ChatReply) -> bool:
     return SequenceMatcher(None, seen, final).quick_ratio() >= 0.9
 
 
-def _show_reply(reply: ChatReply) -> list[ChatOption]:
-    style = "red" if reply.kind == "error" else "green"
-    if _already_shown(reply):
-        console.print()  # end the line it was written on
-    else:
-        console.print(f"[bold {style}]sentinel>[/]")
-        if reply.kind == "answer":
-            console.print(Markdown(reply.text))
+def _say(text: str, *, kind: str = "command") -> None:
+    """Sentinel's words after its name; an answer of several lines starts under it."""
+    name = "[bold red]sentinel >[/]" if kind == "error" else speaker("sentinel")
+    if kind == "answer":
+        if "\n" in text.strip():
+            console.print(name)
+            console.print(Markdown(text), width=look.width(console))
         else:
-            console.print(reply.text, markup=False, highlight=False)
-    for i, o in enumerate(reply.options, 1):
-        star = " [yellow]★ recommended[/]" if o.recommended else ""
-        console.print(f"  [bold cyan]{i})[/] {o.label}{star}", highlight=False)
+            line = Table.grid(padding=(0, 1, 0, 0))
+            line.add_row(name, Markdown(text))
+            console.print(line)
+        return
+    console.print(name, end=" ")
+    console.print(text, markup=False, highlight=False)
+
+
+def _show_view(reply: ChatReply, view: View, around: tuple[str, str]) -> None:
+    """A box or a table in place of the part of the text it stands for (ADR-050)."""
+    before, after = around
+    if before:
+        _say(before)
+    if view.title:
+        console.print(look.view_box(console, view), soft_wrap=True)
+    if view.lead:
+        _say(view.lead)
+    if view.rows:
+        console.print(look.view_table(console, view), highlight=False)
+    if view.after:
+        console.print(f"[dim]{escape_markup(view.after)}[/]")
+    if after:  # mostly the model's "Next: ..."
+        _say(after, kind="answer")
+
+
+def _show_reply(reply: ChatReply) -> list[ChatOption]:
+    console.print()
+    view = reply.view
+    around = view.around(reply.text) if view is not None else None
+    if _already_shown(reply):
+        pass  # it was written on screen as it came; the line is ended above
+    elif view is not None and around is not None:
+        _show_view(reply, view, around)
+        if view.first_only:
+            return reply.options
+    else:
+        _say(reply.text, kind=reply.kind)
     if reply.options:
-        console.print("  [dim]Type a number, or type your own idea.[/]")
+        console.print()
+    for line in look.pick_lines((o.label, o.recommended) for o in reply.options):
+        console.print(line, highlight=False)
     return reply.options
 
 
@@ -1750,6 +1753,8 @@ def _settings_mode(services: Services, session: ChatSession, typing: LineReader 
     True when something changed, so Sentinel has to restart."""
     before = services.settings.stamp(session.project)
     _show_settings(services, session.project)
+    if typing is not None:
+        typing.help.standing = None
     while True:
         try:
             console.print()
@@ -1805,11 +1810,10 @@ def _show_settings(services: Services, project: str) -> None:
         for n, r in enumerate(rows, 1)
     )
     console.print(
-        Panel(
+        look.panel(
+            console,
             f"{body}\n[bold cyan]0[/]  Done: restart Sentinel and go back to the chat",
-            title="Settings mode",
-            expand=False,
-            border_style="yellow",
+            "Settings mode",
         )
     )
     console.print('[dim]Type a number or say it, for example "add a Groq key".[/]')
@@ -1944,10 +1948,10 @@ def _chat_loop(
     except SentinelError as exc:
         raise _fail(exc) from exc
     if not start:
-        console.print(Panel(GUIDE, title=f"Sentinel chat · {session.project}", expand=False))
+        console.print(f"[dim]{GUIDE}[/]")
     for m in session.history[-6:]:
-        who = "[bold cyan]you[/]" if m.role == "user" else "[bold green]sentinel[/]"
-        console.print(f"[dim]{who}: {m.text[:200]}[/]")
+        who = speaker("you" if m.role == "user" else "sentinel")
+        console.print(f"{who} [dim]{escape_markup(m.text[:200])}[/]")
     approvals = ConsoleApprovalPort(console)
     sink = ConsoleProgressSink(console)
     options = _show_reply(services.chat.welcome(session))
@@ -1955,12 +1959,14 @@ def _chat_loop(
     try:
         while True:
             who = ", ".join(x for x in (session.project, session.acting) if x)
-            where = f" ({who})" if who else ""
+            prompt = f"you ({who})" if who and typing is None else "you"  # else: the bar has it
             try:
                 console.print()
-                text = _read_line(f"you{where}", typing, services.chat.type_ahead(session)).strip()
+                if typing is not None:
+                    typing.help.standing = services.chat.standing(session)
+                text = _read_line(prompt, typing, services.chat.type_ahead(session)).strip()
                 if _masked(text) != text:
-                    _hide_typed_password(text, f"you{where}", typing)
+                    _hide_typed_password(text, prompt, typing)
             except (EOFError, KeyboardInterrupt):
                 console.print("\nBye.")
                 return
