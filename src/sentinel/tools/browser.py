@@ -16,12 +16,14 @@ from sentinel.adapters.browser.playwright_adapter import (
     BrowserSession,
     Element,
     PageState,
+    StalePageError,
     UnknownElementError,
 )
 from sentinel.policy.engine import Permission
 from sentinel.policy.risk import assess, assess_click, assess_url
 from sentinel.tools.common import ScreenTracker
 from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
+from sentinel.tools.intent import UNNAMED, Aimed, Reasoned, changed, names
 from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.locators import (
     LocatorStore,
@@ -38,16 +40,16 @@ class OpenArgs(BaseModel):
     url: HttpUrl = Field(description="Absolute URL to open in the browser.")
 
 
-class ElementArgs(BaseModel):
+class ElementArgs(Aimed):
     element: str = Field(description="Element ID from the last page state, e.g. e4.")
 
 
-class FillArgs(BaseModel):
+class FillArgs(Aimed):
     element: str = Field(description="Element ID of an input, e.g. e2.")
     text: str = Field(description="Text to type. Use only test data, never real personal data.")
 
 
-class KeyArgs(BaseModel):
+class KeyArgs(Reasoned):
     key: str = Field(description="Key to press, e.g. Enter or Tab.")
 
 
@@ -55,12 +57,12 @@ class NoArgs(BaseModel):
     pass
 
 
-class SelectArgs(BaseModel):
+class SelectArgs(Aimed):
     element: str = Field(description="Element ID of a <select> dropdown.")
     option: str = Field(description="The option's visible label (or its value).")
 
 
-class DragArgs(BaseModel):
+class DragArgs(Aimed):
     element: str = Field(description="Element ID to drag.")
     target: str | None = Field(default=None, description="Element ID to drop onto.")
     dx: int = Field(default=0, description="Without a target: pixels to move right (- left).")
@@ -72,7 +74,7 @@ class ScrollArgs(BaseModel):
     dy: int = Field(default=600, description="Without an element: pixels to scroll down.")
 
 
-class UploadArgs(BaseModel):
+class UploadArgs(Aimed):
     element: str = Field(description="Element ID of a file input.")
     files: list[str] = Field(description="File names from the project's uploads folder.")
 
@@ -90,7 +92,7 @@ class LoginArgs(BaseModel):
     )
 
 
-class RightClickArgs(BaseModel):
+class RightClickArgs(Aimed):
     element: str | None = Field(
         default=None, description="Element ID to right-click; none: the middle of the page."
     )
@@ -332,7 +334,8 @@ def browser_tools(
         ),
         ToolSpec(
             "browser_click",
-            "Click an element by its ID from the latest page state.",
+            "Click one element the task needs, by its ID and words from the latest page state, "
+            "with the reason.",
             ElementArgs,
             Permission.EXECUTE,
             here,
@@ -509,6 +512,8 @@ def _with_locators(spec: ToolSpec, session: BrowserSession, store: LocatorStore 
                     if store is not None:
                         store.healed(page, element_name(el), note)
             a = a.model_copy(update=updates)
+        elif isinstance(a, Aimed) and getattr(a, "at", None) is None:
+            _check_aim(session, a)
         used: AtMap = {}
         for field in fields:
             eid = getattr(a, field, None)
@@ -527,6 +532,26 @@ def _with_locators(spec: ToolSpec, session: BrowserSession, store: LocatorStore 
         return out
 
     return replace(spec, input_model=model, handler=handler)
+
+
+def _check_aim(session: BrowserSession, a: Aimed) -> None:
+    """The ID must still be the element that was meant, on the page as it is now."""
+    element = str(getattr(a, "element", None) or "")
+    state = session.last_state
+    el = state.element(element) if state is not None and element else None
+    if state is None or el is None:
+        return  # no element, or an unknown ID: the action itself refuses it
+    called = names(a.label, el.label or el.hint, element_name(el), f"{el.tag} {el.label}")
+    if not called and (el.label or not names(a.label)):  # one without words may be "unnamed"
+        raise UnknownElementError(
+            f"Nothing was touched: {element} is '{el.label or el.hint or UNNAMED}', not "
+            f"'{a.label}'. Use the ID of the element the task needs, with its words as listed."
+        )
+    if el.tag in ("a", "button") and changed(el.label, session.element_words(element)[0]):
+        raise StalePageError(
+            f"Nothing was touched: '{el.label}' on '{state.title}' has changed since you looked. "
+            "Call browser_read and choose again."
+        )
 
 
 _KIND = {"a": "link", "button": "button", "select": "dropdown", "textarea": "text box"}
@@ -672,5 +697,13 @@ def _with_words(spec: ToolSpec, session: BrowserSession) -> ToolSpec:
             _path(session.current_url),
         ),
     }
-    describe = words.get(spec.name)
-    return replace(spec, describe=describe) if describe is not None else spec
+    say = words.get(spec.name)
+    if say is None:
+        return spec
+
+    def describe(a: Any) -> tuple[str, str]:
+        said, place = say(a)
+        why = " ".join(str(getattr(a, "why", "")).split())
+        return said, " · ".join(t for t in (place, why and f"Why: {why}") if t)
+
+    return replace(spec, describe=describe)

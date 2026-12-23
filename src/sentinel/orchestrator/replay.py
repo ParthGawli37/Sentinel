@@ -77,8 +77,8 @@ class Replayer:
             seq += 1
             args: dict[str, object] = json.loads(step.arguments or "{}")
             used = parse_used(step.observation)
-            if used:  # find the elements again by their saved locators (ADR-030)
-                args["at"] = used
+            args["at"] = used  # find the elements again by their saved locators (ADR-030)
+            args.setdefault("why", "a recorded step, done again")  # recorded before ADR-049
             obs = self._pipeline.invoke(step.tool, args, ctx)
             healed += [ln for ln in obs.text.splitlines() if ln.startswith(HEALED)]
             self._history.add_step(

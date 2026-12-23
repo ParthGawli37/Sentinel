@@ -6,9 +6,9 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
+from pydantic import BaseModel, Field, create_model
 from pydantic.json_schema import SkipJsonSchema
 
 from sentinel.adapters.android.adb import AdbClient, AdbError, ScreenState, UiElement
@@ -16,14 +16,10 @@ from sentinel.policy.engine import Permission
 from sentinel.policy.risk import assess
 from sentinel.tools.common import ScreenTracker
 from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
+from sentinel.tools.intent import UNNAMED, Aimed, names
 from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.locators import LocatorStore, best, clean, find, heal_note, used_line
 from sentinel.workspace.profiles import Target
-
-
-def _must_say(schema: dict[str, Any]) -> None:
-    """The model must give these; they have defaults only for older recorded steps."""
-    schema["required"] = [*schema.get("required", []), "label", "why"]
 
 
 class AppArgs(BaseModel):
@@ -33,38 +29,12 @@ class AppArgs(BaseModel):
     )
 
 
-class AimedArgs(BaseModel):
-    """A touch needs a reason and a named element: never a random or trial one. A replay
-    of recorded steps (``at`` is set) finds its element by the saved locators instead."""
-
-    model_config = ConfigDict(json_schema_extra=_must_say)
-
+class TapArgs(Aimed):
     element: str = Field(description="Element ID from the latest screen, e.g. a3.")
-    label: str = Field(
-        default="",
-        description="That element's words exactly as listed on the latest screen, e.g. LOG IN. "
-        "For one listed without words: unnamed.",
-    )
-    why: str = Field(
-        default="",
-        description="Which step of the task this is for, and what you expect to happen.",
-    )
-
-    @model_validator(mode="after")
-    def _aimed(self) -> Self:
-        if getattr(self, "at", None) is None and not (self.label.strip() and self.why.strip()):
-            raise ValueError(
-                "say the element's name as listed on the screen and why the task needs this; "
-                "never touch something just to see what happens"
-            )
-        return self
 
 
-class TapArgs(AimedArgs):
-    pass
-
-
-class TypeArgs(AimedArgs):
+class TypeArgs(Aimed):
+    element: str = Field(description="Element ID of a text field, e.g. a2.")
     text: str = Field(description="Text to type. Use only test data.")
 
 
@@ -279,17 +249,12 @@ def _label(e: UiElement) -> str:
     return e.text or e.desc or e.resource_id.rsplit("/", 1)[-1]
 
 
-def _check_aim(adb: AdbClient, a: AimedArgs) -> None:
+def _check_aim(adb: AdbClient, a: Aimed, element: str) -> None:
     """The ID must still be the element that was meant: IDs change with every screen."""
-    label = " ".join(_label(adb.element(a.element)).lower().split())
-    name = " ".join(a.label.lower().split())
-    if not label:
-        same = name in ("unnamed", "")
-    else:  # the listing cuts long texts, so the start is enough
-        same = name == label or (len(name) >= 20 and label.startswith(name.rstrip(". ")))
-    if not same:
+    label = _label(adb.element(element))
+    if not names(a.label, label):
         raise AdbError(
-            f"Not touched: {a.element} is now '{label or 'unnamed'}', not '{a.label}'. Read the "
+            f"Not touched: {element} is now '{label or UNNAMED}', not '{a.label}'. Read the "
             "screen again and pick the element the task needs."
         )
 
@@ -346,8 +311,8 @@ def _with_locators(spec: ToolSpec, adb: AdbClient, store: LocatorStore | None) -
                 notes.append(note)
                 if store is not None:
                     store.healed(page, _name(elements[hit[0]]), note)
-        else:
-            _check_aim(adb, a)
+        elif getattr(a, "at", None) is None:
+            _check_aim(adb, a, str(a.element))
         used: AtMap = {}
         try:
             el = adb.element(str(a.element))
