@@ -25,6 +25,7 @@ JOBS = (
     "what workflows have you learned?",
     "what have you noted?",
     "write the test plan",
+    "what features should we add or improve?",
     "show me the browser",
     "hide the browser",
     "use the built-in phone",

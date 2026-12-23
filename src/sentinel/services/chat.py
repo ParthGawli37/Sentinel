@@ -27,6 +27,7 @@ from sentinel.core.plain import clean_text, speakable
 from sentinel.history.auto import JobStatus
 from sentinel.history.cases import CaseStatus, CaseStore, ChatMessage, Priority, TestCase
 from sentinel.history.discussion import DiscussionStore, Topic
+from sentinel.history.ideas import Idea, IdeaKind, IdeaStore
 from sentinel.history.store import HistoryStore, TaskStatus
 from sentinel.history.suites import Suite, SuiteStore
 from sentinel.llm.client import LLMClient
@@ -43,6 +44,7 @@ from sentinel.ports.contracts import (
 )
 from sentinel.reporting.bugs import Severity, bug_number
 from sentinel.reporting.findings import Finding, FindingStore, Verification
+from sentinel.reporting.recommendations import SOURCES
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.runtime.demo_server import DemoServer
 from sentinel.services.auto import AutoService, split_features, summary
@@ -60,13 +62,20 @@ from sentinel.services.investigate import (
 )
 from sentinel.services.providers import ProviderService, hide_keys, typed_keys
 from sentinel.services.qa import BugCheck, BugOutcome, ImportSummary, QaRunResult, QAService
+from sentinel.services.recommend import Advice, RecommendService
 from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.research import ResearchService
 from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskResult, TaskService
 from sentinel.services.typeahead import JOBS, TypeAhead
 from sentinel.services.typed_login import HIDDEN, asks_for_more, find_password, find_user, hide
-from sentinel.services.words import plain_command, plan_command
+from sentinel.services.words import (
+    idea_orders,
+    ideas_command,
+    plain_command,
+    plan_command,
+    recommend_command,
+)
 from sentinel.workspace.knowledge import KnowledgeStore, NavItem, NavStatus, matches
 from sentinel.workspace.logins import LoginStore
 from sentinel.workspace.profiles import Project, ProjectProfile, ProjectStore, Target
@@ -162,8 +171,11 @@ from "Noted so far", use its number: "NOTE 3: schedule | release on Monday". To 
   Allowed: /suite, /import, /runfile, /runcases, /runall, /browser, /explore, /workflows,
   /auto, /export, /findings, /cases, /status, /report, /summary, /approve, /guide,
   /login, /open, /projects, /demo, /verify, /reject, /recheck, /suggest, /models, /same,
-  /severity, /fix, /testplan, /notes. "write the test plan for Friday's release" ->
-  /testplan. "what did you note?" -> /notes. "/same BUG-01
+  /severity, /fix, /testplan, /notes, /recommend, /ideas. When they
+  ask what to add or improve in the app (new features, better ones), never make ideas up
+  yourself: use /recommend followed by their words. "show the recommendations" -> /ideas;
+  "write the recommendations document" -> /ideas write. "write the test plan for
+  Friday's release" -> /testplan. "what did you note?" -> /notes. "/same BUG-01
   BUG-04" keeps two entries of one bug as one: propose it when two bugs in the list are
   clearly the same thing.
 You test the app; you cannot change its code. When they ask you to fix bugs, use /fix:
@@ -244,6 +256,9 @@ Options shown lately (offer different ones):
 
 Test written from a message (the person may want it changed):
 {draft}
+
+Recommendations for the app (ideas, never bugs; discuss them honestly, say when one is weak):
+{ideas}
 
 Noted so far (what the person told you about the testing; use it, do not ask it again):
 {notes}
@@ -336,7 +351,7 @@ SAID_COMMANDS = {
     "workflows", "auto", "export", "findings", "cases", "status", "report", "summary",
     "approve", "guide", "login", "do", "show", "steps", "guideme", "open", "projects",
     "demo", "verify", "reject", "recheck", "suggest", "models", "same", "severity", "fix", "keys",
-    "testplan", "notes",
+    "testplan", "notes", "recommend", "ideas",
 }  # fmt: skip
 SAID_NEEDS_YES = {"runcases", "runall", "explore", "same"}
 
@@ -560,6 +575,8 @@ HELP_WORDS = """Just tell me in your own words. For example:
               "test Bills and Complaints on autopilot"
   Documents   talk about the release, what matters and who approves; I note it. Then "write
               the test plan" (Word), "what have you noted?", "forget note 2"
+  Improve     "what features should we add or improve? compare with NAME", "drop 3",
+              "for 2, only the owner should do it", "write the recommendations document"
   Results     "what bugs did you find", "verify them", "check BUG-01 again",
               "BUG-01 is real", "BUG-02 is low", "BUG-03 is the same as BUG-01",
               "how did the last run go", "give me the Excel", "make the report"
@@ -613,6 +630,8 @@ Commands:
   /fix                the bugs in the order to fix them, and what I can do about them
   /testplan [now]     write the test plan from what we discussed (now: ask nothing first)
   /notes [forget N|all]  what I noted from our talk, or drop a note
+  /recommend [TEXT]   features to add or improve, with why, where and how
+  /ideas [REC|write]  the recommendations, one of them, or the Word document
   /agreed [forget]    what you told me to do "from now on"
   /schedule MIN TEXT  run TEXT every MIN minutes (needs `sentinel watch`)
   /suggest            ask Sentinel what to test next
@@ -859,7 +878,7 @@ class AnswerStream:
 
 
 _PICK_LINE = re.compile(r"^[ \t*_>-]*PICK[ \t*_]*:[ \t*_]*(?P<says>.*)", re.MULTILINE)
-# "NOTE: in_scope | Bills", "NOTE 3: forget": facts the model noted from the talk (ADR-049).
+# "NOTE: in_scope | Bills", "NOTE 3: forget": facts the model noted from the talk (ADR-052).
 _NOTE_LINE = re.compile(
     r"^[ \t*_>-]*NOTE(?:[ \t]+(?P<id>\d+))?[ \t*_]*:[ \t*_]*(?:(?P<forget>forget)\b[^\n]*|"
     r"(?P<topic>[a-z_]+)[ \t*_]*\|(?P<text>[^\n]*))$\n?",
@@ -1024,7 +1043,7 @@ class Intent(BaseModel):
     expected: str = ""
     case: str = ""  # "steps": the test case to change instead of a new one
     options: list[ChatOption] = []
-    notes: list[Draft] = Field(default=[], exclude=True)  # from the NOTE lines (ADR-049)
+    notes: list[Draft] = Field(default=[], exclude=True)  # from the NOTE lines (ADR-052)
 
 
 class LoginAsk(BaseModel):
@@ -1101,6 +1120,7 @@ class ChatSession(BaseModel):
     saved_line: str = ""  # "Saved the Tenant login for ...", said ahead of this turn's answer
     typed_task: str = ""  # what to go on with once the login is saved
     plan_asked: bool = False  # the test plan waits for the answers to its questions
+    ideas_shown: bool = False  # "drop 3" means a recommendation (ADR-053)
     shown: list[str] = []  # commands of the options shown lately, newest last
     role: str = ""  # the role signed in as ("login as Tenant"), on the site ``role_on``
     role_on: str = ""
@@ -1162,7 +1182,9 @@ class ChatService:
         guide: GuideService | None = None,
         research: ResearchService | None = None,
         documents: DocumentService | None = None,
+        recommend: RecommendService | None = None,
     ) -> None:
+        self._recommend = recommend
         self._documents = documents
         self._guide = guide
         self._research = research
@@ -2301,12 +2323,19 @@ class ChatService:
             return self._explore(session, intent.area, approvals, sink, grants, cancel)
         return self._recheck(session, intent.finding, approvals, sink, grants, cancel)
 
-    # -- notes and documents (ADR-049) -----------------------------------------------
+    # -- notes and documents (ADR-052) -----------------------------------------------
     def _document_said(self, session: ChatSession, text: str) -> str:
         """The command behind words about the notes or the test plan, or "". While the test
         plan waits for answers, the next message is the answer unless it is clearly another
         request."""
         waiting, session.plan_asked = session.plan_asked, False
+        ideas = (
+            ""
+            if self._recommend is None or waiting
+            else (recommend_command(text) or ideas_command(text, shown=session.ideas_shown))
+        )
+        if ideas:
+            return ideas
         if self._documents is None:
             return ""
         if said := plan_command(text):
@@ -2362,6 +2391,65 @@ class ChatService:
                 )
         got = docs.write_test_plan(project, sink, cancel or CancellationToken(), noted)
         return ChatReply(kind="command", text=_plan_reply(got, unread))
+
+    def _recommended(
+        self, session: ChatSession, ask: str, sink: ProgressSink, cancel: CancellationToken | None
+    ) -> ChatReply:
+        """What to add or improve, as a list to keep, change or drop (ADR-053)."""
+        if self._recommend is None:
+            return ChatReply(kind="error", text="Recommendations are not available here.")
+        try:
+            got = self._recommend.analyse(session.project, ask, sink, cancel or CancellationToken())
+        except NotFoundError as exc:
+            return ChatReply(
+                kind="command",
+                text=f"{exc} Shall I look around first?",
+                options=[
+                    ChatOption(label="Explore the menu and learn how it is used",
+                               command="/explore", recommended=True),
+                    ChatOption(label="Just a quick look-only check", command="/investigate"),
+                ],
+            )  # fmt: skip
+        session.ideas_shown = session.ideas_shown or bool(got.ideas)
+        return ChatReply(kind="command", text=_advice_text(got))
+
+    def _ideas(self, session: ChatSession, arg: str, sink: ProgressSink) -> str:
+        """The list, one idea in full, the document, or what to change in the list."""
+        advice, project = self._recommend, session.project
+        if advice is None:
+            return "Recommendations are not available here."
+        if arg.lower() == "write":
+            saved = advice.write(project)
+            many = "recommendation" if saved.count == 1 else "recommendations"
+            return (
+                f"Saved {saved.count} {many}, version {saved.version}: {saved.path}\n"
+                "It is a draft: read it before you send it to anyone."
+            )
+        if not arg:
+            ideas = advice.ideas(project)
+            session.ideas_shown = bool(ideas)
+            return "\n\n".join(_idea_text(i) for i in ideas) or (
+                'No recommendations yet. Ask "what features should we add or improve?".'
+            )
+        out: list[str] = []
+        for do, wanted, said in idea_orders(arg, shown=True):
+            try:
+                if do == "show":
+                    out.append(_idea_text(advice.get(project, wanted[0]), full=True))
+                elif do == "change":
+                    idea = advice.change(project, wanted[0], said, sink)
+                    out.append("Changed. " + _idea_text(idea, full=True))
+                elif do == "keep":
+                    out.append("Keeping " + _codes([advice.get(project, n) for n in wanted]) + ".")
+                elif do == "only":
+                    gone = advice.keep_only(project, wanted)
+                    out.append(f"Dropped {_codes(gone)}." if gone else "Nothing else to drop.")
+                else:
+                    done = advice.drop(project, wanted, back=do == "back")
+                    out.append(f"{'Back' if do == 'back' else 'Dropped'}: {_codes(done)}.")
+            except SentinelError as exc:
+                out.append(str(exc))  # the other parts of the message are still done
+        return "\n\n".join(out) or 'Say it like "drop 3" or "for 2, only the owner should do it".'
 
     def _notes(self, project: str, arg: str) -> str:
         if self._documents is None:
@@ -3760,6 +3848,10 @@ class ChatService:
                     project, approvals=approvals, sink=sink, grants=grants, cancel=cancel
                 )
                 return self._next(session, sink, _qa_reply(run))
+            case "recommend":
+                return self._recommended(session, arg, sink, cancel)
+            case "ideas":
+                return done(self._ideas(session, arg.strip(), sink))
             case "testplan":
                 return self._test_plan(session, arg.strip().lower(), sink, cancel)
             case "notes":
@@ -3926,6 +4018,11 @@ class ChatService:
                     ChatSession(id="", project=p.profile.name, history=[])
                 ),
                 draft=_draft(p),
+                ideas="\n".join(
+                    f"{i.code} ({i.kind.value}) {i.module}: {i.title}. {i.why}"
+                    for i in IdeaStore(p.db).list()[-12:]
+                )
+                or "(none yet)",
                 notes="\n".join(
                     f"{n.id}. {n.topic.value}: {n.text}" for n in DiscussionStore(p.db).notes()
                 )
@@ -4004,6 +4101,54 @@ def _parse_intent(raw: str) -> Intent:
         o.recommended = False
     intent.options = best + rest
     return intent
+
+
+def _codes(ideas: Sequence[Idea]) -> str:
+    return ", ".join(i.code for i in ideas)
+
+
+def _idea_text(idea: Idea, *, full: bool = False) -> str:
+    kind = "new" if idea.kind is IdeaKind.NEW else "improve"
+    lines = [f"{idea.code} ({kind}) {idea.module}: {idea.title}", f"Why: {idea.why}"]
+    if not full:
+        return "\n".join(lines)
+    lines.append(f"For: {', '.join(idea.roles) or 'to be confirmed'}")
+    if idea.how:
+        lines += ["How:", *(f"  {n}. {s}" for n, s in enumerate(idea.how, 1))]
+    if idea.checks:
+        lines += ["How to test it:", *(f"  - {c}" for c in idea.checks)]
+    why = f" ({idea.priority_why})" if idea.priority_why else ""
+    lines.append(f"Priority: {idea.priority.value}{why}")
+    lines.append("Evidence:")
+    for p in idea.proof:
+        links = f" {', '.join(p.links)}" if p.links else ""
+        lines.append(f"  - {SOURCES[p.source]}: {p.text[:200]}{links}")
+    return "\n".join(lines)
+
+
+def _advice_text(got: Advice) -> str:
+    n = len(got.basis.modules)
+    know = f"I know {n} {'part' if n == 1 else 'parts'} of this app."
+    if left := got.basis.unexplored:
+        more = f" and {len(left) - 5} more" if len(left) > 5 else ""
+        know += f" Not explored yet, so I can't judge: {', '.join(left[:5])}{more}."
+    lines = [know]
+    if got.compared:
+        lines.append(f"Compared with {', '.join(got.compared)}.")
+    elif got.problem:
+        lines.append(f"I could not compare with other products ({got.problem}).")
+    if not got.ideas:
+        lines.append("I found nothing new to recommend that I can back up with evidence.")
+        return "\n".join(lines)
+    lines += ["These are ideas, not bugs.", ""]
+    lines.append("\n\n".join(_idea_text(i) for i in got.ideas))
+    one = got.ideas[0].number
+    lines += [
+        "",
+        f'Tell me which to keep, change or drop. "show REC-{one:02d}" gives the full idea,',
+    ]
+    lines.append('and "write the document" makes the Word file.')
+    return "\n".join(lines)
 
 
 def _plan_questions(ask: list[str], odd: list[str], noted: str, unread: str) -> str:

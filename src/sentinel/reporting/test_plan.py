@@ -1,4 +1,4 @@
-"""The test plan: what was agreed while talking, laid out as a professional document (ADR-049).
+"""The test plan: what was agreed while talking, laid out as a professional document (ADR-052).
 
 Facts come from the notes, numbers from the test records. What nobody said is written as
 "To be confirmed", never filled in. Follows the kind of structure ISO/IEC/IEEE 29119-3 gives

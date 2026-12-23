@@ -1,5 +1,5 @@
 """What was agreed while talking, kept as short notes, and the documents written from them
-(ADR-049).
+(ADR-052).
 
 A note keeps the message it came from. Notes are never deleted: a corrected or forgotten one
 only stops counting, so that reading the same talk again cannot bring it back.

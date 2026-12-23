@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from typing import NamedTuple
 
 from sentinel.reporting.bugs import bug_code, bug_number
 
@@ -296,6 +297,109 @@ def plan_command(text: str) -> str:
     if text.endswith("?") and not re.match(r"^\W*(?:can|could)\s+you\b", text, re.IGNORECASE):
         return ""
     return "/testplan now" if _PLAN_NOW.search(text) else "/testplan"
+
+
+# "what features should we add or improve?", "recommend new features for Bills" (ADR-053).
+_FEATURE = r"(?:features?|improvements?|enhancements?|functionalit(?:y|ies))"
+_RECOMMEND = re.compile(
+    rf"\b(?:what|which)\s+(?:\w+\s+){{0,2}}{_FEATURE}\b.*\b(?:add|added|improved?|need(?:ed)?|"
+    r"missing|recommend|suggest|build|update)\b"
+    rf"|\b(?:recommend|suggest|propose)\s+(?:\w+\s+){{0,4}}{_FEATURE}\b"
+    r"|\bwhat\s+(?:should|can|could|would)\s+(?:we|i|they|you|be)\s+(?:\w+\s+)?(?:add(?:ed)?|improved?)\b"
+    r"|\b(?:analy[sz]e|review|study)\s+(?:the|this|my|our)\s+(?:app|software|site|website|product)\b"
+    rf".*\b(?:recommend|suggest|improve|{_FEATURE})\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_ABOUT_TESTS = re.compile(r"\b(?:tests?|testing|cases?|plan|suites?|bugs?)\b", re.IGNORECASE)
+
+
+def recommend_command(text: str) -> str:
+    """ "/recommend ..." when the person asks what to add or improve in the app, else ""."""
+    text = " ".join(text.split())
+    if text.startswith("/") or _ABOUT_TESTS.search(text) or not _RECOMMEND.search(text):
+        return ""
+    return f"/recommend {text}"
+
+
+class IdeaOrder(NamedTuple):
+    do: str  # "drop", "only", "keep", "back", "show" or "change"
+    numbers: list[int]
+    said: str  # the clause, in the person's words
+
+
+_REC = r"(?:(?:rec|recommendation|number|no\.?|idea)[\s#-]*)?0*\d{1,3}"
+_RECS = rf"(?:{_REC}(?:\s*(?:,|and|&|,\s*and)\s*{_REC})*)"
+_NEXT = r"(?:drop|remove|keep|bring\s+back|change|for\s+(?:rec|\d)|in\s+rec|rec[\s#-]*\d)"
+_CLAUSE = re.compile(
+    rf"\s*(?:[;\n]|\.\s+|,?\s*\b(?:and|then)\s+(?={_NEXT})|,\s*(?={_NEXT}))\s*", re.I
+)
+_ORDERS = [
+    ("only", re.compile(rf"^(?:keep\s+only|only\s+keep|only)\s+(?P<n>{_RECS})$", re.I)),
+    ("keep", re.compile(rf"^keep\s+(?P<n>{_RECS})$", re.I)),
+    ("drop", re.compile(rf"^(?:drop|remove|delete|skip|forget)\s+(?P<n>{_RECS})$", re.I)),
+    ("back", re.compile(rf"^bring\s+back\s+(?P<n>{_RECS})$", re.I)),
+    (
+        "show",
+        re.compile(
+            rf"^(?:show(?:\s+me)?|explain|why|(?:tell\s+me\s+)?(?:more\s+)?about|details\s+of)\s+"
+            rf"(?P<n>{_REC})$",
+            re.I,
+        ),
+    ),
+    (
+        "change",
+        re.compile(
+            rf"^(?:(?:for|in|change|update)\s+(?P<n>{_REC})|make\s+(?P<m>{_REC})(?=\s+(?:only|high|"
+            r"medium|low))|(?P<r>rec[\s#-]*\d{1,3}))\s*[,:]?\s+\S.*$",
+            re.I,
+        ),
+    ),
+]
+
+
+def idea_orders(text: str, *, shown: bool) -> list[IdeaOrder]:
+    """What to do with the recommendations: "drop 3. for 2, only the owner may do it".
+    Empty when any part means something else. ``shown``: the list was on screen, so a bare
+    number means a recommendation; otherwise it has to say REC."""
+    out: list[IdeaOrder] = []
+    for clause in _CLAUSE.split(text.strip().rstrip(".!? ")):
+        said = re.sub(r"^(?:please|ok(?:ay)?|and|then|now)\W+", "", clause.strip(" ,"), flags=re.I)
+        for do, pattern in _ORDERS:
+            if m := pattern.match(said):
+                named = next(v for v in m.groupdict().values() if v)
+                if not shown and not re.search(r"\brec", named, re.IGNORECASE):
+                    return []
+                out.append(IdeaOrder(do, [int(n) for n in re.findall(r"\d+", named)], said))
+                break
+        else:
+            return []
+    return out
+
+
+_IDEAS_LIST = _one(
+    r"(?:show|list|what\s+are|what\s+were)(?:\s+me)?\s+(?:the\s+|your\s+|my\s+)?(?:feature\s+)?"
+    r"(?:recommendations|ideas)\??"
+)
+_IDEAS_DOC = _one(
+    r"(?:now\s+)?(?:(?:write|make|create|save|prepare|give\s+me|generate)\s+)?(?:up\s+)?"
+    r"(?:the\s+|a\s+|these\s+|those\s+)?(?:(?:feature\s+)?recommendations?|features?)\s+"
+    r"(?:document|doc|report|word\s+file)(?:\s+in\s+word)?|"
+    r"(?:write|document|save|export)\s+(?:up\s+)?(?:the\s+|these\s+|those\s+|your\s+)?(?:feature\s+)?"
+    r"recommendations(?:\s+(?:in|to|as)\s+(?:a\s+)?(?:word(?:\s+file)?|document))?"
+)
+_THE_DOC = _one(
+    r"(?:ok(?:ay)?\W+)?(?:now\s+)?(?:write|make|create|save|prepare|give\s+me)\s+"
+    r"(?:it|them|the|a|this)(?:\s+(?:word\s+)?(?:document|doc|file))?(?:\s+(?:now|in\s+word))?"
+)
+
+
+def ideas_command(text: str, *, shown: bool) -> str:
+    """The /ideas command behind words about the recommendations, or ""."""
+    if _IDEAS_LIST.match(text):
+        return "/ideas"
+    if _IDEAS_DOC.match(text) or (shown and _THE_DOC.match(text)):
+        return "/ideas write"
+    return f"/ideas {text}" if idea_orders(text, shown=shown) else ""
 
 
 def plain_command(text: str, projects: Iterable[str] = ()) -> str:

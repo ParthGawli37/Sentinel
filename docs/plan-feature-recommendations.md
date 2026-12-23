@@ -1,6 +1,7 @@
 # Plan: feature recommendations with how, why and where
 
-Status: draft, 23 Dec 2026. Waiting for Parth's OK. Nothing is built.
+Status: approved 23 Dec 2026 ("Build it now"). Step 1 is built (ADR-053) and waits for review.
+Step 2 is not started.
 
 ## What Parth asked
 
@@ -70,7 +71,7 @@ web> write the document
 ## Build order (stop for review after each)
 
 1. **Recommendations + document**: analyse, compare, keep or drop, Word file. Uses the notes,
-   checks and Word style of the test plan (ADR-049).
+   checks and Word style of the test plan (ADR-052).
 2. **One feature in detail**, only if step 1 proves useful: a requirement document for one chosen
    REC, with user story, rules and acceptance criteria, plus draft test cases.
 

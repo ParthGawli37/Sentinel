@@ -1,4 +1,4 @@
-"""The house style of Sentinel's Word templates: page, title, tables (ADR-017, ADR-049)."""
+"""The house style of Sentinel's Word templates: page, title, tables (ADR-017, ADR-052)."""
 
 from __future__ import annotations
 

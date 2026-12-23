@@ -1,5 +1,5 @@
 """DocumentService: notes from the talk, and professional documents written from them
-(ADR-049).
+(ADR-052).
 
 The model proposes notes and wording; this service decides what is kept. A note must be
 carried by the person's own words. A worded sentence must rest on the notes or records it
@@ -9,11 +9,9 @@ names: one with a number, a name or a result that is not there is dropped.
 from __future__ import annotations
 
 import contextlib
-import json
 import re
 from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, datetime
-from difflib import get_close_matches
 from pathlib import Path
 from typing import Any, cast
 
@@ -42,6 +40,7 @@ from sentinel.reporting.test_plan import (
     template,
 )
 from sentinel.runtime.cancellation import CancellationToken
+from sentinel.services.grounding import carried_by, items, read_json, rests_on, shared, words_of
 from sentinel.services.qa import QAService
 from sentinel.services.research import ResearchService
 from sentinel.services.typed_login import HIDDEN, find_password
@@ -120,98 +119,11 @@ class Written(BaseModel):
     own_words: bool  # the model could not word it: standard wording was used
 
 
-# -- checks on what the model says ---------------------------------------------------------
-_WORD = re.compile(r"[^\W\d_][\w'-]*")
-_NUMBER = re.compile(r"\d+(?:[.,:/-]\d+)*")
-_SMALL = frozenset(
-    {
-        "the", "a", "an", "and", "or", "of", "to", "in", "on", "at", "for", "by", "with", "is",
-        "are", "be", "was", "were", "will", "must", "should", "can", "not", "no", "only", "it",
-        "its", "this", "that", "these", "those", "as", "from", "before", "after", "when", "all",
-        "any", "we", "they", "he", "she", "i", "you", "has", "have", "do", "does", "release",
-        "test", "tests", "tested", "testing", "scope", "out", "approve", "approves", "approved",
-        "approver", "tester",
-    }
-)  # fmt: skip
-_AGREES = re.compile(
-    r"^\W*(?:yes|yeah|yep|ya|ok(?:ay)?|right|correct|agreed?|sure|exactly|true|no|nope|only)\b",
-    re.IGNORECASE,
-)
 _CORRECTS = re.compile(
     r"^\W*(?:no|not|nope|actually|sorry|wrong|wait|correction|change|instead)\b|\binstead\b"
     r"|\bchanged\s+to\b|\bnow\s+(?:it'?s|on)\b",
     re.IGNORECASE,
 )
-_KNOWN_NAMES = {
-    "QA", "UI", "UX", "API", "URL", "UAT", "PDF", "ID", "OK", "I", "Sentinel", "High",
-    "Medium", "Low", "Critical", "Excel", "Word",
-}  # fmt: skip
-_CLAIMS = re.compile(
-    r"\b(?:was|were|has|have|had)\s+(?:\w+\s+){0,2}(?:tested|passed|failed|verified|completed|"
-    r"checked|fixed|found|approved|confirmed)\b|\b(?:passed|succeeded)\b",
-    re.IGNORECASE,
-)
-
-
-def _numbers(text: str) -> set[str]:
-    return set(_NUMBER.findall(text))
-
-
-def _words(text: str) -> list[str]:
-    return [w for w in (m.lower() for m in _WORD.findall(text)) if w not in _SMALL and len(w) > 1]
-
-
-def _shared(words: Sequence[str], source: str) -> int:
-    """How many of the words the source has too, typing mistakes and endings allowed."""
-    there = list(dict.fromkeys(_words(source)))
-    return sum(bool(get_close_matches(w, there, n=1, cutoff=0.72)) for w in words)
-
-
-def carried_by(note: str, said: str, before: str = "") -> bool:
-    """Is the note in the person's own words? ``before`` is Sentinel's line they answered:
-    it counts only when they agreed or answered in a few words."""
-    if _numbers(note) - _numbers(f"{said} {before}"):
-        return False
-    words = _words(note)
-    if not words:
-        return bool(_numbers(note))
-    own = _shared(words, said)
-    if own * 2 >= len(words):
-        return True
-    answer = bool(_AGREES.match(said)) or len(said.split()) <= 6
-    return answer and _shared(words, f"{said} {before}") * 2 >= len(words)
-
-
-def rests_on(sentence: str, cited: str, known: str, *, method: bool) -> bool:
-    """May this sentence stand in a document? ``cited`` is the text it names as its basis,
-    ``known`` everything the notes and records say."""
-    if not sentence.strip() or len(sentence) > 400 or _CLAIMS.search(sentence):
-        return False
-    if _numbers(sentence) - _numbers(known):
-        return False
-    have = {w.lower() for w in _WORD.findall(known)}
-    for part in re.split(r"(?<=[.!?:])\s+", sentence):
-        for name in _WORD.findall(part)[1:]:
-            if name[0].isupper() and name not in _KNOWN_NAMES and name.lower() not in have:
-                return False
-    return method or _shared(_words(sentence), cited) > 0
-
-
-def _json(raw: str) -> dict[str, Any]:
-    match = re.search(r"\{.*\}", raw or "", re.DOTALL)
-    if match:
-        with contextlib.suppress(ValueError):
-            got: Any = json.loads(match.group(0))
-            if isinstance(got, dict):
-                return cast(dict[str, Any], got)
-    return {}
-
-
-def _items(body: dict[str, Any], key: str) -> list[dict[str, Any]]:
-    got: Any = body.get(key)
-    if not isinstance(got, list):
-        return []
-    return [cast(dict[str, Any], i) for i in cast(list[Any], got) if isinstance(i, dict)]
 
 
 def noted_line(notes: Iterable[TalkNote]) -> str:
@@ -303,9 +215,9 @@ class DocumentService:
             talk, shown, prompt, last = got
             if shown:
                 sink.publish(ProgressEvent(kind="document.step", message="Reading what we said"))
-                body = _json(self._ask(prompt, sink))
+                body = read_json(self._ask(prompt, sink))
                 if "notes" not in body:
-                    body = _json(self._ask(prompt, sink))
+                    body = read_json(self._ask(prompt, sink))
                 if "notes" not in body:
                     return found, False
                 found += self._store(
@@ -318,7 +230,7 @@ class DocumentService:
     ) -> list[TalkNote]:
         found: list[TalkNote] = []
         place = {m.seq: i for i, m in enumerate(talk) if m.role == "user"}
-        for item in _items(body, "notes"):
+        for item in items(body, "notes"):
             at = place.get(item.get("from", -1)) if isinstance(item.get("from"), int) else None
             if at is None:
                 continue
@@ -372,7 +284,7 @@ class DocumentService:
         for n in claims:
             if not _FINE.search(n.text) or _NOT_FINE.search(n.text):
                 continue
-            modules = {c["module"] for c in cases if _shared(_words(c["module"]), n.text)}
+            modules = {c["module"] for c in cases if shared(words_of(c["module"]), n.text)}
             about = [c for c in cases if c["module"] in modules]
             if not modules:
                 if not re.search(r"\b(?:all|every\w*|no)\b", n.text, re.IGNORECASE):
@@ -452,7 +364,7 @@ class DocumentService:
             project=project_name, notes=listed, records=facts, web=web or "(nothing)"
         )
         try:
-            body = _json(self._ask(prompt, sink))
+            body = read_json(self._ask(prompt, sink))
         except ProviderError:
             return PlanText(), True
         by_id = {f"N{n.id}": n for n in usable}
@@ -472,12 +384,12 @@ class DocumentService:
             return text if rests_on(text, cited, known, method=method) else ""
 
         risks: dict[int, str] = {}
-        for item in _items(body, "risks"):
+        for item in items(body, "risks"):
             risk = by_id.get(str(item.get("note", "")))
             if risk is not None and risk.topic is Topic.RISK and (words := good(item)):
                 risks[risk.id] = words
-        purpose = [w for i in _items(body, "purpose") if (w := good(i))][:3]
-        approach = [w for i in _items(body, "approach") if (w := good(i))][:7]
+        purpose = [w for i in items(body, "purpose") if (w := good(i))][:3]
+        approach = [w for i in items(body, "approach") if (w := good(i))][:7]
         text = PlanText(purpose=purpose, approach=approach, risks=risks, sources=sources)
         return text, not (purpose or approach or risks)
 

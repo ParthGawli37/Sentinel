@@ -1,6 +1,6 @@
 # Plan: QA documents written from conversation
 
-Status: approved 23 Dec 2026 ("Build it, test plan first"). Step 1 is built (ADR-049) and waits for
+Status: approved 23 Dec 2026 ("Build it, test plan first"). Step 1 is built (ADR-052) and waits for
 review. Steps 2 and 3 are not started.
 
 ## What Parth asked

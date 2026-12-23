@@ -8,7 +8,7 @@ asking and give me the result or help guide".
 
 - The chat model decides when a question needs the web (`{"type": "research"}`): other
   products, tools, standards, news, methods. Facts about the app under test still come
-  only from the records (rule 6 for reports is unchanged: research never goes in one; ADR-049 lets it shape the method in a test plan).
+  only from the records (rule 6 for reports is unchanged: research never goes in one; ADR-052 lets it shape the method in a test plan).
 - It does not depend on the model's will alone. A message that asks for the internet goes
   straight to a lookup, and an answer that hides behind "I am limited to this project" or
   "I have no records about ..." is turned into one.

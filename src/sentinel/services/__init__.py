@@ -11,6 +11,7 @@ from sentinel.services.logs import LogService, LogView
 from sentinel.services.projects import ProjectService
 from sentinel.services.providers import ProviderService, ProviderStatus
 from sentinel.services.qa import QAService
+from sentinel.services.recommend import RecommendService
 from sentinel.services.reports import FindingsService, ReportFiles, ReportService
 from sentinel.services.resume import ResumeService, Unfinished
 from sentinel.services.schedules import ScheduledRun, ScheduleService
@@ -36,6 +37,7 @@ __all__ = [
     "ProviderService",
     "ProviderStatus",
     "QAService",
+    "RecommendService",
     "ReportFiles",
     "ReportService",
     "ResumeService",

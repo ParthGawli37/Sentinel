@@ -466,7 +466,7 @@ def _replace_in_paragraph(paragraph: Any, data: QaDocData, row: dict[str, str] |
     if "{{" not in text:
         return
     filled = _fill_text(text, data, row)
-    runs = paragraph.runs
+    runs = [r for r in paragraph.runs if r.text]  # an empty first run has no style of its own
     runs[0].text = filled
     for r in runs[1:]:
         r.text = ""
@@ -477,7 +477,11 @@ def fill_word(template: Path, out: Path, data: QaDocData) -> Path:
     from docx.enum.text import WD_COLOR_INDEX
 
     doc = Document(str(template))
-    for table in doc.tables:
+    for table in list(doc.tables):
+        owners = {_row_prefix([c.text for c in row.cells]) for row in table.rows}
+        if len(table.rows) > 1 and len(owners) == 1 and "" not in owners:
+            _repeat_table(table, data, owners.pop())  # every row is about one item
+            continue
         tpl = None
         prefix = ""
         for row in table.rows:
@@ -519,9 +523,30 @@ def fill_word(template: Path, out: Path, data: QaDocData) -> Path:
     return out
 
 
+def _repeat_table(table: Any, data: QaDocData, prefix: str) -> None:
+    """One copy of the whole table per item, with an empty line between them."""
+    from docx.oxml.ns import qn
+    from docx.table import Table
+
+    start = table._tbl
+    for item in data.tables.get(prefix, []):
+        new = copy.deepcopy(start)
+        start.addprevious(new)
+        start.addprevious(start.makeelement(qn("w:p"), {}))
+        rows = list(Table(new, table._parent).rows)
+        for at, row in enumerate(rows, 1):
+            for cell in row.cells:
+                for paragraph in cell.paragraphs:
+                    paragraph.paragraph_format.keep_with_next = at < len(rows)  # on one page
+                    _replace_in_paragraph(paragraph, data, item)
+                    if "\n" in paragraph.text:
+                        _split_lines(paragraph)
+    start.getparent().remove(start)
+
+
 def _split_lines(paragraph: Any) -> None:
     """Multi-line values (test steps) become line breaks inside the cell."""
-    run = paragraph.runs[0]
+    run = next(r for r in paragraph.runs if r.text)
     lines = run.text.split("\n")
     run.text = lines[0]
     for line in lines[1:]:

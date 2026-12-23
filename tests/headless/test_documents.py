@@ -1,4 +1,4 @@
-"""ADR-049: notes from the talk, and a test plan written from them and the records."""
+"""ADR-052: notes from the talk, and a test plan written from them and the records."""
 
 from __future__ import annotations
 
@@ -18,7 +18,8 @@ from sentinel.ports import RecordingProgressSink
 from sentinel.reporting.findings import FindingStore, Severity
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services.chat import AnswerStream, ChatReply, ChatService, ChatSession, parse_intent
-from sentinel.services.documents import DocumentService, carried_by, rests_on
+from sentinel.services.documents import DocumentService
+from sentinel.services.grounding import carried_by, rests_on
 from sentinel.services.qa import QAService
 from sentinel.services.research import ResearchService
 from sentinel.services.words import plan_command

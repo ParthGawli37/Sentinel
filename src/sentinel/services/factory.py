@@ -31,6 +31,7 @@ from sentinel.services.logs import LogService
 from sentinel.services.projects import ProjectService
 from sentinel.services.providers import ProviderService
 from sentinel.services.qa import QAService
+from sentinel.services.recommend import RecommendService
 from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.research import ResearchService
 from sentinel.services.resume import ResumeService
@@ -66,6 +67,7 @@ class Services:
     auto: AutoService
     chat: ChatService
     documents: DocumentService
+    recommend: RecommendService
     logs: LogService
     resume: ResumeService
     guide: GuideService
@@ -233,9 +235,11 @@ def build_services(
 
     research = ResearchService(home, search=providers.web_search, private=private)
     documents = DocumentService(home, llm=planner, qa=qa, research=research)
+    recommend = RecommendService(home, llm=planner, guide=guide, research=research)
     chat = ChatService(
         home,
         documents=documents,
+        recommend=recommend,
         research=research,
         llm=talk,
         tasks=tasks,
@@ -271,6 +275,7 @@ def build_services(
         qa=qa,
         auto=auto,
         chat=chat,
+        recommend=recommend,
         documents=documents,
         logs=logs,
         resume=ResumeService(home),

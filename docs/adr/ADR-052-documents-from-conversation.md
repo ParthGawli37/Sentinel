@@ -1,4 +1,4 @@
-# ADR-049: Documents written from conversation
+# ADR-052: Documents written from conversation
 
 Status: Accepted (23 Dec 2026). Parth: "discuss things in natural language like normal
 conversation and sentinel use that as data and personal research to craft professional grade
