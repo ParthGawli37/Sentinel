@@ -32,6 +32,7 @@ from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.research import ResearchService
 from sentinel.services.resume import ResumeService
 from sentinel.services.schedules import ScheduleService
+from sentinel.services.settings_mode import SettingsService
 from sentinel.services.tasks import TaskService
 from sentinel.tools.android import android_tools
 from sentinel.tools.browser import browser_tools
@@ -64,6 +65,7 @@ class Services:
     logs: LogService
     resume: ResumeService
     guide: GuideService
+    settings: SettingsService
 
 
 def build_services(
@@ -230,6 +232,7 @@ def build_services(
         saved = [pw for p in ProjectStore(home).list() for pw in logins.passwords(p.name, p.roles)]
         return [*providers.secrets(), *saved]
 
+    logs = LogService(home, all_secrets)
     return Services(
         home=home,
         projects=ProjectService(home),
@@ -244,9 +247,10 @@ def build_services(
         qa=qa,
         auto=auto,
         chat=chat,
-        logs=LogService(home, all_secrets),
+        logs=logs,
         resume=ResumeService(home),
         guide=guide,
+        settings=SettingsService(home, providers, chat, all_secrets, logs),
     )
 
 

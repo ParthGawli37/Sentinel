@@ -592,6 +592,7 @@ Commands:
   /schedule MIN TEXT  run TEXT every MIN minutes (needs `sentinel watch`)
   /suggest            ask Sentinel what to test next
   /models             model routes
+  /settings           every setting in one place; done restarts Sentinel
   /keys [PROVIDER]    add or change an API key: nvidia, groq or openrouter
   /browser show|hide  watch runs live in a browser window, or keep it hidden
   /logs [open]        Sentinel's own log (sentinel.log), or open its folder
@@ -603,6 +604,7 @@ Commands:
 # The only /commands on show: configuration and settings (Parth, 23 Dec). Testing, bugs
 # and everything else are plain words; the old /commands still work, but nothing lists them.
 SETTINGS: list[tuple[str, str]] = [
+    ("/settings", "see and change every setting, then restart"),
     ("/login [ROLE]", "save a test login (password hidden)"),
     ("/logout [ROLE]", "forget a saved login"),
     ("/keys [PROVIDER]", "add or change an API key (typed hidden)"),
@@ -759,6 +761,21 @@ _HANDS_OFF = re.compile(
 )
 _LOGIN_STEP = re.compile(r"^(?:log\s*-?\s*in|login|sign\s*-?\s*in)\b(?P<rest>.*)$", re.I)
 _OPEN_STEP = re.compile(r"^(?:open|go\s+to|goto|navigate\s+to|visit)\b\s*(?P<what>.*)$", re.I)
+# "login as super admin", "use the tenant login", "switch to society manager" (ADR-047).
+_LOGIN_AS = re.compile(
+    r"^(?:log\s*-?\s*in|login|sign\s*-?\s*in|use|switch(?:\s+over)?)\b"
+    r"(?:\s+(?:again|now|to\s+the\s+(?:site|app)))*\s+(?:(?P<how>as|with|using|to)\s+)?"
+    r"(?:(?:an?|the|my|saved)\s+)*(?P<role>[a-z][a-z \-]{1,40}?)"
+    r"(?:\s+(?:login|log-in|account|role|user|credentials?|id))?$",
+    re.IGNORECASE,
+)
+# Not the name of a role: a negative test ("as an invalid user"), or several at once.
+_NO_ROLE = re.compile(
+    r"\b(?:invalid|wrong|incorrect|new|different|another|other|blocked|locked|expired|"
+    r"inactive|unknown|same|each|every|all|any|user|someone|guest|or|and|without|"
+    r"empty|blank|google|facebook|otp)\b",
+    re.IGNORECASE,
+)
 _AS_ROLE = re.compile(
     r"\bas\s+(?:an?\s+|the\s+)?(?P<role>[a-z][\w ]{1,30}?)\s*(?:$|[,.;]|\band\b|"
     r"\bthen\b)",
@@ -931,6 +948,7 @@ class LoginAsk(BaseModel):
 
     role: str = ""
     forget: bool = False
+    then: str = ""  # what the person asked for: goes on once the login is saved
 
 
 class ChatReply(BaseModel):
@@ -998,6 +1016,13 @@ class ChatSession(BaseModel):
     saved_line: str = ""  # "Saved the Tenant login for ...", said ahead of this turn's answer
     typed_task: str = ""  # what to go on with once the login is saved
     shown: list[str] = []  # commands of the options shown lately, newest last
+    role: str = ""  # the role signed in as ("login as Tenant"), on the site ``role_on``
+    role_on: str = ""
+
+    @property
+    def acting(self) -> str:
+        """The role that later work signs in as; "" = the site's own login."""
+        return self.role if self.role_on == self.project else ""
 
 
 class ProjectInfo(BaseModel):
@@ -1586,6 +1611,40 @@ class ChatService:
         ]
         return loose[0] if len(loose) == 1 else ""
 
+    def role_name(self, project_name: str, said: str) -> str:
+        """A role as it is saved: an exact saved name, else what was typed, tidied."""
+        same = [r for r in self.roles(project_name) if r.lower() == " ".join(said.lower().split())]
+        return same[0] if same else _title(said)
+
+    def _role_said(self, project_name: str, step: str) -> tuple[str, str]:
+        """The role a "login as ..." step names: (its saved role, ""), or ("", the name)
+        when no login is saved for it. ("", "") for any other step."""
+        got = _LOGIN_AS.match(step)
+        if not got or _NO_ROLE.search(said := got.group("role")):
+            return "", ""
+        if role := self.match_role(project_name, said):
+            return role, ""
+        is_login = _LOGIN_STEP.match(step) and (got.group("how") or "").lower() == "as"
+        return "", _title(said) if is_login else ""
+
+    def _no_login(self, session: ChatSession, role: str, text: str) -> ChatReply:
+        """Asked to sign in as a role with no saved login: ask for it now, then go on.
+        Never carry on quietly with another role's login."""
+        have = ", ".join(self.roles(session.project)) or "none yet"
+        return ChatReply(
+            kind="command",
+            text=f"No login is saved for {role}. Saved roles: {have}. Type the {role} login "
+            "below and I go on with it (Ctrl+C to skip).",
+            login=LoginAsk(role=role, then=text),
+        )
+
+    def saved_users(self, project_name: str) -> list[tuple[str, str]]:
+        """(role, user name) of every saved login; role "" is the site's own login."""
+        if not (self._logins and project_name):
+            return []
+        found = [(r, self._logins.get(project_name, r)) for r in ["", *self.roles(project_name)]]
+        return [(role, got.username) for role, got in found if got is not None]
+
     def login_line(self, project_name: str) -> str:
         """What the screen says about the saved test logins; never a password."""
         if not (self._logins and project_name):
@@ -1712,6 +1771,7 @@ class ChatService:
                 *(p for p in picks if p),
                 *(f"check {b.code} again" for b in bugs),
                 *(f"{b.code} is {end}" for b in bugs for end in ("real", "not a bug", "low")),
+                *(f"login as {r}" for r in roles),
                 *(f"check the site as {r}" for r in roles),
                 *(f"open the {x} page" for x in pages),
                 *(f"write test cases for {x}" for x in pages),
@@ -1826,6 +1886,14 @@ class ChatService:
                 reply = _login_reply(ask)
             elif session.project and not text.startswith("/") and asks_about_saved_login(text):
                 reply = self._login_status(session)
+            elif (
+                session.project
+                and not text.startswith("/")
+                and not ordered_steps(text)
+                and (step := _STEP_FILLER.sub("", text).strip(" .!?"))
+                and any(self._role_said(session.project, step))
+            ):
+                reply = self._do_steps(session, text, [step], approvals, sink, grants, cancel)
             elif url:
                 reply = self._url(session, url.group(1), sink, cancel)
             elif apk:
@@ -2072,6 +2140,8 @@ class ChatService:
     ) -> ChatReply:
         """Propose what the model understood; it starts only after a yes. ``said``: the
         person's own words, which are the limit of what a task may do (ADR-045)."""
+        if intent.type in ("task", "investigate"):
+            intent.role = intent.role or session.acting
         who = f" as {intent.role}" if intent.role else ""
         what = {
             "task": (f"run this task{who}", intent.instruction),
@@ -2588,10 +2658,13 @@ class ChatService:
             self._demo_server = server
         return self._demo_server.url
 
-    def stop_demo(self) -> None:
-        if self._demo_server is not None:
-            self._demo_server.stop()
-            self._demo_server = None
+    def stop_demo(self) -> bool:
+        """Stop the demo site; whether it was running (a restart starts it again)."""
+        if self._demo_server is None:
+            return False
+        self._demo_server.stop()
+        self._demo_server = None
+        return True
 
     # -- actions -------------------------------------------------------------------
     def _site_named(self, session: ChatSession, what: str) -> str:
@@ -2656,8 +2729,20 @@ class ChatService:
         said = _AS_ROLE.search(text)
         if said:
             role = self.match_role(session.project, said.group("role")) or role
+        named = [self._role_said(session.project, step) for step in steps]
+        if missing := next((lack for _, lack in named if lack), ""):
+            return self._no_login(session, missing, text)
+        roles = list(dict.fromkeys(r for r, _ in named if r))
+        if len(roles) > 1:
+            return ChatReply(
+                kind="command",
+                text=f"Those steps sign in as {' and '.join(roles)}. I sign in as one role at a "
+                "time, so please send one message for each role.",
+            )
+        role = roles[0] if roles else role or session.acting
         for i, step in enumerate(steps):
-            if (login := _LOGIN_STEP.match(step)) and not login.group("rest").strip(" ,"):
+            login = _LOGIN_STEP.match(step)
+            if named[i][0] or (login and not login.group("rest").strip(" ,")):
                 steps[i] = "Log in with the saved test login"
         numbered = [f"{i}. {step}" for i, step in enumerate(steps, 1)]
         who = f" as {role}" if role else ""
@@ -2674,6 +2759,8 @@ class ChatService:
                 kind="task",
                 text="OK, not doing them. Tell me what to change.",
             )
+        if roles:  # later work stays signed in as this role
+            session.role, session.role_on = role, session.project
         instruction = (
             "Do exactly these steps, in this order, as the person wrote them:\n"
             + "\n".join(numbered)
@@ -3275,6 +3362,9 @@ class ChatService:
                     return done("Forgotten. Nothing is agreed any more.")
                 agreed = "\n".join(f"- {a}" for a in settings.agreements)
                 return done(agreed or 'Nothing yet. Say "from now on ..." and I keep to it.')
+            case "settings":  # the terminal opens settings mode itself (ADR-047)
+                usage = "\n".join(f"{u}  {what}" for u, what in SETTINGS[1:])
+                return done(f"Settings:\n{usage}")
             case "keys":  # the terminal asks for a key itself, hidden (ADR-046)
                 return done(self.keys_text())
             case "models":

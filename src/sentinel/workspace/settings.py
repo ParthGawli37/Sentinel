@@ -14,6 +14,8 @@ ROLES = ("planner", "actor", "backup", "chat")
 class Settings(BaseModel):
     roles: dict[str, list[str]] = Field(default_factory=dict[str, list[str]])
     show_browser: bool = False  # watch runs live in a browser window (/browser show)
+    details: bool = False  # also show the technical side of each step (/details on)
+    debug: bool = False  # DEBUG lines in sentinel.log (/debug on)
     # Skill tier of each model, 1 = best (`sentinel models tier ROUTE N`, ADR-021).
     tiers: dict[str, int] = Field(default_factory=dict[str, int])
     # What the person said should hold "from now on", in every chat (ADR-044).

@@ -11,7 +11,14 @@ from sentinel.interfaces.cli import app as cli
 from sentinel.llm import FakeLLM, LLMClient
 from sentinel.llm.fake import call
 from sentinel.ports import ProgressSink
-from sentinel.services import ChatService, QAService, ScheduleService, TaskService, build_services
+from sentinel.services import (
+    ChatService,
+    QAService,
+    ScheduleService,
+    Services,
+    TaskService,
+    build_services,
+)
 from sentinel.tools import Toolkit, finish_tool, http_get_tool
 from sentinel.workspace.keys import MemoryKeyStore
 from sentinel.workspace.logins import LoginStore
@@ -363,6 +370,90 @@ def test_a_key_is_added_and_removed_in_the_chat(
     assert "gsk_abcdefgh12345678" not in out.output
 
 
+def test_settings_mode_changes_then_restarts_into_the_same_chat(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keys = MemoryKeyStore({"nim": "nvapi-first-key-0001"})
+    starts: list[Services] = []
+
+    def fresh(headless: bool | None = True) -> Services:
+        services = build_services(home, {}, keys=keys)
+        monkeypatch.setattr(services.providers, "list_models", lambda _p: ["m1", "m2"])
+        starts.append(services)
+        return services
+
+    monkeypatch.setattr(cli, "_services", fresh)
+    fresh().providers.set_routes("actor", ["nim:a"])
+    runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
+    typed = [
+        "open demo",
+        "/settings",
+        "test the login page",  # work is for the chat
+        "4",  # browser: flip it
+        "2", "3", "", "2",  # the chat's model: any name, the second one
+        "my groq key is gsk_abcdefgh12345678",
+        "turn on technical details",
+        "done",
+        "/exit",
+    ]  # fmt: skip
+    starts.clear()
+    out = runner.invoke(cli.app, [], input="\n".join(typed) + "\n")
+    assert out.exit_code == 0, out.output
+    assert "Settings mode" in out.output and "That is work for the chat" in out.output
+    assert "Restarting Sentinel" in out.output and out.output.count("███") >= 2
+    before, after = out.output.split("Restarting Sentinel")
+    assert "browser hidden" in before and "browser shown live" in after
+    assert "chat nim:m2" in after and "nim, groq" in after
+    assert "you (demo)>" in after  # the same project, the same chat
+    assert "Bye." in after and "gsk_abcdefgh12345678" not in out.output
+    assert len(starts) == 3  # the log at start-up, the chat, the restarted chat
+    assert cli.DETAILS.is_set()
+    cli.DETAILS.clear()
+
+
+def test_several_role_logins_are_added_in_settings_and_picked_by_name(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keys = MemoryKeyStore({"nim": "nvapi-first-key-0001"})
+    build_services(home, {}, keys=keys).providers.set_routes("actor", ["nim:a"])
+    monkeypatch.setattr(cli, "_services", lambda headless=True: build_services(home, {}, keys=keys))
+    runner.invoke(
+        cli.app, ["project", "create", "demo", "--url", "https://demo.test", "--env", "staging"]
+    )
+    typed = [
+        "/settings",
+        "3", "1",  # logins; no site is open, so it asks which one
+        "Super Admin", "root@demo.test", "pw-root-1", "",
+        "Society Manager", "asha@demo.test", "pw-asha-1", "",
+        "",  # no more roles
+        "done",
+        "open demo",
+        "login as tenant", "tim@demo.test", "pw-tim-1", "",
+        "n",  # it went on by itself and asked before logging in
+        "/exit",
+    ]  # fmt: skip
+    out = runner.invoke(cli.app, [], input="\n".join(typed) + "\n")
+    assert out.exit_code == 0, out.output
+    logins = LoginStore(keys)
+    saved = [logins.get("demo", r) for r in ("Super Admin", "Society Manager", "Tenant")]
+    users = [got.username for got in saved if got]
+    assert users == ["root@demo.test", "asha@demo.test", "tim@demo.test"]
+    assert "do these steps in order as Tenant" in " ".join(out.output.split())
+    assert "pw-asha-1" not in out.output and "Bye." in out.output
+
+
+def test_leaving_settings_with_nothing_changed_goes_straight_back(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    services = build_services(home, {}, keys=MemoryKeyStore({"nim": "nvapi-first-key-0001"}))
+    services.providers.set_routes("actor", ["nim:a"])
+    monkeypatch.setattr(cli, "_services", lambda headless=True: services)
+    out = runner.invoke(cli.app, [], input="/settings\n1\n\ndone\n/exit\n")
+    assert out.exit_code == 0, out.output
+    assert "Nothing changed. Back to the chat." in out.output
+    assert "Restarting" not in out.output and "Bye." in out.output
+
+
 def test_logo_face_beside_the_word_or_above_it(monkeypatch: pytest.MonkeyPatch) -> None:
     from rich.console import Console
 
@@ -398,7 +489,8 @@ def test_a_slash_lists_only_the_settings() -> None:
         return [c.text for c in helper.get_completions(Document(text), CompleteEvent())]
 
     assert shown("/") == [
-        "/login ", "/logout ", "/keys ", "/models", "/browser ", "/open ", "/details ", "/debug ",
+        "/settings", "/login ", "/logout ", "/keys ", "/models", "/browser ", "/open ",
+        "/details ", "/debug ",
     ]  # fmt: skip
     assert shown("/lo") == ["/login ", "/logout "] and shown("/qa") == []  # testing is words
     assert shown("") == ["verify them", "make the report"]  # ideas, with the down arrow

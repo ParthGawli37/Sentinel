@@ -173,6 +173,13 @@ _ROUTES: list[tuple[re.Pattern[str], str]] = [
     ),
     (_one(r"(?:turn\s+on|start)\s+(?:the\s+)?(?:detailed|debug)\s+logs?(?:ging)?"), "/debug on"),
     (_one(r"(?:turn\s+off|stop)\s+(?:the\s+)?(?:detailed|debug)\s+logs?(?:ging)?"), "/debug off"),
+    (  # not "open settings": that can be a page of the site under test
+        _one(
+            r"(?:settings(?:\s+mode)?|(?:open|show|change|go\s+to|switch\s+to)(?:\s+me)?\s+"
+            r"(?:(?:the\s+)?settings\s+mode|(?:your|sentinel(?:'?s)?)\s+settings))"
+        ),
+        "/settings",
+    ),
     (_one(r"open\s+(?:the\s+|your\s+)?logs?\s+folder"), "/logs open"),
     (_one(r"(?:show|open)\s+(?:me\s+)?(?:the\s+|your\s+)?logs?"), "/logs"),
     (_one(r"(?:show|turn\s+on)\s+(?:the\s+)?technical\s+(?:details|view)"), "/details on"),

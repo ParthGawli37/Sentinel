@@ -60,6 +60,7 @@ from sentinel.services.auto import summary as auto_summary
 from sentinel.services.chat import (
     ChatOption,
     ChatReply,
+    ChatSession,
     Turn,
     command_hints,
     mask_inline_login,
@@ -69,6 +70,7 @@ from sentinel.services.chat import (
 from sentinel.services.providers import hide_keys, provider_name, typed_keys
 from sentinel.services.qa import QaRunResult
 from sentinel.services.resume import Unfinished
+from sentinel.services.settings_mode import Switch
 from sentinel.services.typeahead import TypeAhead
 from sentinel.services.typed_login import mask_typed_password
 
@@ -1442,10 +1444,7 @@ def _logs_command(services: Services, text: str) -> bool:
     words = text.lower().split()
     if words and words[0] == "/details":
         on = len(words) < 2 or words[1] in ("on", "yes", "1")
-        if on:
-            DETAILS.set()
-        else:
-            DETAILS.clear()
+        _set_details(services.settings.switch("details", on))
         console.print(
             "Each step now also shows the technical view (tool, arguments, evidence IDs)."
             if on
@@ -1456,7 +1455,7 @@ def _logs_command(services: Services, text: str) -> bool:
         return False
     if words[0] == "/debug":
         on = len(words) < 2 or words[1] in ("on", "yes", "1")
-        services.logs.set_debug(on)
+        services.settings.switch("debug", on)
         console.print(f"Debug lines in the log are now {'on' if on else 'off'}.")
         return True
     view = services.logs.view()
@@ -1687,16 +1686,16 @@ def _ask_line(label: str, *, secret: bool = False, optional: bool = False) -> st
     return typer.prompt(label, hide_input=secret)
 
 
-def _login(services: Services, project: str, *, forget: bool, role: str = "") -> None:
+def _login(services: Services, project: str, *, forget: bool, role: str = "") -> bool:
     """Ask for a test login here, so the password never goes through the chat.
-    ``/login Tenant`` saves the login for that role (ADR-033)."""
+    ``/login Tenant`` saves the login for that role (ADR-033). True when a login was saved."""
     if not project:
         console.print('Paste the site\'s URL first, then say "save a login".')
-        return
+        return False
     if forget:
         done = services.chat.forget_login(project, role)
         console.print("Saved login removed." if done else "No saved login for this site.")
-        return
+        return False
     who = f" as {role}" if role else ""
     console.print(
         f"[dim]Test account for {project}{who}. It is kept in your OS keyring and only "
@@ -1718,10 +1717,10 @@ def _login(services: Services, project: str, *, forget: bool, role: str = "") ->
                     f"[green]Kept as the {role} login.[/] No password typed again. "
                     f"{services.chat.login_line(project)}"
                 )
-                return
+                return True
         except (typer.Abort, EOFError, KeyboardInterrupt):
             console.print("\nNot saved.")
-            return
+            return False
     try:
         username = _ask_line("User name (email or mobile number)").strip()
         password = _ask_line("Password (shown as *)", secret=True)
@@ -1733,13 +1732,198 @@ def _login(services: Services, project: str, *, forget: bool, role: str = "") ->
         services.chat.save_login(project, username, password, role, pick)
     except (typer.Abort, EOFError, KeyboardInterrupt):
         console.print("\nNot saved.")
-        return
+        return False
     except SentinelError as exc:
         console.print(f"[red]{exc}[/]")
-        return
+        return False
     console.print(f"[green]Login saved.[/] {services.chat.login_line(project)}")
     console.print(f"[dim]Password: {'*' * len(password)} ({len(password)} characters)[/]")
     console.print("Ask me to log in and test, e.g. 'log in and explore'.")
+    return True
+
+
+def _settings_mode(services: Services, session: ChatSession, typing: LineReader | None) -> bool:
+    """Settings mode (ADR-047): the chat stops, every setting is shown and changed here.
+    True when something changed, so Sentinel has to restart."""
+    before = services.settings.stamp(session.project)
+    _show_settings(services, session.project)
+    while True:
+        try:
+            console.print()
+            text = _read_line("settings", typing, SETTINGS_AHEAD).strip()
+            if _masked(text) != text:
+                _hide_typed_password(text, "settings", typing)
+        except (EOFError, KeyboardInterrupt):
+            break
+        login = parse_inline_login(text)
+        if typed_keys(text) or (login is not None and session.project):
+            reply = services.chat.turn(  # saved and hidden the way the chat does it
+                session,
+                text,
+                approvals=ConsoleApprovalPort(console),
+                sink=ConsoleProgressSink(console),
+            )
+            console.print(reply.text, markup=False, highlight=False)
+            continue
+        command = services.settings.command(session.project, text)
+        if command == "/done":
+            break
+        if not command:
+            console.print("That is work for the chat. Pick a setting, or say [bold]done[/].")
+            continue
+        try:
+            if command != "/settings":
+                _change_setting(services, session.project, command)
+        except (typer.Abort, EOFError, KeyboardInterrupt):
+            console.print("\nNothing changed.")
+        except SentinelError as exc:
+            console.print(f"[red]{exc}[/]")
+        _show_settings(services, session.project)
+    return services.settings.stamp(session.project) != before
+
+
+SETTINGS_AHEAD = TypeAhead(
+    [
+        "add an API key", "add a Groq key", "change the models", "save a login for",
+        "show me the browser", "hide the browser", "turn on technical details",
+        "turn off technical details", "turn on detailed logging", "turn off detailed logging",
+        "done",
+    ],
+    [],
+    starters=["API keys", "models", "logins", "browser", "done"],
+)  # fmt: skip
+
+
+def _show_settings(services: Services, project: str) -> None:
+    rows = services.settings.lines(project)
+    width = max(len(r.label) for r in rows)
+    body = "\n".join(
+        f"[bold cyan]{n}[/]  {r.label:<{width}}  {escape_markup(r.value)}"
+        for n, r in enumerate(rows, 1)
+    )
+    console.print(
+        Panel(
+            f"{body}\n[bold cyan]0[/]  Done: restart Sentinel and go back to the chat",
+            title="Settings mode",
+            expand=False,
+            border_style="yellow",
+        )
+    )
+    console.print('[dim]Type a number or say it, for example "add a Groq key".[/]')
+
+
+def _change_setting(services: Services, project: str, command: str) -> None:
+    verb, _, rest = command[1:].partition(" ")
+    verb, rest = verb.lower(), rest.strip()
+    if verb == "keys":
+        _keys(services, rest or "add")
+    elif verb == "models":
+        _change_model(services)
+    elif verb in ("login", "logout"):
+        if project := project or _pick_project(services):
+            if verb == "logout" or rest:
+                _login(services, project, forget=verb == "logout", role=rest)
+            else:
+                _add_logins(services, project)
+    else:
+        name: Switch = "browser" if verb == "browser" else "debug"
+        if verb == "details":
+            name = "details"
+        on = services.settings.switch(name, _on_or_off(rest))
+        if name == "details":
+            _set_details(on)
+
+
+def _on_or_off(word: str) -> bool | None:
+    if not word:
+        return None
+    return word.lower() in ("on", "yes", "1", "show", "live", "visible")
+
+
+def _set_details(on: bool) -> None:
+    if on:
+        DETAILS.set()
+    else:
+        DETAILS.clear()
+
+
+def _pick_project(services: Services) -> str:
+    projects = services.chat.projects()
+    if not projects:
+        console.print("No site is saved yet. Paste its URL in the chat first.")
+        return ""
+    console.print("Which site?")
+    for n, p in enumerate(projects, 1):
+        console.print(f"  {n}) {p.name}  [dim]{escape_markup(p.url)}[/]")
+    return projects[_pick(len(projects), "Site (number)") - 1].name
+
+
+def _add_logins(services: Services, project: str) -> None:
+    """One login after another, each for its own role."""
+    users = services.chat.saved_users(project)
+    if users:
+        shown = ", ".join(f"{role or 'no role'}: {user}" for role, user in users)
+        console.print(f"Saved for {project}: {escape_markup(shown)}", highlight=False)
+    ask = "Role for the login, e.g. Super Admin or Tenant (Enter = done)"
+    while said := _ask_line(ask, optional=True).strip():
+        _login(services, project, forget=False, role=services.chat.role_name(project, said))
+        ask = "Another role (Enter = done)"
+
+
+MODEL_JOBS = [
+    ("actor", "doing the steps"),
+    ("planner", "planning"),
+    ("chat", "talking in the chat"),
+    ("backup", "spare, when the others do not answer"),
+]
+
+
+def _change_model(services: Services) -> None:
+    """Choose the model for one job; the other jobs keep theirs."""
+    keys = services.chat.home().keys
+    if not keys:
+        console.print("Add an API key first (1).")
+        return
+    console.print("Which model do you want to change?")
+    for n, (_, what) in enumerate(MODEL_JOBS, 1):
+        console.print(f"  {n}) {what}")
+    role, what = MODEL_JOBS[_pick(len(MODEL_JOBS), "Job (number)") - 1]
+    provider = keys[0]
+    if len(keys) > 1:
+        console.print("From which provider?")
+        for n, name in enumerate(keys, 1):
+            console.print(f"  {n}) {name}")
+        provider = keys[_pick(len(keys), "Provider (number)") - 1]
+    search = _ask_line(f"Part of the {provider} model's name (Enter = all)", optional=True)
+    models = services.chat.find_models(provider, search.strip())
+    if not models:
+        console.print("No models match. Nothing changed.")
+        return
+    for n, m in enumerate(models, 1):
+        console.print(f"  {n:>2}) {m}", highlight=False)
+    model = models[_pick(len(models), "Model (number)") - 1]
+    services.settings.use_model(role, provider, model)
+    console.print(f"[green]Changed.[/] For {what}: {provider}:{model}", highlight=False)
+
+
+def _restarted(services: Services) -> Services:
+    """Start again after settings mode, in the same window: everything is built anew from
+    the saved settings and keys, as at a normal start (ADR-047)."""
+    console.print("\n[bold green]Restarting Sentinel with your new settings...[/]\n")
+    demo = services.chat.stop_demo()
+    services = _services()
+    _start_log(services, "restart after settings")
+    _home_screen(services)
+    services = _setup(services)
+    if demo:
+        services.chat.start_demo()
+    return services
+
+
+def _start_log(services: Services, command: str, *, debug: bool = False) -> None:
+    """The log file and the saved screen settings, at every start."""
+    services.logs.start(debug=debug or services.settings.is_on("debug"), command=command)
+    _set_details(services.settings.is_on("details"))
 
 
 def _chat_loop(
@@ -1767,7 +1951,8 @@ def _chat_loop(
     typing = _line_reader()
     try:
         while True:
-            where = f" ({session.project})" if session.project else ""
+            who = ", ".join(x for x in (session.project, session.acting) if x)
+            where = f" ({who})" if who else ""
             try:
                 console.print()
                 text = _read_line(f"you{where}", typing, services.chat.type_ahead(session)).strip()
@@ -1802,6 +1987,15 @@ def _chat_loop(
                         role=role.strip().strip("\"'"),
                     )
                     continue
+                if verb.lower() == "/settings":
+                    if _settings_mode(services, session, typing):
+                        services = _restarted(services)
+                        if session.project:
+                            console.print(f"You are back in the chat about {session.project}.")
+                        options = _show_reply(services.chat.welcome(session))
+                    else:
+                        console.print("Nothing changed. Back to the chat.")
+                    break
                 if verb.lower() == "/keys" and not typed_keys(command):
                     _keys(services, role)
                     continue
@@ -1809,7 +2003,7 @@ def _chat_loop(
                     continue
                 try:
                     reply = _background(
-                        lambda cancel, text=command, picked=picked: services.chat.turn(
+                        lambda cancel, text=command, picked=picked, chat=services.chat: chat.turn(
                             session, text, approvals=approvals, sink=sink, grants=allow,
                             cancel=cancel, picked=picked,
                         )
@@ -1828,9 +2022,10 @@ def _chat_loop(
                 sink.speaking = False
                 options = _show_reply(reply)
                 if reply.login is not None:  # asked in plain words: ask it here, hidden
-                    _login(
-                        services, session.project, forget=reply.login.forget, role=reply.login.role
-                    )
+                    ask = reply.login
+                    saved = _login(services, session.project, forget=ask.forget, role=ask.role)
+                    if saved and ask.then:  # go on with what was asked for
+                        turns.append(Turn(text=ask.then))
                 if said and not reply.went_on:  # the first step did not happen
                     break
     finally:
@@ -1851,7 +2046,7 @@ def start(
     ] = False,
 ) -> None:
     """Sentinel: a local, terminal-first QA agent. Run with no command to start the chat."""
-    _services().logs.start(debug=debug, command=ctx.invoked_subcommand or "chat")
+    _start_log(_services(), ctx.invoked_subcommand or "chat", debug=debug)
     if ctx.invoked_subcommand is None:
         _chat_loop(project, resume=False, allow=allow or [], headed=headed, start=True)
 
