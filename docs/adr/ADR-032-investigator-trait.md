@@ -5,6 +5,8 @@
 - Relates to: ADR-013 (guided chat), ADR-014 (one yes per run), ADR-022 (page health),
   ADR-024 (action-level risk), ADR-026 (plain wording), ADR-027 (APK drop), ADR-028
   (popups), CLAUDE.md rules 5, 6 and 8
+- Changed by ADR-045 (23 Dec 2026): pasting a URL or an APK no longer starts the
+  investigation; it is the first choice offered.
 - Number: 029-031 stay reserved for Stage A3-A5 (plan-stage-a.md).
 
 ## Context

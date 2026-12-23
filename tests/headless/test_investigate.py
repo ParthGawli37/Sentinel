@@ -95,7 +95,7 @@ def _finding(title: str) -> list[ToolCall]:
     ]
 
 
-def test_paste_a_url_and_it_investigates_at_once_then_asks_the_kind_before_more(
+def test_a_picked_check_runs_on_its_own_then_asks_the_kind_before_more(
     tmp_path: Path,
 ) -> None:
     llm = FakeLLM(
@@ -112,9 +112,10 @@ def test_paste_a_url_and_it_investigates_at_once_then_asks_the_kind_before_more(
     sink = RecordingProgressSink()
     yes = _Yes()
 
-    got = chat.turn(session, f"{SITE}/", approvals=yes, sink=sink)
+    opened = chat.turn(session, f"{SITE}/", approvals=yes, sink=sink)
+    assert opened.text.startswith(f"New site: {SITE}/ (project shop).") and not opened.ran
+    got = chat.turn(session, opened.options[0].command, approvals=yes, sink=sink)
     assert got.kind == "investigate" and session.project == "shop"
-    assert got.text.startswith(f"New site: {SITE}/ (project shop).")
     assert "It works, with problems. I checked 2 pages: 1 problem found." in got.text
     assert "Cart page shows a server error (high, confirmed by a re-check)" in got.text
     assert "I only looked." in got.text and got.report
@@ -124,7 +125,7 @@ def test_paste_a_url_and_it_investigates_at_once_then_asks_the_kind_before_more(
         "/investigate",
     ]
     assert got.options[0].recommended
-    assert not yes.asked  # no question, no yes before it started
+    assert not yes.asked  # the pick was the yes
     assert any(e.kind == "investigate.step" for e in sink.events)
     target = ProjectStore(tmp_path).get("shop").targets[0]
     assert target.env is EnvClass.STAGING and not target.kind_confirmed
@@ -150,7 +151,7 @@ def test_paste_a_url_and_it_investigates_at_once_then_asks_the_kind_before_more(
 def test_check_again_in_words_works_broken_and_not_checked(tmp_path: Path) -> None:
     llm = FakeLLM(
         [
-            # pasted: everything opens cleanly
+            # picked: everything opens cleanly
             "plan",
             call("http_get", url=SITE + "/"),
             call("finish", summary="All fine.", passed=True),
@@ -163,7 +164,8 @@ def test_check_again_in_words_works_broken_and_not_checked(tmp_path: Path) -> No
     chat, investigate = _build(tmp_path, llm)
     session = chat.start()
     sink = RecordingProgressSink()
-    ok = chat.turn(session, SITE, approvals=_Yes(), sink=sink)
+    chat.turn(session, SITE, approvals=_Yes(), sink=sink)
+    ok = chat.turn(session, "/investigate", approvals=_Yes(), sink=sink)
     assert "It works. I checked 1 page: every page checked opened cleanly." in ok.text
     assert ok.options[0].command == "/qa main user flows" and ok.options[0].recommended
     again = chat.turn(session, "is it working now?", approvals=_Yes(), sink=sink)

@@ -395,8 +395,8 @@ def test_apk_kind_in_words_and_without_android(tmp_path: Path) -> None:
     assert got.kind == "error" and "Android is not set up" in got.text
 
 
-def test_drop_an_apk_and_it_investigates_at_once(tmp_path: Path) -> None:
-    """ADR-032: no build question first; install, open, check every screen look-only."""
+def test_drop_an_apk_and_it_opens_then_checks_when_picked(tmp_path: Path) -> None:
+    """ADR-032, ADR-045: install and open; the look-only check is one pick away."""
     home = tmp_path / "home"
     apk = make_apk(tmp_path)
     on = CONF.replace('access="0"', 'access="1"')
@@ -415,9 +415,11 @@ def test_drop_an_apk_and_it_investigates_at_once(tmp_path: Path) -> None:
     session = chat.start()
     sink = RecordingProgressSink()
     yes = _Answer(ApprovalDecision.ALLOW)
-    got = chat.turn(session, f'"{apk}"', approvals=yes, sink=sink)
-    assert got.kind == "investigate" and session.project == "notes"
-    assert got.text.startswith("New app: Notes. Notes is installed and open on 127.0.0.1:5555")
+    opened = chat.turn(session, f'"{apk}"', approvals=yes, sink=sink)
+    assert not opened.ran and session.project == "notes" and llm.requests == []
+    assert opened.text.startswith("New app: Notes. Notes is installed and open on 127.0.0.1:5555")
+    got = chat.turn(session, opened.options[0].command, approvals=yes, sink=sink)
+    assert got.kind == "investigate"
     # The fake app crashes after LOG IN is tapped: the investigator catches it.
     assert "It is broken. I checked 1 screen: the app crashed." in got.text
     assert "what kind of build it is" in got.text

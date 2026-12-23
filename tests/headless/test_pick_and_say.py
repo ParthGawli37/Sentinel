@@ -154,12 +154,6 @@ def test_a_role_added_to_a_site_check_is_kept(tmp_path: Path) -> None:
     chat = _build(tmp_path, llm, MemoryKeyStore(), [])
     for role in ("Admin", "Tenant"):
         chat.save_login("shop", f"{role}@shop.test", "fake-pass-1", role)
-    asked: list[str] = []
-
-    def check(*_args: object, role: str = "", **_kwargs: object) -> ChatReply:
-        asked.append(role)
-        return ChatReply(kind="investigate", text="Works.")
-
-    chat._check = check  # type: ignore[method-assign]
-    _turn(chat, ChatOption(label="Check if the site works", command="/investigate"), "as tenant")
-    assert asked == ["Tenant"]
+    option = ChatOption(label="Check if the site works", command="/investigate")
+    asked, _ = _turn(chat, option, "as tenant")
+    assert len(asked) == 1 and "as Tenant" in asked[0][0]

@@ -110,7 +110,8 @@ Never use PICK to suggest things to do next, and never offer the same picks twic
   kind of product in it ("Acme invoicing app: features and prices").
   Never put logins, customer data or this app's address in it.
 - {{"type": "task", "instruction": "...", "why": "..."}} when the person describes
-  something to test or check in the app. Write a complete, step-by-step instruction.
+  something to do, test or check in the app. Write the steps for exactly that. Never add a
+  page, check or test they did not mention. A question or a remark is not a task: talk.
   When they tell you what to do in order ("open the site, log in, pick X, then search
   Y"), the instruction is exactly those steps, in their order, and nothing more.
 - {{"type": "qa", "area": "...", "why": "..."}} when they ask for test cases or a full
@@ -299,6 +300,12 @@ ITEM_PROMPT = """Explore one item of the navigation map: {path} (item {position}
 If it cannot be opened, or it only logs out or leaves the app, call `skip_menu_item`
 with the reason instead of `save_workflow`, then `finish`.
 The browser keeps the login from earlier runs; log in only if a login form is shown."""
+
+SCOPE = """
+
+The person's own words were: "{said}". Those words are the limit: do only what they ask.
+Do not open other pages, run extra tests or write test cases beyond them. When it is done,
+finish and say what you saw."""
 
 _UNSURE = 'I could not tell what to do. Say it another way, or ask "what can you do?".'
 
@@ -516,7 +523,7 @@ For setup there are a few short commands: type a slash to see them."""
 
 # Every /command, kept as a hidden shortcut for people who like them (ADR-037): typing
 # / lists them, but the screen and the help speak in words.
-HELP = """Paste a site URL or drop an app file: I check on my own whether it works.
+HELP = """Paste a site URL or drop an app file: I open it, and check it when you ask.
 Then ask anything, or say what to test.
 Pick a numbered option by typing its number.
 Commands:
@@ -827,6 +834,21 @@ def _new_choices(session: ChatSession, options: list[ChatOption]) -> list[ChatOp
 
 def _saved_line(user: str, role: str) -> str:
     return f"Saved the {role} login for {user}." if role else f"Saved the login for {user}."
+
+
+_REFERS_BACK = re.compile(
+    r"\b(it|its|this|that|these|those|them|same|again|there|one|above|last|previous)\b",
+    re.IGNORECASE,
+)
+
+
+def plain_step(text: str) -> str:
+    """The one step a message tells Sentinel to do ("open the bills page"), or "" when it
+    is anything else or needs the conversation to be understood ("open it again")."""
+    if "?" in text or "\n" in text or _HANDS_OFF.search(text) or _REFERS_BACK.search(text):
+        return ""
+    step = _STEP_FILLER.sub("", text.strip(" .")).strip(" .")
+    return step if _FIRST_STEP.match(step) else ""
 
 
 def ordered_steps(text: str) -> list[str]:
@@ -1835,6 +1857,10 @@ class ChatService:
         intent = self._model(session, text, sink, saved=True)
         if isinstance(intent, ChatReply):
             return intent
+        if intent.type == "task" and (step := plain_step(text)):
+            # One clear step: do it as typed, not as the model wrote it out (ADR-045).
+            role = self.match_role(session.project, intent.role)
+            return self._do_steps(session, text, [step], approvals, sink, grants, cancel, role)
         return self._follow(session, intent, text, approvals, sink, grants, cancel)
 
     def _follow(
@@ -1871,9 +1897,7 @@ class ChatService:
         intent.role = self.match_role(session.project, intent.role)
         if intent.type == "steps":
             return self._steps(session, intent, said_role)
-        if intent.type == "investigate":
-            return self._check(session, sink, cancel, role=intent.role)
-        return self._act(session, intent, approvals, sink, grants, cancel)
+        return self._act(session, intent, approvals, sink, grants, cancel, said=text)
 
     def _look_up(
         self,
@@ -1950,19 +1974,26 @@ class ChatService:
         sink: ProgressSink,
         grants: list[Permission],
         cancel: CancellationToken | None,
+        said: str = "",
     ) -> ChatReply:
+        """Propose what the model understood; it starts only after a yes. ``said``: the
+        person's own words, which are the limit of what a task may do (ADR-045)."""
         who = f" as {intent.role}" if intent.role else ""
         what = {
             "task": (f"run this task{who}", intent.instruction),
             "qa": ("plan scenarios and write test cases for", intent.area),
             "explore": ("explore and write down the workflows of", intent.area),
             "recheck": ("check this bug again", intent.finding),
+            "investigate": (
+                f"look through the site on my own{who} to see whether it works",
+                f"{session.project}: up to 40 pages, look-only, up to 20 minutes",
+            ),
         }[intent.type]
         if not what[1].strip():
             return ChatReply(kind="answer", text=_UNSURE)
         if intent.type == "recheck" and len(_BUG_IDS.findall(intent.finding)) != 1:
             return self._recheck(session, intent.finding, approvals, sink, grants, cancel)
-        if intent.type != "recheck" and not self._kind_known(session.project):
+        if intent.type in ("task", "qa", "explore") and not self._kind_known(session.project):
             verb = {"task": "/run", "qa": "/qa", "explore": "/explore"}[intent.type]
             return self._kind_question(session, f"{verb} {what[1]}")
         answer = approvals.request(
@@ -1981,8 +2012,10 @@ class ChatService:
             )
         if intent.type == "task":
             return self._run_task(
-                session, intent.instruction, approvals, sink, grants, cancel, intent.role
+                session, intent.instruction, approvals, sink, grants, cancel, intent.role, said
             )
+        if intent.type == "investigate":
+            return self._check(session, sink, cancel, role=intent.role)
         if intent.type == "qa":
             return self._run_qa(session, intent.area, approvals, sink, grants, cancel)
         if intent.type == "explore":
@@ -2033,22 +2066,42 @@ class ChatService:
         sink: ProgressSink,
         cancel: CancellationToken | None = None,
     ) -> ChatReply:
-        """A pasted URL: Sentinel starts checking whether it works at once, look-only
-        (ADR-032). What kind of site it is is asked only before doing more than look."""
+        """A pasted URL is set up and nothing more: checking it is one of the choices, never
+        a start of its own (ADR-045). What kind of site it is is asked only before doing
+        more than look."""
         existing = self.project_for_url(url)
         if existing:
             session.pending_site = ""
             session.project = self._whole_site(existing)
             if self._investigate is None:
                 return self._suggest(session, sink, f"This is project {existing}.")
-            return self._check(session, sink, cancel, f"This is project {existing}.")
+            return self._opened(session, f"This is project {existing}.")
         if self._investigate is None:
             session.pending_site = url
             return self._site_question(url)
         name = self.add_site(url, EnvClass.STAGING, confirmed=False)
         session.project = name
         session.pending_site = ""
-        return self._check(session, sink, cancel, f"New site: {url} (project {name}).")
+        return self._opened(session, f"New site: {url} (project {name}).")
+
+    def _opened(self, session: ChatSession, lead: str) -> ChatReply:
+        """A site or app is open. Nothing has run; the person says what happens next."""
+        asked, session.pending_request = session.pending_request, ""
+        options = [
+            ChatOption(
+                label="Check on my own whether it works (I only look, up to 40 pages)",
+                command="/investigate",
+            ),
+            ChatOption(label="Write test cases for the main flows", command="/qa main user flows"),
+            ChatOption(label="Learn the menu and how each page is used", command="/explore"),
+        ]
+        if asked:
+            options.insert(0, ChatOption(label=f"What you asked: {asked}", command=asked))
+        options[0].recommended = True
+        text = f"{lead} I have not tested anything. Tell me what you want, or pick one."
+        if not self.has_login(session.project):
+            text += '\nIf it needs a login, say "save a login" first.'
+        return ChatReply(kind="site", text=text, options=options)
 
     # -- the investigator (ADR-032) ---------------------------------------------------
     def _check(
@@ -2233,8 +2286,8 @@ class ChatService:
         name = self.add_site(url, env)
         session.project = name
         session.pending_site = ""
-        if self._investigate is not None and not session.pending_request:
-            return self._check(session, sink, cancel, f"Project {name} is ready.")
+        if self._investigate is not None:
+            return self._opened(session, f"Project {name} is ready.")
         look = self._tasks.run(
             name,
             SCOUT_PROMPT.format(url=url),
@@ -2372,7 +2425,7 @@ class ChatService:
         self._devices.open_app(Path(info.path), info.package)
         opened = f"{info.name} is installed and open on {ready.serial}."
         if self._investigate is not None:
-            return self._check(session, sink, cancel, f"{lead} {opened}", app=info.name)
+            return self._opened(session, f"{lead} {opened}")
         look = self._tasks.run(
             session.project,
             APP_SCOUT_PROMPT.format(app=info.name),
@@ -2477,6 +2530,7 @@ class ChatService:
         sink: ProgressSink,
         grants: list[Permission],
         cancel: CancellationToken | None,
+        role: str = "",
     ) -> ChatReply:
         """Steps the person typed in order: one yes, then one task that does exactly
         those steps, in that order, and nothing else (ADR-036)."""
@@ -2506,7 +2560,8 @@ class ChatService:
         if not self._kind_known(session.project):
             return self._kind_question(session, text)
         said = _AS_ROLE.search(text)
-        role = self.match_role(session.project, said.group("role")) if said else ""
+        if said:
+            role = self.match_role(session.project, said.group("role")) or role
         for i, step in enumerate(steps):
             if (login := _LOGIN_STEP.match(step)) and not login.group("rest").strip(" ,"):
                 steps[i] = "Log in with the saved test login"
@@ -2547,10 +2602,11 @@ class ChatService:
         grants: list[Permission],
         cancel: CancellationToken | None,
         role: str = "",
+        said: str = "",
     ) -> ChatReply:
         r = self._tasks.run(
             session.project,
-            instruction,
+            instruction + (SCOPE.format(said=said) if said else ""),
             approvals=approvals,
             sink=sink,
             grants=self._qa.run_grants(session.project, grants),
