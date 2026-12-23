@@ -1,6 +1,7 @@
 # Plan: type-ahead instead of /commands
 
-Status: draft, 23 Dec 2026. Waits for Parth's yes.
+Status: approved and built, 23 Dec 2026 (ADR-046), steps 1 and 2. Changed the same day by
+Parth: "/commands only for configuration and settings" and "add API key, setting them up".
 
 ## What Parth asked
 
@@ -30,14 +31,14 @@ All of it is on the PC, so it is instant, free and works offline. No model is as
 
 ## The /commands
 
-The list and the "/" menu go. Everything they did is said in words, setup included ("save a
-login", "show the browser", "which models do you use"). The password is still typed at a
-hidden prompt. An old /command typed from habit keeps working, but nothing shows it.
+They stay for configuration and settings only: logins, API keys, models, browser, project,
+details, debug. Testing, bugs and results are said in words, and settings can be too ("add a
+Groq key"). Passwords and keys are typed at a hidden prompt. An old /command typed from habit keeps working, but nothing shows it.
 
 ## Build order
 
 1. Grey text and spelling, tested with real misspellings from Parth's logs.
-2. Remove the /commands from the screen, the help and the "/" menu.
+2. Cut the "/" menu down to settings, and take the /commands off the screen and the help.
 3. Later, only if wanted: a model guesses when the PC's own list has nothing. It costs tokens
    and takes about a second, so it is not in the first version.
 

@@ -13,6 +13,7 @@ from collections.abc import Iterable
 from sentinel.reporting.bugs import bug_code, bug_number
 
 _ID = r"(?:(?:fd|task)_[0-9a-f]{6,}|bug[\s#-]*\d+)"
+_PROVIDER = r"(?P<provider>nvidia|nim|groq|open\s?router)"
 _BUGS = r"(?:bugs|findings|defects|issues)"
 _ALL = (
     rf"(?:them(?:\s+all)?|(?:all\s+)?(?:of\s+)?(?:the\s+|these\s+|those\s+|my\s+)?(?:open\s+)?"
@@ -145,9 +146,35 @@ _ROUTES: list[tuple[re.Pattern[str], str]] = [
         ),
         "/models",
     ),
+    (
+        _one(rf"(?:remove|delete|forget)\s+(?:the\s+|my\s+)?{_PROVIDER}\s+(?:api\s+)?key"),
+        "/keys remove {provider}",
+    ),
+    (
+        _one(
+            r"(?:add|save|set(?:\s+up)?|setup|change|update|enter|replace)\s+"
+            rf"(?:(?:the|my|a|an|new|another)\s+)*{_PROVIDER}\s+(?:api\s+)?keys?"
+        ),
+        "/keys {provider}",
+    ),
+    (
+        _one(
+            r"(?:add|save|set(?:\s+up)?|setup|change|update|enter)\s+"
+            r"(?:(?:the|my|a|an|new|another)\s+)*api\s+keys?"
+        ),
+        "/keys add",
+    ),
+    (
+        _one(
+            r"(?:which|what|show|list)(?:\s+me)?\s+(?:the\s+|my\s+)?(?:api\s+)?keys"
+            r"(?:\s+(?:are\s+(?:set\s+up|saved|there)|do\s+(?:i|you)\s+have))?\??"
+        ),
+        "/keys",
+    ),
     (_one(r"(?:turn\s+on|start)\s+(?:the\s+)?(?:detailed|debug)\s+logs?(?:ging)?"), "/debug on"),
     (_one(r"(?:turn\s+off|stop)\s+(?:the\s+)?(?:detailed|debug)\s+logs?(?:ging)?"), "/debug off"),
-    (_one(r"(?:show|open)\s+(?:me\s+)?(?:the\s+|your\s+)?logs?(?:\s+folder)?"), "/logs"),
+    (_one(r"open\s+(?:the\s+|your\s+)?logs?\s+folder"), "/logs open"),
+    (_one(r"(?:show|open)\s+(?:me\s+)?(?:the\s+|your\s+)?logs?"), "/logs"),
     (_one(r"(?:show|turn\s+on)\s+(?:the\s+)?technical\s+(?:details|view)"), "/details on"),
     (_one(r"(?:hide|turn\s+off)\s+(?:the\s+)?technical\s+(?:details|view)"), "/details off"),
     (

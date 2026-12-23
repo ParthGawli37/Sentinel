@@ -18,10 +18,16 @@ from typing import Annotated
 import typer
 from prompt_toolkit import PromptSession
 from prompt_toolkit import prompt as pt_prompt
+from prompt_toolkit.application.current import get_app
+from prompt_toolkit.auto_suggest import AutoSuggest, Suggestion
+from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion
 from prompt_toolkit.document import Document
+from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import HTML
 from prompt_toolkit.history import InMemoryHistory
+from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
+from prompt_toolkit.styles import Style
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.markup import escape as escape_markup
@@ -38,6 +44,7 @@ from sentinel.interfaces.cli.ports import (
     ConsoleApprovalPort,
     ConsoleProgressSink,
 )
+from sentinel.llm.providers import get_provider
 from sentinel.policy import EnvClass, Permission
 from sentinel.reporting import Verification
 from sentinel.runtime.cancellation import CancellationToken
@@ -51,7 +58,6 @@ from sentinel.services import (
 )
 from sentinel.services.auto import summary as auto_summary
 from sentinel.services.chat import (
-    SKILLS,
     ChatOption,
     ChatReply,
     Turn,
@@ -60,8 +66,10 @@ from sentinel.services.chat import (
     parse_inline_login,
     split_pick,
 )
+from sentinel.services.providers import hide_keys, provider_name, typed_keys
 from sentinel.services.qa import QaRunResult
 from sentinel.services.resume import Unfinished
+from sentinel.services.typeahead import TypeAhead
 from sentinel.services.typed_login import mask_typed_password
 
 log = logging.getLogger("sentinel.cli")
@@ -171,7 +179,7 @@ def _background[T](work: Callable[[CancellationToken], T]) -> T:
             outcome.append(
                 SentinelError(
                     f"Something went wrong inside Sentinel ({type(exc).__name__}). "
-                    "The details are in the log: type /logs to see them."
+                    'The details are in the log: say "show me the logs".'
                 )
             )
 
@@ -1229,59 +1237,140 @@ EYE = "▄▄▄▄"
 GUIDE = (
     "[bold]Paste a site URL[/] or just tell me in your own words what to do. "
     "A [cyan]number[/] picks a suggestion ([yellow]★[/] = my pick).\n"
+    "[dim]Grey text[/] is my guess at what you mean: [cyan]Tab[/] takes it, Enter sends only "
+    "what you typed. A slash shows the settings.\n"
     'Not sure? Ask "what can you do?" · Nothing runs until you say yes · '
     'Esc stops a run · "bye" leaves.'
 )
 
 
-class SkillCompleter(Completer):
-    """Type ``/`` to see every skill, ``/a`` to see the ones starting with a."""
+class LineHelper(Completer, AutoSuggest):
+    """What helps while typing (ADR-046): grey text for the rest of the line, a corrected
+    line under it, the settings after a slash, and a few ideas on an empty line (down)."""
 
     def __init__(self) -> None:
-        self._hints = command_hints()
+        self.ahead = TypeAhead([], [])
+        self._settings = command_hints()
+        self._last = ("", "")
+
+    def fixed(self, text: str) -> str:
+        if self._last[0] != text:  # the screen asks several times for one key
+            self._last = (text, self.ahead.fixed(text))
+        return self._last[1]
+
+    def get_suggestion(self, buffer: Buffer, document: Document) -> Suggestion | None:
+        rest = "" if document.text_after_cursor else self.ahead.rest(document.text)
+        return Suggestion(rest) if rest else None
 
     def get_completions(
         self, document: Document, complete_event: CompleteEvent
     ) -> Iterator[Completion]:
         text = document.text_before_cursor.lstrip()
+        if not text:
+            for line in self.ahead.starters:
+                yield Completion(line)
         if not text.startswith("/") or " " in text:
             return
-        for usage, what in self._hints:
+        for usage, what in self._settings:
             word, _, args = usage.partition(" ")
-            if not word.startswith(text.lower()):
-                continue
-            literal = bool(args) and args.isalpha() and args.islower()  # "/auto resume"
-            yield Completion(
-                usage if literal else word + (" " if args else ""),
-                start_position=-len(text),
-                display=usage,
-                display_meta=what,
-            )
+            if word.startswith(text.lower()):
+                yield Completion(
+                    word + (" " if args else ""),
+                    start_position=-len(text),
+                    display=usage,
+                    display_meta=what,
+                )
+
+    def under(self) -> HTML | None:
+        """The line under the one being typed."""
+        better = self.fixed(get_app().current_buffer.text)
+        if not better:
+            return None
+        return HTML("  Did you mean: <b>{}</b>   Tab = use it").format(better)
+
+    def keys(self) -> KeyBindings:
+        keys = KeyBindings()
+
+        @keys.add("tab")
+        def _take(event: KeyPressEvent) -> None:  # pyright: ignore[reportUnusedFunction]
+            buffer = event.current_buffer
+            if buffer.complete_state:
+                buffer.complete_next()
+            elif better := self.fixed(buffer.text):
+                buffer.document = Document(better, len(better))
+            elif buffer.document.is_cursor_at_the_end and (
+                rest := self.ahead.rest(buffer.text)
+            ):  # asked anew: the drawn guess can be one key behind
+                buffer.insert_text(rest)
+
+        @keys.add("down", filter=Condition(_empty_line))
+        def _ideas(event: KeyPressEvent) -> None:  # pyright: ignore[reportUnusedFunction]
+            event.current_buffer.start_completion(select_first=False)
+
+        return keys
 
 
-def _read_line(prompt: str, session: PromptSession[str] | None) -> str:
-    """One line from the person: with skill suggestions in a real terminal, plain
-    input otherwise (pipes, tests)."""
-    ahead = "".join(TYPED_AHEAD)  # typed while a run worked: carry it on (ADR-040)
+def _empty_line() -> bool:
+    buffer = get_app().current_buffer
+    return not buffer.text and buffer.complete_state is None
+
+
+def _typing_a_setting() -> bool:
+    return get_app().current_buffer.text.lstrip().startswith("/")
+
+
+class LineReader:
+    """The typing line of a real terminal."""
+
+    def __init__(self) -> None:
+        self.help = LineHelper()
+        self.session: PromptSession[str] = PromptSession(
+            completer=self.help,
+            complete_while_typing=Condition(_typing_a_setting),
+            auto_suggest=self.help,
+            bottom_toolbar=self.help.under,
+            key_bindings=self.help.keys(),
+            style=Style.from_dict(
+                {"auto-suggestion": "ansibrightblack", "bottom-toolbar": "noreverse ansiyellow"}
+            ),
+            reserve_space_for_menu=8,
+        )
+
+
+def _read_line(prompt: str, reader: LineReader | None, ahead: TypeAhead | None = None) -> str:
+    """One line from the person: with guesses in a real terminal, plain input otherwise
+    (pipes, tests, terminals that cannot draw them)."""
+    started = "".join(TYPED_AHEAD)  # typed while a run worked: carry it on (ADR-040)
     TYPED_AHEAD.clear()
-    if session is None:
-        return ahead + console.input(f"[bold cyan]{prompt}>[/] {escape_markup(ahead)}")
-    return session.prompt(HTML(f"<ansicyan><b>{escape(prompt)}&gt;</b></ansicyan> "), default=ahead)
+    if reader is not None:
+        reader.help.ahead = ahead or TypeAhead([], [])
+        return reader.session.prompt(
+            HTML(f"<ansicyan><b>{escape(prompt)}&gt;</b></ansicyan> "), default=started
+        )
+    text = started + console.input(f"[bold cyan]{prompt}>[/] {escape_markup(started)}")
+    better = ahead.fixed(text) if ahead is not None and sys.stdin.isatty() else ""
+    if better:
+        console.print(f"Did you mean: [bold]{escape_markup(better)}[/]")
+        if console.input("[dim]Enter = yes, n = send it as typed:[/] ").strip().lower() != "n":
+            return better
+    return text
 
 
 def _masked(text: str) -> str:
+    text = hide_keys(text)
     hidden = mask_inline_login(text)
     return hidden if hidden != text else mask_typed_password(text)
 
 
-def _hide_typed_password(text: str, prompt: str, session: PromptSession[str] | None) -> None:
+def _hide_typed_password(text: str, prompt: str, reader: LineReader | None) -> None:
     """A login typed in one line: redraw that line with the password as *, and take it
     out of the up-arrow history, so it is not on screen or recalled later."""
     if sys.stdout.isatty():
         sys.stdout.write("\x1b[1A\x1b[2K")
         sys.stdout.flush()
         console.print(f"[bold cyan]{prompt}>[/] {escape_markup(_masked(text))}")
-    if session is not None:
+    if reader is not None:
+        session = reader.session
         kept = InMemoryHistory()
         for line in session.history.get_strings():
             if line.strip() != text:
@@ -1289,32 +1378,13 @@ def _hide_typed_password(text: str, prompt: str, session: PromptSession[str] | N
         session.history = kept
 
 
-def _prompt_session() -> PromptSession[str] | None:
+def _line_reader() -> LineReader | None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return None
     try:
-        return PromptSession(
-            completer=SkillCompleter(), complete_while_typing=True, reserve_space_for_menu=8
-        )
+        return LineReader()
     except Exception:  # an odd terminal: fall back to plain input
         return None
-
-
-def _skills_panel() -> Panel:
-    """The /commands ("skills") grouped by job, two groups side by side."""
-    grid = Table.grid(padding=(0, 3))
-    grid.add_column()
-    grid.add_column()
-    blocks: list[str] = []
-    for n, (title, rows) in enumerate(SKILLS):
-        same_column = SKILLS[n % 2 :: 2]  # line up the descriptions in each column
-        width = max(len(c) for _, group in same_column for c, _ in group)
-        body = "\n".join(f"[cyan]{c.ljust(width)}[/]  {what}" for c, what in rows)
-        blocks.append(f"[bold green]{title}[/]\n{body}")
-    for i in range(0, len(blocks), 2):
-        grid.add_row(*blocks[i : i + 2], *([""] if i + 1 >= len(blocks) else []))
-    return Panel(grid, title="Setup and quick actions (for everything else, just say it)",
-                 expand=False, border_style="green")  # fmt: skip
 
 
 def _logo() -> None:
@@ -1353,7 +1423,7 @@ def _print_log(view: LogView) -> None:
         console.print(text, soft_wrap=True)  # one log line stays one line
     console.print(
         f"[dim]{view.path}  ·  debug lines {'on' if view.debug else 'off'}"
-        "  ·  /logs open opens the folder[/]"
+        '  ·  say "open the logs folder" to see the files[/]'
     )
 
 
@@ -1449,7 +1519,6 @@ def _home_screen(services: Services) -> None:
         f'  browser {browser}  ·  say "show me the browser" or "run in the background"'
     )
     console.print(Panel(GUIDE, expand=False, border_style="green"))
-    console.print(_skills_panel())
     if sys.stdin.isatty():  # a person at the keyboard: rank new models while they type
         todo = services.providers.test_in_background()
         if todo:
@@ -1489,37 +1558,75 @@ def _setup(services: Services) -> Services:
             if not home.keys:
                 console.print("  Add a key first: [bold]sentinel keys set nim[/], then restart.")
                 continue
-            provider = home.keys[0]
-            hint = "nemotron" if provider == "nim" else ""
-            search = typer.prompt(
-                f"  Search {provider} models (part of a name; empty = all)", default=hint
-            )
-            try:
-                models = services.chat.find_models(provider, search)
-            except SentinelError as exc:
-                console.print(f"  [red]{exc}[/]  Set models later with `sentinel models use`.")
+            if not _choose_models(services, home.keys[0]):
                 continue
-            if not models:
-                console.print("  No models match. Set them later with `sentinel models use`.")
-                continue
-            for i, m in enumerate(models, 1):
-                console.print(f"   {i:>2}) {m}")
-            console.print("  Pick a model that supports tool calling (see its model card).")
-            actor = models[_pick(len(models), "  Model for actions (number)") - 1]
-            planner = models[
-                _pick(
-                    len(models),
-                    "  Model for planning (number)",
-                    default=models.index(actor) + 1,
-                )
-                - 1
-            ]
-            services.chat.set_models(provider, actor, planner)
-            console.print(
-                f"  Using {provider}:{actor} (actions) and {provider}:{planner} (planning)."
-            )
             changed = True
     return _services() if changed else services
+
+
+def _choose_models(services: Services, provider: str) -> bool:
+    """Ask which of a provider's models to use. False when nothing was set."""
+    hint = "nemotron" if provider == "nim" else ""
+    search = typer.prompt(f"  Search {provider} models (part of a name; empty = all)", default=hint)
+    try:
+        models = services.chat.find_models(provider, search)
+    except SentinelError as exc:
+        console.print(f"  [red]{exc}[/]  Set models later with `sentinel models use`.")
+        return False
+    if not models:
+        console.print("  No models match. Set them later with `sentinel models use`.")
+        return False
+    for i, m in enumerate(models, 1):
+        console.print(f"   {i:>2}) {m}")
+    console.print("  Pick a model that supports tool calling (see its model card).")
+    actor = models[_pick(len(models), "  Model for actions (number)") - 1]
+    same = models.index(actor) + 1
+    planner = models[_pick(len(models), "  Model for planning (number)", default=same) - 1]
+    services.chat.set_models(provider, actor, planner)
+    console.print(f"  Using {provider}:{actor} (actions) and {provider}:{planner} (planning).")
+    return True
+
+
+def _keys(services: Services, said: str) -> None:
+    """/keys: show, add, change or remove an API key, typed hidden (ADR-046)."""
+    words = said.lower().split()
+    try:
+        if words[:1] == ["remove"]:
+            name = provider_name(" ".join(words[1:]))
+            gone = services.chat.remove_key(name)
+            console.print("Key removed." if gone else f"No saved key for {name}.")
+            return
+        if not words or words == ["add"]:
+            console.print(services.chat.keys_text(), highlight=False)
+            choice = _ask_line(
+                "Which one? 1 NVIDIA, 2 Groq, 3 OpenRouter (Enter = none)", optional=True
+            ).strip()
+            name = {"1": "nim", "2": "groq", "3": "openrouter"}.get(choice, provider_name(choice))
+            if not name:
+                return
+        else:
+            name = provider_name(" ".join(w for w in words if w != "add"))
+        get_provider(name)  # a wrong name is said before the key is asked for
+        value = _ask_line(f"Paste the {name} API key (shown as *)", secret=True, optional=True)
+        if not value.strip():
+            console.print("Nothing changed.")
+            return
+        services.chat.save_key(name, value)
+    except (typer.Abort, EOFError, KeyboardInterrupt):
+        console.print("\nNothing changed.")
+        return
+    except SentinelError as exc:
+        console.print(f"[red]{exc}[/]")
+        return
+    console.print("[green]Key saved[/] in the OS keyring.")
+    try:
+        count = len(services.providers.list_models(name))
+    except SentinelError as exc:
+        console.print(f"[yellow]But {name} did not accept it or could not be reached:[/] {exc}")
+        return
+    console.print(f"{name} answered: {count} models to choose from.")
+    if not services.chat.home().routes.get("actor"):
+        _choose_models(services, name)
 
 
 def _pick(count: int, question: str, default: int = 1) -> int:
@@ -1657,13 +1764,13 @@ def _chat_loop(
     approvals = ConsoleApprovalPort(console)
     sink = ConsoleProgressSink(console)
     options = _show_reply(services.chat.welcome(session))
-    typing = _prompt_session()
+    typing = _line_reader()
     try:
         while True:
             where = f" ({session.project})" if session.project else ""
             try:
                 console.print()
-                text = _read_line(f"you{where}", typing).strip()
+                text = _read_line(f"you{where}", typing, services.chat.type_ahead(session)).strip()
                 if _masked(text) != text:
                     _hide_typed_password(text, f"you{where}", typing)
             except (EOFError, KeyboardInterrupt):
@@ -1694,6 +1801,9 @@ def _chat_loop(
                         forget=verb.lower() == "/logout",
                         role=role.strip().strip("\"'"),
                     )
+                    continue
+                if verb.lower() == "/keys" and not typed_keys(command):
+                    _keys(services, role)
                     continue
                 if _logs_command(services, command):
                     continue

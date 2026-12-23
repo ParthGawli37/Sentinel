@@ -802,20 +802,19 @@ def test_auto_learns_designs_runs_and_saves_with_one_yes(shop: Path) -> None:
     assert usage.kind == "error" and "Usage: /auto" in usage.text
 
 
-def test_every_skill_on_the_start_screen_is_a_real_command() -> None:
+def test_every_setting_is_a_real_command() -> None:
     import inspect
 
     from sentinel.interfaces.cli import app as cli
     from sentinel.services import chat as chat_module
-    from sentinel.services.chat import HELP, SKILLS
+    from sentinel.services.chat import HELP, SETTINGS
 
     handled = inspect.getsource(chat_module) + inspect.getsource(cli)
-    for _, rows in SKILLS:
-        for command, _what in rows:
-            name = command.split()[0]
-            assert f"  {name}" in HELP, name  # documented in /help too
-            word = name[1:]
-            assert any(f in handled for f in (f'case "{word}"', f'"{word}"', f'"{name}"')), name
+    for command, _what in SETTINGS:
+        name = command.split()[0]
+        assert f"  {name}" in HELP, name  # documented in /help too
+        word = name[1:]
+        assert any(f in handled for f in (f'case "{word}"', f'"{word}"', f'"{name}"')), name
 
 
 def test_login_questions_demo_urls_and_requests_kept_across_the_site_question(

@@ -64,6 +64,29 @@ class ProviderStatus(BaseModel):
     key_source: str = ""  # "keyring", "environment", "not needed" or ""
 
 
+# Keys start with their provider's own mark, so one pasted in the chat is recognised.
+_KEY_MARKS = {"nim": "nvapi-", "groq": "gsk_", "openrouter": "sk-or-"}
+_KEY = re.compile(r"(?<![\w-])(?:nvapi-|gsk_|sk-or-)[\w-]{8,}")
+KEY_HIDDEN = "[hidden API key]"
+_NAMES = {"nvidia": "nim", "openrouter": "openrouter", "open router": "openrouter"}
+
+
+def typed_keys(text: str) -> list[tuple[str, str]]:
+    """The API keys written in a message, each with its provider."""
+    found = [m.group() for m in _KEY.finditer(text)]
+    return [(p, k) for k in found for p, mark in _KEY_MARKS.items() if k.startswith(mark)]
+
+
+def hide_keys(text: str) -> str:
+    return _KEY.sub(KEY_HIDDEN, text)
+
+
+def provider_name(said: str) -> str:
+    """ "NVIDIA" and "open router" as Sentinel's own provider names."""
+    low = " ".join(said.lower().split())
+    return _NAMES.get(low, low)
+
+
 ClientFactory = Callable[[ModelRoute, bool], LLMClient]
 
 # A route with backups after it gives up quickly, so a dead primary does not hang the

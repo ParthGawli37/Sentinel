@@ -339,6 +339,30 @@ def test_setup_saves_key_and_models(home: Path, monkeypatch: pytest.MonkeyPatch)
     }
 
 
+def test_a_key_is_added_and_removed_in_the_chat(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keys = MemoryKeyStore({"nim": "nvapi-first-key-0001"})
+    services = build_services(home, {}, keys=keys)
+    services.providers.set_routes("actor", ["nim:a"])
+    services.providers.set_routes("planner", ["nim:a"])
+    monkeypatch.setattr(cli, "_services", lambda headless=True: services)
+    monkeypatch.setattr(services.providers, "list_models", lambda _p: ["m1", "m2"])
+    typed = [
+        "add a groq key", "gsk_abcdefgh12345678",
+        "/keys", "3", "",  # looked, then nothing typed
+        "/keys nosuch",
+        "remove the nvidia key",
+        "bye",
+    ]  # fmt: skip
+    out = runner.invoke(cli.app, [], input="\n".join(typed) + "\n")
+    assert out.exit_code == 0, out.output
+    assert "groq answered: 2 models" in out.output and "Nothing changed." in out.output
+    assert "Unknown provider" in out.output and "Key removed." in out.output
+    assert keys.values == {"groq": "gsk_abcdefgh12345678"}
+    assert "gsk_abcdefgh12345678" not in out.output
+
+
 def test_logo_face_beside_the_word_or_above_it(monkeypatch: pytest.MonkeyPatch) -> None:
     from rich.console import Console
 
@@ -361,40 +385,48 @@ def test_several_picks_in_one_line() -> None:
     assert picks("run 2", 3) == []
 
 
-def test_start_screen_lists_the_skills() -> None:
-    from rich.console import Console
-
-    out = Console(width=120, record=True, file=io.StringIO())
-    out.print(cli._skills_panel())  # type: ignore[attr-defined]
-    text = out.export_text()
-    assert "Setup and quick actions" in text
-    for command in ("/login", "/models", "/browser show|hide", "/status", "/help"):
-        assert command in text
-    for task_command in ("/auto", "/qa", "/export", "/explore"):  # said in words now
-        assert task_command not in text
-
-
-def test_typing_a_slash_suggests_the_skills() -> None:
+def test_a_slash_lists_only_the_settings() -> None:
     from prompt_toolkit.completion import CompleteEvent
     from prompt_toolkit.document import Document
 
-    completer = cli.SkillCompleter()  # type: ignore[attr-defined]
+    from sentinel.services.typeahead import TypeAhead
 
-    def shown(text: str) -> list[tuple[str, str]]:
-        found = completer.get_completions(Document(text), CompleteEvent())
-        return [(c.text, c.display_text) for c in found]
+    helper = cli.LineHelper()
+    helper.ahead = TypeAhead(["verify them", "make the report"], [])
 
-    everything = shown("/")
-    assert len(everything) == 10 and ("/login ", "/login [ROLE]") in everything
-    assert ("/qa ", "/qa AREA") not in everything  # testing is said in words
-    assert shown("/lo") == [
-        ("/login ", "/login [ROLE]"),
-        ("/logout ", "/logout [ROLE]"),
-        ("/logs", "/logs"),
-    ]
-    assert [t for t, _ in shown("/ex")] == ["/exit"]
-    assert shown("/qa login") == [] and shown("hello") == []
-    assert cli._prompt_session() is None  # type: ignore[attr-defined]  # not a terminal in tests
+    def shown(text: str) -> list[str]:
+        return [c.text for c in helper.get_completions(Document(text), CompleteEvent())]
+
+    assert shown("/") == [
+        "/login ", "/logout ", "/keys ", "/models", "/browser ", "/open ", "/details ", "/debug ",
+    ]  # fmt: skip
+    assert shown("/lo") == ["/login ", "/logout "] and shown("/qa") == []  # testing is words
+    assert shown("") == ["verify them", "make the report"]  # ideas, with the down arrow
+    assert shown("hello") == []
+    assert cli._line_reader() is None  # type: ignore[attr-defined]  # not a terminal in tests
+
+
+@pytest.mark.parametrize(
+    ("keys", "sent"),
+    [
+        ("ver\t\r", "verify them"),  # Tab takes the grey text
+        ("ver\r", "ver"),  # Enter sends only what was typed
+        ("verfiy them\t\r", "verify them"),  # Tab takes the corrected line
+        ("verfiy them\r", "verfiy them"),
+        ("make the report\t\r", "make the report"),
+    ],
+)
+def test_tab_takes_the_guess_and_enter_never_does(keys: str, sent: str) -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from sentinel.services.typeahead import TypeAhead
+
+    ahead = TypeAhead(["verify them", "make the report"], [])
+    with create_pipe_input() as typed, create_app_session(input=typed, output=DummyOutput()):
+        typed.send_text(keys)
+        assert cli._read_line("you", cli.LineReader(), ahead) == sent  # type: ignore[attr-defined]
 
 
 def test_suite_commands(home: Path) -> None:
@@ -468,7 +500,7 @@ def test_a_run_that_breaks_does_not_close_the_chat(
     monkeypatch.setattr(real.chat, "turn", boom)
     out = runner.invoke(cli.app, ["chat", "-p", "demo"], input="/status\n/exit\n")
     assert "Something went wrong inside Sentinel (RuntimeError)" in out.output
-    assert "/logs" in out.output and "browser driver went away" not in out.output
+    assert "show me the logs" in out.output and "browser driver went away" not in out.output
     assert "You are still in the chat" in out.output and "Bye." in out.output
 
 

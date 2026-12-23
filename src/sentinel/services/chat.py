@@ -29,6 +29,7 @@ from sentinel.history.cases import CaseStatus, CaseStore, ChatMessage, Priority,
 from sentinel.history.store import HistoryStore, TaskStatus
 from sentinel.history.suites import Suite, SuiteStore
 from sentinel.llm.client import LLMClient
+from sentinel.llm.providers import get_provider
 from sentinel.llm.router import Router
 from sentinel.llm.types import Message
 from sentinel.policy.engine import EnvClass, Permission
@@ -55,12 +56,13 @@ from sentinel.services.investigate import (
     Verdict,
     describe,
 )
-from sentinel.services.providers import ProviderService
+from sentinel.services.providers import ProviderService, hide_keys, typed_keys
 from sentinel.services.qa import BugCheck, BugOutcome, ImportSummary, QaRunResult, QAService
 from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.research import ResearchService
 from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskResult, TaskService
+from sentinel.services.typeahead import JOBS, TypeAhead
 from sentinel.services.typed_login import HIDDEN, asks_for_more, find_password, find_user, hide
 from sentinel.services.words import plain_command
 from sentinel.workspace.knowledge import KnowledgeStore, NavItem, NavStatus, matches
@@ -315,7 +317,7 @@ SAID_COMMANDS = {
     "suite", "suites", "import", "runfile", "runcases", "runall", "browser", "explore",
     "workflows", "auto", "export", "findings", "cases", "status", "report", "summary",
     "approve", "guide", "login", "do", "show", "steps", "guideme", "open", "projects",
-    "demo", "verify", "reject", "recheck", "suggest", "models", "same", "severity", "fix",
+    "demo", "verify", "reject", "recheck", "suggest", "models", "same", "severity", "fix", "keys",
 }  # fmt: skip
 SAID_NEEDS_YES = {"runcases", "runall", "explore", "same"}
 
@@ -432,6 +434,30 @@ _BROWSER_TASK = re.compile(
 )
 
 
+# The jobs that make sense before a site is open.
+_ANYWHERE = {
+    "start the practice site", "what projects do I have", "show me the browser",
+    "which models are you using?", "add an API key", "which API keys are set up?",
+    "what can you control?", "show me the logs", "help", "bye",
+}  # fmt: skip
+
+
+def _spoken(option: ChatOption) -> str:
+    """An option as the words that ask for the same thing, or "" when there are none."""
+    verb, _, rest = option.command.partition(" ")
+    return {
+        "/recheck": "verify them" if rest == "all" else f"check {rest} again",
+        "/runcases": f"run {rest}",
+        "/runall": "run all the cases",
+        "/investigate": f"check the site as {rest}" if rest else "check whether the site works",
+        "/qa": f"write test cases for {rest}",
+        "/explore": f"explore {rest}" if rest else "learn the menu",
+        "/open": f"open {rest}",
+        "/findings": "what bugs did you find",
+        "/demo": "start the practice site",
+    }.get(verb, "")
+
+
 def browser_choice(text: str) -> str:
     """ "hide" or "show" for a plain request about the browser window, else ""."""
     if len(text.split()) > 9 or "/" in text or _BROWSER_TASK.search(text):
@@ -501,8 +527,8 @@ about this app, and say what neither tells you. Do not list the sources, I see t
 If the search failed, answer from what you know and say it may be out of date.)"""
 
 HELP_WORDS = """Just tell me in your own words. For example:
-  Start       paste a site URL, or drag an app file (.apk) in: I check on my own whether
-              it works. "open saucedemo", "start the practice site", "what projects do I have"
+  Start       paste a site URL, or drag an app file (.apk) in; then "check whether it
+              works". "open saucedemo", "start the practice site", "what projects do I have"
   Logins      "save a login for Tenant" (you type the password hidden, it goes to the
               keyring), "use the same login for Admin as Super Admin", "forget the tenant login"
   Do things   type the steps in order: "open the site, log in, pick Smoke Society, then
@@ -516,13 +542,13 @@ HELP_WORDS = """Just tell me in your own words. For example:
   Results     "what bugs did you find", "verify them", "check BUG-01 again",
               "BUG-01 is real", "BUG-02 is low", "BUG-03 is the same as BUG-01",
               "how did the last run go", "give me the Excel", "make the report"
+  Settings    "add a Groq key", "which API keys are set up?", "which models are you using?"
   Browser     "show me the browser", "run in the background"
 Pick a numbered option by typing its number: options are only suggestions, what you type
 comes first. Nothing runs until you say yes. Esc stops a run; "bye" leaves.
-For setup there are a few short commands: type a slash to see them."""
+Grey text is my guess at the rest of your line: Tab takes it. Type a slash for settings."""
 
-# Every /command, kept as a hidden shortcut for people who like them (ADR-037): typing
-# / lists them, but the screen and the help speak in words.
+# Every /command, kept as a hidden shortcut for people who like them (ADR-037).
 HELP = """Paste a site URL or drop an app file: I open it, and check it when you ask.
 Then ask anything, or say what to test.
 Pick a numbered option by typing its number.
@@ -566,6 +592,7 @@ Commands:
   /schedule MIN TEXT  run TEXT every MIN minutes (needs `sentinel watch`)
   /suggest            ask Sentinel what to test next
   /models             model routes
+  /keys [PROVIDER]    add or change an API key: nvidia, groq or openrouter
   /browser show|hide  watch runs live in a browser window, or keep it hidden
   /logs [open]        Sentinel's own log (sentinel.log), or open its folder
   /debug on|off       also write DEBUG lines to the log
@@ -573,31 +600,25 @@ Commands:
   /help               what you can say (/help all: every command)
   /exit               leave"""
 
-# The few /commands kept on screen: setup and quick actions only (Parth, 22 Dec). Every
-# other job is asked for in plain words; its /command still works, hidden (ADR-037).
-SKILLS: list[tuple[str, list[tuple[str, str]]]] = [
-    ("Setup", [
-        ("/login [ROLE]", "save a test login (password hidden)"),
-        ("/logout [ROLE]", "forget a saved login"),
-        ("/models", "which models I think with"),
-        ("/browser show|hide", "watch the browser live, or not"),
-        ("/open NAME", "switch project"),
-    ]),
-    ("Quick actions", [
-        ("/status", "recent runs"),
-        ("/logs", "my own log"),
-        ("/debug on|off", "detailed log lines"),
-        ("/help", "what you can say"),
-        ("/exit", "leave (Esc stops a run)"),
-    ]),
-]  # fmt: skip
+# The only /commands on show: configuration and settings (Parth, 23 Dec). Testing, bugs
+# and everything else are plain words; the old /commands still work, but nothing lists them.
+SETTINGS: list[tuple[str, str]] = [
+    ("/login [ROLE]", "save a test login (password hidden)"),
+    ("/logout [ROLE]", "forget a saved login"),
+    ("/keys [PROVIDER]", "add or change an API key (typed hidden)"),
+    ("/models", "which models I think with"),
+    ("/browser show|hide", "watch the browser live, or not"),
+    ("/open NAME", "switch project"),
+    ("/details on|off", "also show the technical side of each step"),
+    ("/debug on|off", "write more detail to my log"),
+]
 
 _HELP_LINE = re.compile(r"^  (/\S.*?)\s{2,}(\S.*)$")
 
 
 def command_hints() -> list[tuple[str, str]]:
-    """The /commands shown while typing /: the setup and quick-action ones only."""
-    return [row for _, rows in SKILLS for row in rows]
+    """The /commands shown while typing /: configuration and settings only."""
+    return list(SETTINGS)
 
 
 def all_command_hints() -> list[tuple[str, str]]:
@@ -1159,6 +1180,23 @@ class ChatService:
         self._providers.set_routes("actor", [f"{provider}:{actor}"])
         self._providers.set_routes("planner", [f"{provider}:{planner}"])
 
+    def keys_text(self) -> str:
+        """Which providers have a key. Never the key itself."""
+        if self._providers is None:
+            return "Key settings are not available here."
+        where = {"keyring": "saved", "environment": "set in Windows"}
+        rows = [
+            f"- {p.label}: {where.get(p.key_source, 'no key yet')}"
+            for p in self._providers.status()
+            if p.key_env
+        ]
+        return "\n".join(["API keys:", *rows, 'Say "add a Groq key" to add or change one.'])
+
+    def remove_key(self, provider: str) -> bool:
+        if self._providers is None:
+            raise ConfigError("Key settings are not available here.")
+        return self._providers.remove_key(provider)
+
     def save_key(self, provider: str, value: str) -> None:
         if self._providers is None:
             raise ConfigError("Key settings are not available here.")
@@ -1652,6 +1690,53 @@ class ChatService:
             kind="command", text="Paste a site URL to test, or pick one:", options=options
         )
 
+    def type_ahead(self, session: ChatSession) -> TypeAhead:
+        """What the person may be about to type, from this project's own records
+        (ADR-046). Local and quick: made anew for every line."""
+        projects = [f"open {p.name}" for p in self.projects() if p.name != session.project]
+        picks = [_spoken(o) for o in self.welcome(session).options]
+        if not session.project:
+            jobs = [j for j in JOBS if j in _ANYWHERE]
+            return TypeAhead([*projects, *jobs], [], starters=[p for p in picks if p] or projects)
+        roles = self.roles(session.project)
+
+        def build(p: Project) -> TypeAhead:
+            store, cases = KnowledgeStore(p.db), CaseStore(p.db)
+            pages = [n.label for n in store.navigation()] + [w.module for w in store.workflows()]
+            pages = [x for x in dict.fromkeys(" ".join(x.split()) for x in pages) if len(x) < 40]
+            bugs = [b for b in FindingStore(p.db).bugs() if b.status is not Verification.REJECTED]
+            tests = cases.list()
+            suites = [s.name for s in SuiteStore(p.db).list()]
+            names = [*roles, *pages, *suites]
+            phrases = [
+                *(p for p in picks if p),
+                *(f"check {b.code} again" for b in bugs),
+                *(f"{b.code} is {end}" for b in bugs for end in ("real", "not a bug", "low")),
+                *(f"check the site as {r}" for r in roles),
+                *(f"open the {x} page" for x in pages),
+                *(f"write test cases for {x}" for x in pages),
+                *(f"explore {x}" for x in pages),
+                *(f"how do I use {x}?" for x in pages),
+                *(f"run {c.id}" for c in tests),
+                *(f"run the {s} suite" for s in suites),
+                "check whether the site works",
+                *JOBS,
+                *(f"save a login for {r}" for r in roles),
+                *projects,
+            ]
+            known = [*(b.title for b in bugs), *(c.title for c in tests), *(c.area for c in tests)]
+            ahead = TypeAhead(phrases, names, known)
+            said = [
+                m.text for m in reversed(cases.messages(session.id, 60))
+                if m.role == "user" and 8 < len(m.text) <= 120 and "\n" not in m.text
+                and not m.text.startswith(("/", "(")) and HIDDEN not in m.text
+                and not find_user(m.text) and not ahead.fixed(m.text)
+            ]  # fmt: skip
+            # Well-worn requests come before what was typed once.
+            return TypeAhead([*phrases, *said], names, known, [p for p in picks if p] or JOBS[:6])
+
+        return self._with(session.project, build)
+
     # -- one turn ------------------------------------------------------------------
     def turn(
         self,
@@ -1667,6 +1752,15 @@ class ChatService:
         """One message. ``picked``: the options it was typed with ("1, but as Tenant")."""
         session.streamed = ""
         text = text.strip()
+        if keys := typed_keys(text):  # saved and hidden before anything else sees it
+            for provider, key in keys:
+                self.save_key(provider, key)
+            text = hide_keys(text)
+            self._save(session, "user", text)
+            names = " and ".join(get_provider(p).label for p, _ in keys)
+            return self._said(
+                session, ChatReply(kind="command", text=f"Saved the API key for {names}.")
+            )
         if not text:
             return ChatReply(
                 kind="command", text='Type a question or a request, or ask "what can you do?".'
@@ -3129,8 +3223,8 @@ class ChatService:
                 if arg.lower() in ("all", "everything"):
                     return done(HELP)
                 if arg.lower() in ("commands", "/"):
-                    rows = "\n".join(f"  {c:<20}{w}" for _, r in SKILLS for c, w in r)
-                    return done("Setup and quick actions (everything else: just say it):\n"
+                    rows = "\n".join(f"  {c:<20}{w}" for c, w in SETTINGS)
+                    return done("Settings (everything else: just say it):\n"
                                 + rows)  # fmt: skip
                 return done(HELP_WORDS, [] if session.project else self.welcome(session).options)
             case "projects":
@@ -3181,6 +3275,8 @@ class ChatService:
                     return done("Forgotten. Nothing is agreed any more.")
                 agreed = "\n".join(f"- {a}" for a in settings.agreements)
                 return done(agreed or 'Nothing yet. Say "from now on ..." and I keep to it.')
+            case "keys":  # the terminal asks for a key itself, hidden (ADR-046)
+                return done(self.keys_text())
             case "models":
                 routes = self._routes()
                 body = "\n".join(f"{r}: {' -> '.join(c) or '(not set)'}" for r, c in routes.items())

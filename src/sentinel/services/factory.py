@@ -179,7 +179,11 @@ def build_services(
         planner=planner,
         tools=tools,
         secrets=providers.secrets(),
-        project_secrets=lambda name: logins.passwords(name, _roles(home, name)),
+        # Asked for each run, so a key added in the chat is hidden too.
+        project_secrets=lambda name: [
+            *providers.secrets(),
+            *logins.passwords(name, _roles(home, name)),
+        ],
         reporter=lambda project, task: Path(reports.build(project, task).html),
     )
     findings = FindingsService(home)
