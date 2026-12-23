@@ -452,10 +452,12 @@ class AndroidEmulator:
         self._owner.unlink(missing_ok=True)
         if open_now is None:
             return False
-        serial, _api = open_now
+        serial, api = open_now
         self._adb_run("-s", serial, "emu", "kill")
+        # It leaves ADB before its process ends; a start before that would be refused.
+        lock = self._avds / f"sentinel-{api}.avd" / "hardware-qemu.ini.lock"
         for _ in range(60):
-            if serial not in self._adb_run("devices")[1]:
+            if serial not in self._adb_run("devices")[1] and not lock.exists():
                 break
             self._wait(0.5)
         return True

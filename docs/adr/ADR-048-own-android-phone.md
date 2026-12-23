@@ -36,6 +36,8 @@ BlueStacks is made for games and has no supported way to run hidden that we know
 - About 2 GB to download and 5 GB on disk at first, plus the phone's own data.
 - Camera, fingerprint, calls and real push behaviour still need a real phone, and an app may
   refuse to run on an emulator.
-- Setting up, starting, closing and starting again were run for real on Linux without hardware
-  acceleration. The Windows parts (PC checks, the Windows feature, the window) are tested with
+- Checked for real on Linux without hardware acceleration: download, unpack, first start, the
+  state saved on closing, and a second start. There the emulator refused its own saved state and
+  started in full instead, so the quick start is not proven yet.
+- The Windows parts (PC checks, the Windows feature, the window, the quick start) are tested with
   fakes only; the first run on Parth's PC is the check.

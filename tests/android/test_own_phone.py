@@ -341,6 +341,22 @@ def test_a_run_starts_the_phone_and_installs_a_changed_app(tmp_path: Path) -> No
         hidden.pick(adb)
 
 
+def test_closing_waits_until_the_emulator_let_go_of_its_files(tmp_path: Path) -> None:
+    kit = Kit(tmp_path)
+    kit.devices.ready(Yes())
+    lock = kit.emulator.root / "avd" / "sentinel-34.avd" / "hardware-qemu.ini.lock"
+    lock.write_text("1")
+    waits: list[float] = []
+
+    def wait(seconds: float) -> None:
+        waits.append(seconds)
+        if len(waits) == 3:
+            lock.unlink()
+
+    kit.emulator._wait = wait  # pyright: ignore[reportPrivateUsage]
+    assert kit.emulator.stop() and len(waits) == 3
+
+
 def test_an_app_for_32_bit_arm_gets_android_11(tmp_path: Path) -> None:
     assert image_for([]) == image_for(["arm64-v8a", "armeabi-v7a"]) == MODERN
     assert image_for(["armeabi-v7a"]) == ARM32
