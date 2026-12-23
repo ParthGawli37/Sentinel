@@ -54,6 +54,8 @@ You are checking it on your own, look-only. Nobody gave you a test; find out.
    - mechanism defects: links that lead nowhere or to the wrong page, tabs, sort,
      filters, paging and dialogs that do nothing or throw an error. Try them: clicking
      them changes no data. Open a dialog, then close it with Cancel or Close.
+   Click by name only, for one of these checks, and say in `why` what should happen.
+   Never click something without a name, or just to see what it does.
 4. If a login form appears and `browser_login` is offered, log in and check the pages
    behind it too. If it is not offered, stop at the login page and say so.{role}
 5. Learn the site as you go, to guide people later: on each module's main page call
@@ -117,7 +119,9 @@ class LookOnlyApprovals:
             return ApprovalDecision.DENY
         if request.action == "browser_login":
             return ApprovalDecision.ALLOW
-        if request.plain == UNNAMED_TAP or re.fullmatch(r"Tap a\d+", request.plain):
+        if request.plain == UNNAMED_TAP or re.fullmatch(
+            r"Tap a\d+|Click an element|Click (\w+ )*\"e\d+\"", request.plain
+        ):
             return ApprovalDecision.DENY  # nobody can tell what it would do
         label = request.plain.partition(" ")[2]  # 'Click button "Save"' -> button "Save"
         return ApprovalDecision.DENY if _CHANGES.search(label) else ApprovalDecision.ALLOW

@@ -235,6 +235,8 @@ def test_look_only_answers() -> None:
     assert ask("browser_click", 'Click link "New employee"') is allow  # opens a form
     assert ask("browser_click", 'Click button "Save changes"') is deny
     assert ask("browser_click", 'Click button "Log out"') is deny
+    assert ask("browser_click", "Click an element") is deny  # nobody can say what it does
+    assert ask("browser_click", 'Click element "e7"') is deny
     assert ask("android_tap", 'Tap "Submit"') is deny
     assert ask("android_tap", 'Tap "Settings"') is allow
     assert ask("android_tap", "Tap an unnamed control") is deny
