@@ -93,6 +93,19 @@ _ROUTES: list[tuple[re.Pattern[str], str]] = [
         ),
         "/severity {id} {level}",
     ),
+    (
+        _one(
+            r"(?:what\s+(?:did\s+you\s+note|(?:have\s+you|you(?:'?ve|\s+have))\s+noted)"
+            r"(?:\s+(?:down|so\s+far))*|(?:show|list|read)(?:\s+me)?\s+(?:the|your|my|our)\s+notes|"
+            r"what\s+are\s+(?:the|your|my|our)\s+notes)\??"
+        ),
+        "/notes",
+    ),
+    (_one(r"(?:forget|remove|delete|drop)\s+note\s+#?(?P<note>\d+)"), "/notes forget {note}"),
+    (
+        _one(r"(?:forget|remove|delete|clear)\s+(?:all\s+(?:of\s+)?)?(?:the|your|my|our)\s+notes"),
+        "/notes forget all",
+    ),
     (_one(r"what\s+(?:did|have)\s+we\s+agreed?(?:\s+on)?\??"), "/agreed"),
     (
         _one(r"forget\s+(?:what\s+we\s+agreed(?:\s+on)?|our\s+agreements?)"),
@@ -248,6 +261,41 @@ _OPEN = re.compile(
     r"(?:\s+project)?[\s.!]*$",
     re.IGNORECASE,
 )
+
+
+# "write the test plan", also with the facts in the same breath ("... for Bills, Meera approves").
+_PLAN = re.compile(
+    r"^\W*(?:(?:ok(?:ay)?|now|then|please|pls|can\s+you|could\s+you|i\s+(?:want|need)(?:\s+you\s+to)?|"
+    r"let'?s|just)\W+)*(?:(?:write|make|create|prepare|generate|draft|build|do|give\s+me|update|"
+    r"redo|rewrite)\s+)?(?:(?:me|up|the|a|an|our|my|new|full|proper|professional)\s+)*"
+    r"test\s*-?\s*plan\b(?!\s+(?:page|module|menu|screen|button|tab|form|feature|field))",
+    re.IGNORECASE,
+)
+_PLAN_VERB = re.compile(
+    r"\b(?:write|make|create|prepare|generate|draft|build|give|update|redo|rewrite|want|need)\b",
+    re.IGNORECASE,
+)
+_PLAN_NOW = re.compile(
+    r"^\W*just\b|\bwithout\s+(?:asking|(?:any\s+)?questions)\b|\bno\s+questions\b", re.IGNORECASE
+)
+_WRITE_IT = re.compile(
+    r"^\W*(?:(?:ok(?:ay)?|please|no)\W+)*(?:just\s+write\s+(?:it|the\s+(?:test\s+)?plan))\W*"
+    r"(?:now|anyway)?\W*$",
+    re.IGNORECASE,
+)
+
+
+def plan_command(text: str) -> str:
+    """The /testplan a message asks for, or "" when it asks for something else."""
+    text = text.strip()
+    if _WRITE_IT.match(text):
+        return "/testplan now"
+    m = _PLAN.match(text)
+    if not m or not _PLAN_VERB.search(m.group(0)) or re.search(r"\bthen\b", text[m.end() :]):
+        return ""  # with more to do after it, the model reads the whole message
+    if text.endswith("?") and not re.match(r"^\W*(?:can|could)\s+you\b", text, re.IGNORECASE):
+        return ""
+    return "/testplan now" if _PLAN_NOW.search(text) else "/testplan"
 
 
 def plain_command(text: str, projects: Iterable[str] = ()) -> str:

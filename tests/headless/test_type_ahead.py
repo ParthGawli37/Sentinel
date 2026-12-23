@@ -12,7 +12,7 @@ from sentinel.ports import RecordingProgressSink
 from sentinel.reporting.findings import FindingStore, Severity
 from sentinel.services.chat import browser_choice
 from sentinel.services.typeahead import JOBS, TypeAhead
-from sentinel.services.words import plain_command
+from sentinel.services.words import plain_command, plan_command
 from sentinel.workspace.keys import MemoryKeyStore
 from sentinel.workspace.knowledge import KnowledgeStore, Workflow
 from sentinel.workspace.profiles import ProjectStore
@@ -87,7 +87,7 @@ def test_nothing_is_guessed_on_a_line_with_a_password() -> None:
 
 def test_every_job_offered_is_understood_without_the_model() -> None:
     for job in JOBS:
-        assert plain_command(job) or browser_choice(job) or "login" in job, job
+        assert plain_command(job) or plan_command(job) or browser_choice(job) or "login" in job, job
 
 
 def test_the_guesses_come_from_this_project(tmp_path: Path) -> None:

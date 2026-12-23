@@ -23,6 +23,8 @@ JOBS = (
     "how did the last run go",
     "make the report",
     "what workflows have you learned?",
+    "what have you noted?",
+    "write the test plan",
     "show me the browser",
     "hide the browser",
     "use the built-in phone",

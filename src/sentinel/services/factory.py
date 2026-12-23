@@ -23,6 +23,7 @@ from sentinel.services.auto import AutoService
 from sentinel.services.chat import ChatService
 from sentinel.services.demo import DemoService
 from sentinel.services.devices import DeviceService, connect_bluestacks
+from sentinel.services.documents import DocumentService
 from sentinel.services.guide import GuideService
 from sentinel.services.investigate import InvestigateService
 from sentinel.services.knowledge import KnowledgeService
@@ -64,6 +65,7 @@ class Services:
     qa: QAService
     auto: AutoService
     chat: ChatService
+    documents: DocumentService
     logs: LogService
     resume: ResumeService
     guide: GuideService
@@ -230,8 +232,10 @@ def build_services(
         ]
 
     research = ResearchService(home, search=providers.web_search, private=private)
+    documents = DocumentService(home, llm=planner, qa=qa, research=research)
     chat = ChatService(
         home,
+        documents=documents,
         research=research,
         llm=talk,
         tasks=tasks,
@@ -267,6 +271,7 @@ def build_services(
         qa=qa,
         auto=auto,
         chat=chat,
+        documents=documents,
         logs=logs,
         resume=ResumeService(home),
         guide=guide,

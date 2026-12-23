@@ -24,6 +24,7 @@ from pydantic import BaseModel
 
 from sentinel.history.cases import CaseRun, TestCase
 from sentinel.reporting.findings import Finding
+from sentinel.reporting.word_page import WordPage
 from sentinel.workspace.knowledge import Workflow
 
 EXCEL_TEMPLATE = "qa-workbook.xlsx"
@@ -36,6 +37,7 @@ _NEGATIVE = re.compile(
     r"mismatch|expired|locked|cannot|can't|boundary)",
     re.IGNORECASE,
 )
+TO_CONFIRM = "To be confirmed"  # what nobody said yet; shown in yellow in a Word document
 STATUS_LABELS = {"passed": "Pass", "failed": "Fail", "blocked": "Blocked", "error": "Blocked"}
 
 
@@ -472,6 +474,7 @@ def _replace_in_paragraph(paragraph: Any, data: QaDocData, row: dict[str, str] |
 
 def fill_word(template: Path, out: Path, data: QaDocData) -> Path:
     from docx import Document
+    from docx.enum.text import WD_COLOR_INDEX
 
     doc = Document(str(template))
     for table in doc.tables:
@@ -496,8 +499,21 @@ def fill_word(template: Path, out: Path, data: QaDocData) -> Path:
                     if "\n" in paragraph.text:
                         _split_lines(paragraph)
         anchor.getparent().remove(anchor)
+    for paragraph in list(doc.paragraphs):  # a bullet with row tokens repeats like a table row
+        prefix = _row_prefix([paragraph.text])
+        if not prefix:
+            continue
+        start: Any = paragraph._p  # pyright: ignore[reportPrivateUsage]
+        for item in data.tables.get(prefix, []):
+            line = copy.deepcopy(start)
+            start.addprevious(line)
+            _replace_in_paragraph(type(paragraph)(line, paragraph._parent), data, item)  # pyright: ignore[reportPrivateUsage]
+        start.getparent().remove(start)
     for paragraph in _all_paragraphs(doc):
         _replace_in_paragraph(paragraph, data, None)
+        if TO_CONFIRM.lower() in paragraph.text.lower():
+            for run in paragraph.runs:
+                run.font.highlight_color = WD_COLOR_INDEX.YELLOW
     out.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(out))
     return out
@@ -528,92 +544,14 @@ def _all_paragraphs(doc: Any) -> list[Any]:
 def make_word_template(path: Path) -> Path:
     """The default QA document: title page, document control, scope and approach,
     summary, modules, scenarios, test cases, defects and sign-off."""
-    from docx import Document, oxml
-    from docx.enum.section import WD_ORIENT
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
-    from docx.oxml.ns import qn
-    from docx.shared import Cm, Pt, RGBColor
-
-    element: Any = cast(Any, oxml).OxmlElement
-    navy = RGBColor(0x1F, 0x38, 0x64)
-    doc = Document()
-    section = doc.sections[0]
-    section.orientation = WD_ORIENT.LANDSCAPE
-    section.page_width, section.page_height = section.page_height, section.page_width
-    for side in ("left_margin", "right_margin", "top_margin", "bottom_margin"):
-        setattr(section, side, Cm(1.8))
-    normal = doc.styles["Normal"]
-    normal.font.name = "Calibri"  # type: ignore[attr-defined]
-    normal.font.size = Pt(10)  # type: ignore[attr-defined]
-    for level in (1, 2):
-        style = doc.styles[f"Heading {level}"]
-        style.font.color.rgb = navy  # type: ignore[attr-defined]
-
-    def shade(cell: Any, color: str) -> None:
-        props = cell._tc.get_or_add_tcPr()  # pyright: ignore[reportPrivateUsage]
-        fill = element("w:shd")
-        fill.set(qn("w:val"), "clear")
-        fill.set(qn("w:color"), "auto")
-        fill.set(qn("w:fill"), color)
-        props.append(fill)
-
-    def grid(headers: list[str], template: list[str] | None, widths: list[float]) -> Any:
-        table = doc.add_table(rows=1, cols=len(headers))
-        table.style = "Table Grid"
-        for i, text in enumerate(headers):
-            cell = table.rows[0].cells[i]
-            cell.text = ""
-            run = cell.paragraphs[0].add_run(text)
-            run.bold = True
-            run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
-            run.font.size = Pt(9)
-            shade(cell, "1F3864")
-        # repeat the header row on every page
-        tr_pr: Any = table.rows[0]._tr.get_or_add_trPr()  # pyright: ignore[reportPrivateUsage]
-        header = element("w:tblHeader")
-        header.set(qn("w:val"), "true")
-        tr_pr.append(header)
-        if template is not None:
-            cells = table.add_row().cells
-            for i, text in enumerate(template):
-                cells[i].text = ""
-                run = cells[i].paragraphs[0].add_run(text)
-                run.font.size = Pt(9)
-        for row in table.rows:
-            for i, width in enumerate(widths):
-                row.cells[i].width = Cm(width)
-        return table
-
-    def key_values(rows: list[tuple[str, str]]) -> None:
-        table = doc.add_table(rows=0, cols=2)
-        table.style = "Table Grid"
-        for key, value in rows:
-            cells = table.add_row().cells
-            cells[0].text = ""
-            run = cells[0].paragraphs[0].add_run(key)
-            run.bold = True
-            shade(cells[0], "D9E2F3")
-            cells[1].text = value
-            cells[0].width, cells[1].width = Cm(6), Cm(18)
-
-    # Title page
-    for _ in range(4):
-        doc.add_paragraph()
-    title = doc.add_paragraph()
-    title.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    run = title.add_run("Test Scenarios and Test Case Specification")
-    run.bold, run.font.size, run.font.color.rgb = True, Pt(26), navy
-    sub = doc.add_paragraph()
-    sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    run = sub.add_run("{{project}}")
-    run.bold, run.font.size = True, Pt(16)
-    meta = doc.add_paragraph()
-    meta.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    meta.add_run("Document {{doc_id}} · Version {{version}} · {{date}}").font.size = Pt(11)
-    doc.add_page_break()
-
-    doc.add_heading("Document control", level=1)
-    key_values(
+    page = WordPage(landscape=True)
+    page.title(
+        "Test Scenarios and Test Case Specification",
+        "{{project}}",
+        "Document {{doc_id}} · Version {{version}} · {{date}}",
+    )
+    page.heading("Document control")
+    page.key_values(
         [
             ("Document ID", "{{doc_id}}"),
             ("Version", "{{version}}"),
@@ -622,19 +560,20 @@ def make_word_template(path: Path) -> Path:
             ("Application URL", "{{url}}"),
             ("Prepared by", "{{author}}"),
             ("Status", "Draft for review"),
-        ]
+        ],
+        (6, 18),
     )
 
-    doc.add_heading("1. Introduction", level=1)
-    doc.add_paragraph(
+    page.heading("1. Introduction")
+    page.text(
         "This document lists the test scenarios and test cases for {{project}}. It is the "
         "reference for planning, executing and reporting functional testing, and is kept "
         "up to date from the test records."
     )
-    doc.add_heading("1.1 Scope", level=2)
-    doc.add_paragraph("Modules in scope ({{n_modules}}): {{modules}}.")
-    doc.add_heading("1.2 Test approach", level=2)
-    for text in (
+    page.heading("1.1 Scope", 2)
+    page.text("Modules in scope ({{n_modules}}): {{modules}}.")
+    page.heading("1.2 Test approach", 2)
+    page.bullets(
         "Each module's daily workflow is learnt first and written down.",
         "Every module gets positive cases (the happy path) and negative cases "
         "(validation, wrong or missing input, permissions), then edge cases.",
@@ -642,11 +581,10 @@ def make_word_template(path: Path) -> Path:
         "a workaround; Low = cosmetic or rare.",
         "Every failure is re-checked by replaying the recorded steps; defects cite "
         "screenshots and page records as evidence.",
-    ):
-        doc.add_paragraph(text, style="List Bullet")
+    )
 
-    doc.add_heading("2. Test summary", level=1)
-    key_values(
+    page.heading("2. Test summary")
+    page.key_values(
         [
             ("Test scenarios", "{{n_scenarios}}"),
             ("Test cases", "{{n_cases}} ({{n_positive}} positive, {{n_negative}} negative)"),
@@ -656,26 +594,27 @@ def make_word_template(path: Path) -> Path:
              "{{n_not_run}} not run"),
             ("Pass rate (of executed)", "{{pass_rate}}"),
             ("Defects logged", "{{n_bugs}}"),
-        ]
+        ],
+        (6, 18),
     )  # fmt: skip
 
-    doc.add_heading("3. Modules and workflows", level=1)
-    grid(
+    page.heading("3. Modules and workflows")
+    page.grid(
         ["Module", "Purpose", "Tabs / sub-pages", "Daily workflow"],
         ["{{mod.name}}", "{{mod.purpose}}", "{{mod.tabs}}", "{{mod.steps}}"],
         [3.5, 6.5, 5.5, 9.5],
     )
 
-    doc.add_heading("4. Test scenarios", level=1)
-    grid(
+    page.heading("4. Test scenarios")
+    page.grid(
         ["TS ID", "Module", "Test scenario", "Coverage", "Test cases", "Priority"],
         ["{{ts.id}}", "{{ts.module}}", "{{ts.scenario}}", "{{ts.type}}", "{{ts.cases}}",
          "{{ts.priority}}"],
         [2, 3.5, 8, 4, 5, 2.5],
     )  # fmt: skip
 
-    doc.add_heading("5. Test cases", level=1)
-    grid(
+    page.heading("5. Test cases")
+    page.grid(
         ["TC ID", "TS ID", "Title", "Type", "Priority", "Preconditions", "Test steps",
          "Expected result", "Status"],
         ["{{tc.id}}", "{{tc.ts}}", "{{tc.title}}", "{{tc.type}}", "{{tc.priority}}",
@@ -683,26 +622,19 @@ def make_word_template(path: Path) -> Path:
         [1.6, 1.6, 4, 1.8, 1.8, 3.2, 6.5, 4, 1.7],
     )  # fmt: skip
 
-    doc.add_heading("6. Defect log", level=1)
-    grid(
+    page.heading("6. Defect log")
+    page.grid(
         ["Bug ID", "Title", "Severity", "Status", "Linked TC", "Expected", "Actual"],
         ["{{bug.id}}", "{{bug.title}}", "{{bug.severity}}", "{{bug.status}}", "{{bug.case}}",
          "{{bug.expected}}", "{{bug.actual}}"],
         [2, 6, 2, 2.3, 2, 5.5, 5.5],
     )  # fmt: skip
 
-    doc.add_heading("7. Sign-off", level=1)
-    grid(["Role", "Name", "Signature", "Date"], None, [6, 7, 7, 5])
+    page.heading("7. Sign-off")
+    signs = page.grid(["Role", "Name", "Signature", "Date"], None, [6, 7, 7, 5])
     for role in ("QA Lead", "Development Lead", "Product Owner"):
-        cells = doc.tables[-1].add_row().cells
-        cells[0].text = role
-
-    footer = section.footer.paragraphs[0]
-    footer.text = "{{project}} · {{doc_id}} · Version {{version}} · Generated by Sentinel"
-    footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    path.parent.mkdir(parents=True, exist_ok=True)
-    doc.save(str(path))
-    return path
+        signs.add_row().cells[0].text = role
+    return page.save(path, "{{project}} · {{doc_id}} · Version {{version}} · Generated by Sentinel")
 
 
 def templates(folder: Path) -> tuple[Path, Path]:

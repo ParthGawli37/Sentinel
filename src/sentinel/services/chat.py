@@ -26,6 +26,7 @@ from sentinel.core.ids import new_id
 from sentinel.core.plain import clean_text, speakable
 from sentinel.history.auto import JobStatus
 from sentinel.history.cases import CaseStatus, CaseStore, ChatMessage, Priority, TestCase
+from sentinel.history.discussion import DiscussionStore, Topic
 from sentinel.history.store import HistoryStore, TaskStatus
 from sentinel.history.suites import Suite, SuiteStore
 from sentinel.llm.client import LLMClient
@@ -48,6 +49,7 @@ from sentinel.services.auto import AutoService, split_features, summary
 from sentinel.services.brain import QualityPicture, Rank, picture
 from sentinel.services.demo import DemoService
 from sentinel.services.devices import DeviceService
+from sentinel.services.documents import NOTED, DocumentService, Draft, Written, noted_line
 from sentinel.services.guide import GuideService
 from sentinel.services.investigate import (
     InvestigateService,
@@ -64,7 +66,7 @@ from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskResult, TaskService
 from sentinel.services.typeahead import JOBS, TypeAhead
 from sentinel.services.typed_login import HIDDEN, asks_for_more, find_password, find_user, hide
-from sentinel.services.words import plain_command
+from sentinel.services.words import plain_command, plan_command
 from sentinel.workspace.knowledge import KnowledgeStore, NavItem, NavStatus, matches
 from sentinel.workspace.logins import LoginStore
 from sentinel.workspace.profiles import Project, ProjectProfile, ProjectStore, Target
@@ -105,6 +107,17 @@ what they really want, ask that one question and add a last line with 2 to 4 sho
 answers to it, in their words:
 PICK: Only the happy path | Wrong passwords too | Every role
 Never use PICK to suggest things to do next, and never offer the same picks twice.
+
+While you talk you also keep notes for the test plan. When the person tells you, or clearly
+agrees to, a fact about the testing itself, add a last line for each fact, after your answer:
+NOTE: topic | the fact, in their words, short
+Topics: schedule (dates, the release), in_scope, out_of_scope, risk (what matters or worries
+them most), approver, tester, entry (ready before testing starts), exit (must pass before
+release), environment (browsers, devices), data (test data), decision (anything else decided
+about testing), result (they say something was tested, passed or failed).
+Never note your own ideas, a question, or something to do in the app now. To correct a note
+from "Noted so far", use its number: "NOTE 3: schedule | release on Monday". To drop one:
+"NOTE 3: forget". These lines are shown to the person as notes, so do not mention them.
 
 2. To do something: ONE JSON object and nothing else:
 - {{"type": "research", "question": "..."}} to look something up on the web before you
@@ -149,8 +162,10 @@ Never use PICK to suggest things to do next, and never offer the same picks twic
   Allowed: /suite, /import, /runfile, /runcases, /runall, /browser, /explore, /workflows,
   /auto, /export, /findings, /cases, /status, /report, /summary, /approve, /guide,
   /login, /open, /projects, /demo, /verify, /reject, /recheck, /suggest, /models, /same,
-  /severity, /fix. "/same BUG-01 BUG-04" keeps two entries of one bug as one: propose it
-  when two bugs in the list are clearly the same thing.
+  /severity, /fix, /testplan, /notes. "write the test plan for Friday's release" ->
+  /testplan. "what did you note?" -> /notes. "/same BUG-01
+  BUG-04" keeps two entries of one bug as one: propose it when two bugs in the list are
+  clearly the same thing.
 You test the app; you cannot change its code. When they ask you to fix bugs, use /fix:
 it says so, ranks the bugs and offers what you can do (check them, write them up).
 When the person names a role ("as Tenant", "log in as the society manager", "for
@@ -229,6 +244,9 @@ Options shown lately (offer different ones):
 
 Test written from a message (the person may want it changed):
 {draft}
+
+Noted so far (what the person told you about the testing; use it, do not ask it again):
+{notes}
 
 A login the person types is a work test account: it is saved and hidden for you before you
 see the message, and browser_login uses it. "[hidden password, use browser_login]"
@@ -318,6 +336,7 @@ SAID_COMMANDS = {
     "workflows", "auto", "export", "findings", "cases", "status", "report", "summary",
     "approve", "guide", "login", "do", "show", "steps", "guideme", "open", "projects",
     "demo", "verify", "reject", "recheck", "suggest", "models", "same", "severity", "fix", "keys",
+    "testplan", "notes",
 }  # fmt: skip
 SAID_NEEDS_YES = {"runcases", "runall", "explore", "same"}
 
@@ -539,6 +558,8 @@ HELP_WORDS = """Just tell me in your own words. For example:
   Test        "write test cases for Bills", "run all the cases", "run TC-02 and TC-05",
               "use my file C:\\QA\\cases.xlsx", "lock these cases as Release 1.4",
               "test Bills and Complaints on autopilot"
+  Documents   talk about the release, what matters and who approves; I note it. Then "write
+              the test plan" (Word), "what have you noted?", "forget note 2"
   Results     "what bugs did you find", "verify them", "check BUG-01 again",
               "BUG-01 is real", "BUG-02 is low", "BUG-03 is the same as BUG-01",
               "how did the last run go", "give me the Excel", "make the report"
@@ -590,6 +611,8 @@ Commands:
   /same ID ID         two entries are the same bug (keeps the first code)
   /severity ID LEVEL  rate a bug yourself: critical, high, medium or low
   /fix                the bugs in the order to fix them, and what I can do about them
+  /testplan [now]     write the test plan from what we discussed (now: ask nothing first)
+  /notes [forget N|all]  what I noted from our talk, or drop a note
   /agreed [forget]    what you told me to do "from now on"
   /schedule MIN TEXT  run TEXT every MIN minutes (needs `sentinel watch`)
   /suggest            ask Sentinel what to test next
@@ -663,6 +686,7 @@ ALLOWED_OPTION_COMMANDS = (
     "/suite ",
     "/approve ",
     "/export ",
+    "/testplan ",
 )
 # "look it up online": straight to the web. The rest is the model's own choice, and an
 # answer that hides behind "I only have this project" becomes a lookup too (ADR-042).
@@ -680,6 +704,29 @@ _EXCUSE = re.compile(
     r"|\b(?:don.?t|do not) (?:have|know)\b.{0,20}\b(?:records?|information|data)\b.{0,20}\babout\b"
     r"|\bfrom the records I have access to\b",
     re.IGNORECASE,
+)
+_FORGET_THAT = re.compile(
+    r"^\W*(?:no\W+)?(?:please\s+)?(?:forget|remove|delete|undo|scratch|drop)\s+(?:that|it|this)"
+    r"(?:\s+note)?\W*$",
+    re.IGNORECASE,
+)
+# "change the scope to only Bills", "add to the test plan that ...": the plan, not the site.
+_PLAN_PART = (
+    r"(?:scope|approver|tester|release\s+date|deadline|schedule|risks?|exit\s+criteria|"
+    r"entry\s+criteria|test\s+environment|test\s+data)"
+)
+_PLAN_EDIT = re.compile(
+    r"^\W*(?:please\s+)?(?:(?:change|update|set|correct)\s+(?:the\s+)?(?:test\s+plan(?:'?s)?\s+)?"
+    + _PLAN_PART
+    + r"\b.*(?:\bto\b|:|\bis\b).+|(?:add|put|remove|change|correct|note)\b.*\btest\s+plan\b.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_NOT_NOW = re.compile(
+    r"^\W*(?:cancel|stop|never\s*mind|not\s+now|later|leave\s+it|don'?t(?:\s+write\s+it)?)\W*$",
+    re.IGNORECASE,
+)
+_PLAN_ANSWER = re.compile(
+    r"\b(?:approv\w*|release|scope|bugs?|must|should|criteria|browsers?|deadline)\b", re.IGNORECASE
 )
 _INLINE_COMMAND = re.compile(r"/(explore|qa|auto|run)\b[^\n]*", re.IGNORECASE)
 _LOGIN_THING = r"\b(?:pass(?:word|wd|code)?|pwd|pin)\b|\blog ?in\b|\bcredentials?\b"
@@ -812,7 +859,34 @@ class AnswerStream:
 
 
 _PICK_LINE = re.compile(r"^[ \t*_>-]*PICK[ \t*_]*:[ \t*_]*(?P<says>.*)", re.MULTILINE)
+# "NOTE: in_scope | Bills", "NOTE 3: forget": facts the model noted from the talk (ADR-049).
+_NOTE_LINE = re.compile(
+    r"^[ \t*_>-]*NOTE(?:[ \t]+(?P<id>\d+))?[ \t*_]*:[ \t*_]*(?:(?P<forget>forget)\b[^\n]*|"
+    r"(?P<topic>[a-z_]+)[ \t*_]*\|(?P<text>[^\n]*))$\n?",
+    re.MULTILINE,
+)
+_NOTE_START = re.compile(r"^[ \t*_>-]*NOTE(?:[ \t]+\d+)?[ \t*_]*:|^Noted:", re.MULTILINE)
+_NOTED_LINE = re.compile(r"^Noted:[^\n]*\n?", re.MULTILINE)
 _NOT_PROSE = re.compile(r"^[ \t]*(?:\{|```)", re.MULTILINE)
+
+
+def _split_notes(text: str) -> tuple[str, list[Draft]]:
+    """The reply without its NOTE lines, and those notes. A "Noted:" line the model copied
+    from an earlier reply goes too: only what was really kept is shown."""
+    drafts: list[Draft] = []
+    for m in _NOTE_LINE.finditer(text):
+        ids = [int(m.group("id"))] if m.group("id") else []
+        with contextlib.suppress(ValidationError):
+            if m.group("forget"):
+                drafts.append(Draft(topic=Topic.DECISION, replaces=ids, forget=True))
+            else:
+                body = {
+                    "topic": m.group("topic"),
+                    "text": m.group("text").strip(" *_"),
+                    "replaces": ids,
+                }
+                drafts.append(Draft.model_validate(body))
+    return _NOTED_LINE.sub("", _NOTE_LINE.sub("", text)).strip(), drafts
 
 
 def _split_picks(text: str, *, done: bool = True) -> tuple[str, list[str]]:
@@ -824,10 +898,16 @@ def _split_picks(text: str, *, done: bool = True) -> tuple[str, list[str]]:
         text = text[: m.start()]
     elif not done:
         head, _, last = text.rpartition("\n")
-        if len(last) < 12 and "PICK:".startswith(last.strip(" \t*_>-")[:5]):
+        start = last.strip(" \t*_>-")
+        if len(last) < 12 and (
+            "PICK:".startswith(start[:5]) or "NOTED:".startswith(start[:6].upper())
+            or re.match(r"NOTE\s*\d*$", start)
+        ):  # fmt: skip
             text = head
-    if not done and (m := _NOT_PROSE.search(text)):
-        text = text[: m.start()]
+    if not done:
+        for later in (_NOT_PROSE, _NOTE_START):
+            if m := later.search(text):
+                text = text[: m.start()]
     return text.rstrip() if done else text, [w for w in says if w][:3]
 
 
@@ -944,6 +1024,7 @@ class Intent(BaseModel):
     expected: str = ""
     case: str = ""  # "steps": the test case to change instead of a new one
     options: list[ChatOption] = []
+    notes: list[Draft] = Field(default=[], exclude=True)  # from the NOTE lines (ADR-049)
 
 
 class LoginAsk(BaseModel):
@@ -1019,6 +1100,7 @@ class ChatSession(BaseModel):
     typed_role: str = ""
     saved_line: str = ""  # "Saved the Tenant login for ...", said ahead of this turn's answer
     typed_task: str = ""  # what to go on with once the login is saved
+    plan_asked: bool = False  # the test plan waits for the answers to its questions
     shown: list[str] = []  # commands of the options shown lately, newest last
     role: str = ""  # the role signed in as ("login as Tenant"), on the site ``role_on``
     role_on: str = ""
@@ -1079,7 +1161,9 @@ class ChatService:
         investigate: InvestigateService | None = None,
         guide: GuideService | None = None,
         research: ResearchService | None = None,
+        documents: DocumentService | None = None,
     ) -> None:
+        self._documents = documents
         self._guide = guide
         self._research = research
         self._devices = devices
@@ -1868,7 +1952,9 @@ class ChatService:
         session.saved_line = note
         grants = list(grants)
         try:
-            if not picked and (
+            if not picked and session.project and (doc := self._document_said(session, text)):
+                text = doc
+            elif not picked and (
                 said := self.words(text)
             ):  # plain words for one of the jobs (ADR-037)
                 text = said
@@ -2025,6 +2111,29 @@ class ChatService:
         intent = self._model(session, text, sink, saved=True)
         if isinstance(intent, ChatReply):
             return intent
+        noted = ""
+        if self._documents is not None and intent.notes:
+            noted = noted_line(self._documents.note(session.project, intent.notes))
+        if noted and intent.type == "answer" and not intent.text:
+            intent.text = "Understood."  # it only noted
+        reply = self._go_on(session, intent, text, approvals, sink, grants, cancel)
+        if noted:
+            if session.streamed and reply.talk:
+                sink.publish(ProgressEvent(kind="chat.delta", message=f"\n\n{noted}"))
+                session.streamed += f"\n\n{noted}"
+            reply.text = f"{reply.text}\n\n{noted}"
+        return reply
+
+    def _go_on(
+        self,
+        session: ChatSession,
+        intent: Intent,
+        text: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
         if intent.type == "task" and (step := plain_step(text)):
             # One clear step: do it as typed, not as the model wrote it out (ADR-045).
             role = self.match_role(session.project, intent.role)
@@ -2191,6 +2300,85 @@ class ChatService:
         if intent.type == "explore":
             return self._explore(session, intent.area, approvals, sink, grants, cancel)
         return self._recheck(session, intent.finding, approvals, sink, grants, cancel)
+
+    # -- notes and documents (ADR-049) -----------------------------------------------
+    def _document_said(self, session: ChatSession, text: str) -> str:
+        """The command behind words about the notes or the test plan, or "". While the test
+        plan waits for answers, the next message is the answer unless it is clearly another
+        request."""
+        waiting, session.plan_asked = session.plan_asked, False
+        if self._documents is None:
+            return ""
+        if said := plan_command(text):
+            return said
+        if _FORGET_THAT.match(text):
+            said_last = self._with(
+                session.project, lambda p: CaseStore(p.db).messages(session.id, 2)
+            )
+            if any(m.role != "user" and NOTED in m.text for m in said_last):
+                return "/notes forget last"
+        if _PLAN_EDIT.match(text) and self._documents.plan_exists(session.project):
+            return "/testplan edit"
+        if not waiting or text.startswith("/") or _URL.match(text) or self.words(text):
+            return ""
+        if _NOT_NOW.match(text):
+            return "/testplan stop"
+        if text.endswith("?") or (
+            (plain_step(text) or ordered_steps(text)) and not _PLAN_ANSWER.search(text)
+        ):
+            return ""
+        return "/testplan answered"
+
+    def _test_plan(
+        self, session: ChatSession, how: str, sink: ProgressSink, cancel: CancellationToken | None
+    ) -> ChatReply:
+        """Write the test plan; the first time round, ask once for what a senior would miss.
+        ``how``: "" asks first, "now" does not, "answered" and "edit" follow a message."""
+        docs, project = self._documents, session.project
+        if docs is None:
+            return ChatReply(kind="error", text="Documents are not available here.")
+        if how == "stop":
+            return ChatReply(
+                kind="command", text='OK, not writing it. Say "write the test plan" when you want.'
+            )
+        try:
+            noted, all_read = docs.catch_up(project, sink)
+        except ProviderError:
+            session.plan_asked = how == "answered"  # his answers are kept; "just write it" works
+            raise
+        unread = "" if all_read else _UNREAD
+        if how == "edit" and not noted:
+            return ChatReply(
+                kind="command",
+                text="I did not catch what to change in the test plan. Say it as a fact, like "
+                '"the scope is only Bills".',
+            )
+        if not how:
+            ask, odd = docs.questions(project), docs.disagreements(project)
+            if ask or odd:
+                session.plan_asked = True
+                return ChatReply(
+                    kind="command", text=_plan_questions(ask, odd, noted_line(noted), unread)
+                )
+        got = docs.write_test_plan(project, sink, cancel or CancellationToken(), noted)
+        return ChatReply(kind="command", text=_plan_reply(got, unread))
+
+    def _notes(self, project: str, arg: str) -> str:
+        if self._documents is None:
+            return "Notes are not available here."
+        words = arg.lower().split()
+        if words[:1] == ["forget"] and len(words) == 2:
+            gone = self._documents.forget(project, words[1])
+            if not gone:
+                return "There is no such note."
+            return "Forgotten: " + " · ".join(n.line for n in gone)
+        listed = self._documents.notes_text(project)
+        if not listed:
+            return (
+                "Nothing yet. Tell me about the release: what is in it, what worries you, who "
+                "approves. I note it as we talk."
+            )
+        return f'{listed}\nTell me what is wrong, or say "forget note 2".'
 
     # -- sites ---------------------------------------------------------------------
     def _site_answer(
@@ -3572,6 +3760,10 @@ class ChatService:
                     project, approvals=approvals, sink=sink, grants=grants, cancel=cancel
                 )
                 return self._next(session, sink, _qa_reply(run))
+            case "testplan":
+                return self._test_plan(session, arg.strip().lower(), sink, cancel)
+            case "notes":
+                return done(self._notes(project, arg))
             case "export":
                 path = self._qa.export_cases(project, arg or "excel")
                 cases = self._qa.cases(project)
@@ -3734,6 +3926,10 @@ class ChatService:
                     ChatSession(id="", project=p.profile.name, history=[])
                 ),
                 draft=_draft(p),
+                notes="\n".join(
+                    f"{n.id}. {n.topic.value}: {n.text}" for n in DiscussionStore(p.db).notes()
+                )
+                or "(nothing yet)",
             )
 
         return self._with(project_name, build)
@@ -3765,12 +3961,19 @@ def parse_intent(raw: str) -> Intent:
     """The model's JSON reply; plain text (or broken JSON) is treated as an answer.
     Options whose command is not allowed (or has no argument where one is needed) are
     dropped, at most 4 are kept, and the one recommended is put first."""
-    spoken, says = _split_picks((raw or "").strip())
+    raw, notes = _split_notes((raw or "").strip())
+    intent = _parse_intent(raw)
+    intent.notes = notes
+    return intent
+
+
+def _parse_intent(raw: str) -> Intent:
+    spoken, says = _split_picks(raw)
     if says:  # talked in plain sentences, with picks to answer its question (ADR-041)
         picks = [ChatOption(label=w, command=w) for w in says if not w.startswith("/")]
         return Intent(type="answer", text=spoken, options=picks)
-    intent = Intent(type="answer", text=(raw or "").strip())
-    match = _JSON.search(raw or "")
+    intent = Intent(type="answer", text=raw)
+    match = _JSON.search(raw)
     if match:
         with contextlib.suppress(ValueError, ValidationError):
             intent = Intent.model_validate(json.loads(match.group(0)))
@@ -3786,6 +3989,7 @@ def parse_intent(raw: str) -> Intent:
         "/explore",
         "/workflows",
         "/suite",
+        "/testplan",
     )
     options = [
         o
@@ -3800,6 +4004,47 @@ def parse_intent(raw: str) -> Intent:
         o.recommended = False
     intent.options = best + rest
     return intent
+
+
+def _plan_questions(ask: list[str], odd: list[str], noted: str, unread: str) -> str:
+    lines = [line for line in (noted, unread) if line]
+    if odd:
+        lines += ["Before I write it, this does not match:", *(f"- {o}" for o in odd)]
+        lines.append("The document will show my records.")
+    if ask:
+        count = {1: "One thing", 2: "Two things", 3: "Three things"}[len(ask)]
+        lines.append(f"{count} a senior will ask that I don't know:")
+        lines += [f"{i}. {q}" for i, q in enumerate(ask, 1)]
+        lines.append('Answer in one message, or say "just write it".')
+    else:
+        lines.append('Say "just write it" to go on, or tell me what is right.')
+    return "\n".join(lines)
+
+
+_UNREAD = (
+    "The model did not answer in a form I can read, so I may have missed some of what we said. "
+    'Check "what have you noted?".'
+)
+
+
+def _plan_reply(got: Written, unread: str) -> str:
+    lines = [f"Saved the test plan, version {got.version}: {got.path}"]
+    if noted := noted_line(got.noted):
+        lines.append(noted)
+    if unread:
+        lines.append(unread)
+    if got.to_confirm:
+        n = len(got.to_confirm)
+        lines.append(
+            f'{n} {"item is" if n == 1 else "items are"} marked "To be confirmed" in yellow: '
+            f"{', '.join(got.to_confirm)}."
+        )
+    if got.own_words:
+        lines.append("The model gave no usable wording, so I used standard sentences.")
+    if got.sources:
+        lines.append("Method checked online: " + ", ".join(got.sources))
+    lines.append("It is a draft: read it before you send it to anyone.")
+    return "\n".join(lines)
 
 
 def _suite_lines(suite: Suite) -> list[str]:

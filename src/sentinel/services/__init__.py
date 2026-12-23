@@ -4,6 +4,7 @@ from sentinel.services.chat import ChatReply, ChatService, ChatSession
 from sentinel.services.demo import DemoService
 from sentinel.services.devices import DeviceService
 from sentinel.services.doctor import Check, CheckStatus, DoctorReport, DoctorService
+from sentinel.services.documents import DocumentService
 from sentinel.services.factory import Services, build_services
 from sentinel.services.knowledge import Knowledge, KnowledgeService
 from sentinel.services.logs import LogService, LogView
@@ -25,6 +26,7 @@ __all__ = [
     "DeviceService",
     "DoctorReport",
     "DoctorService",
+    "DocumentService",
     "FindingsService",
     "Knowledge",
     "KnowledgeService",

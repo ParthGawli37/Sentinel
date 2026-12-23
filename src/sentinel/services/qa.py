@@ -938,7 +938,7 @@ class QAService:
 
         report, _cases, out = self._with(project_name, build)
         index = render_qa(report, out)
-        data = self._doc_data(project_name, batch=report.batch)
+        data = self.doc_data(project_name, batch=report.batch)
         excel_tpl, _ = templates(self._home / "templates")
         excel = fill_excel(excel_tpl, out / f"{project_name}-test-run.xlsx", data)
         return str(index), str(excel)
@@ -949,7 +949,7 @@ class QAService:
         kind = fmt.lower().strip()
         if kind not in ("excel", "xlsx", "word", "docx"):
             raise ConfigError("Export as excel or word.")
-        data = self._doc_data(project_name)
+        data = self.doc_data(project_name)
         if not data.tables["tc"] and not data.tables["bug"]:
             raise NotFoundError("No test cases yet. Design some first.")
         excel_tpl, word_tpl = templates(self._home / "templates")
@@ -958,7 +958,9 @@ class QAService:
             return str(fill_word(word_tpl, folder / f"{project_name}-test-cases.docx", data))
         return str(fill_excel(excel_tpl, folder / f"{project_name}-test-cases.xlsx", data))
 
-    def _doc_data(self, project_name: str, batch: str = "") -> QaDocData:
+    def doc_data(self, project_name: str, batch: str = "") -> QaDocData:
+        """Every number and row a QA document may show, from the records only (rule 6)."""
+
         def build(p: Project) -> QaDocData:
             store = CaseStore(p.db)
             runs = store.runs(batch=batch) if batch else store.runs()
