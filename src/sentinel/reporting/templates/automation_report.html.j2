@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Automation run · {{ project }} · {{ r.suite }}</title>
+<style>
+{% include '_style.css.j2' %}
+</style>
+</head>
+<body>
+{% set look = {'passed':'ok','flaky':'ok','failed':'problem','broken':'problem','skipped':'denied'} %}
+{% set word = {'passed':'✔ passed','flaky':'✔ passed on a second try','failed':'✖ check failed','broken':'✖ could not finish','skipped':'– skipped'} %}
+{% set bad = r.problems | length %}
+<header class="hero">
+  <div class="wrap">
+    <div class="brand">Sentinel · automation run</div>
+    <h1>{{ project }}: {{ r.suite }}</h1>
+    <div>
+      <span class="pill pill-{{ 'bad' if bad else 'ok' }}">{{ bad ~ ' need a look' if bad else 'No failures' }}</span>
+      <span class="meta">{{ line }} · {{ '%.0f' % r.seconds }} s · {{ r.created_at[:16].replace('T',' ') }} UTC{% if r.site %} · {{ r.site }}{% endif %}</span>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <section class="card">
+    <h2>How it ran</h2>
+    <p>Run by your own framework: no AI model, 0 tokens.</p>
+    <p>Logins used: {{ r.roles | join(', ') or 'none' }}.{% if r.no_login %} No saved login for: {{ r.no_login | join(', ') }}.{% endif %}</p>
+    {% if r.compared %}<p>Since the run before: {{ r.new_problems | length }} new problem(s){% if r.new_problems %} ({{ r.new_problems | join(', ') }}){% endif %}, {{ r.fixed | length }} fixed.</p>{% endif %}
+    <p class="muted small">Command: {{ r.command }}</p>
+    <p class="muted small">Evidence: {{ r.evidence_ids | join(', ') }}</p>
+    {% for f in r.own_reports %}<p class="muted small">The framework's own report: {{ f }}</p>{% endfor %}
+  </section>
+  <section class="card">
+    <h2>Tests <span class="count">({{ r.results | length }})</span></h2>
+    <table>
+      <thead><tr><th>Case</th><th>Test</th><th>Result</th><th>What happened</th><th>Seconds</th></tr></thead>
+      <tbody>
+      {% for t in r.results | sort(attribute='name') | sort(attribute='status', reverse=false) %}
+      <tr>
+        <td><b>{{ t.case_id or '-' }}</b></td>
+        <td>{{ t.title }}<div class="muted small">{{ t.name }}</div></td>
+        <td><span class="res res-{{ look[t.status.value] }}">{{ word[t.status.value] }}</span></td>
+        <td class="small">{{ t.reason }}{% if t.where %}<div class="muted">{{ t.where }}</div>{% endif %}</td>
+        <td class="num">{{ '%.1f' % t.seconds }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <p class="muted small">"Check failed" means the site did something else than the test expects. "Could not finish" means the test did not get that far, often because a button or field was not found. Neither is a confirmed bug until someone has looked.</p>
+  </section>
+  <footer>Built from the stored records of this run.</footer>
+</main>
+</body>
+</html>

@@ -1,0 +1,7 @@
+<!DOCTYPE suite SYSTEM "https://testng.org/testng-1.0.dtd">
+<!-- Android app through Appium. -->
+<suite name="Shop Mobile">
+  <test name="All">
+    <classes><class name="sample.ShopTests"/></classes>
+  </test>
+</suite>

@@ -250,7 +250,7 @@ class TaskService:
             approvals=approvals,
             evidence=EvidenceStore(project.evidence_dir, project.db),
             audit=AuditLog(project.db),
-            classify=_classifier(project),
+            classify=classifier(project),
             redact=self._redact,
         )
 
@@ -283,7 +283,7 @@ class TaskService:
             project.close()
 
 
-def _classifier(project: Project) -> Callable[[str], EnvClass]:
+def classifier(project: Project) -> Callable[[str], EnvClass]:
     def classify(target: str) -> EnvClass:
         if target.startswith(("http://", "https://")):
             env = project.profile.env_for(target)

@@ -185,7 +185,7 @@ def test_a_call_that_failed_twice_or_repeats_too_often_is_not_run_again(
 
 def test_the_apps_own_api_host_takes_the_site_class(tmp_path: Path) -> None:
     from sentinel.policy import EnvClass
-    from sentinel.services.tasks import _classifier  # pyright: ignore[reportPrivateUsage]
+    from sentinel.services.tasks import classifier
     from sentinel.workspace import ProjectStore
     from sentinel.workspace.knowledge import KnowledgeStore
     from sentinel.workspace.profiles import same_app
@@ -195,7 +195,7 @@ def test_the_apps_own_api_host_takes_the_site_class(tmp_path: Path) -> None:
     ProjectService(tmp_path).create("shop", url="https://bluebird-staging.web.app")
     project = ProjectStore(tmp_path).open("shop")
     try:
-        classify = _classifier(project)
+        classify = classifier(project)
         api = "https://api.stg.bluebird-shop.in/v1/stores/current"
         assert classify(api) is EnvClass.UNCLASSIFIED  # not seen yet
         KnowledgeStore(project.db).record_api_hosts(

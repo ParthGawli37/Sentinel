@@ -22,6 +22,7 @@ from sentinel.services import (
 from sentinel.tools import Toolkit, finish_tool, http_get_tool
 from sentinel.workspace.keys import MemoryKeyStore
 from sentinel.workspace.logins import LoginStore
+from tests.fake_maven import FakeMaven, sample_framework
 
 runner = CliRunner()
 
@@ -647,3 +648,26 @@ def test_typing_during_a_run_cuts_in_and_keeps_what_was_typed(
     monkeypatch.setattr(cli.console, "input", lambda _prompt: " now")
     assert cli._read_line("you", None) == "wait, check bills now"  # type: ignore[attr-defined]
     assert cli.TYPED_AHEAD == []
+
+
+def test_automation_commands(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    maven = FakeMaven(home)
+    for key, value in maven.env.items():
+        monkeypatch.setenv(key, value)
+    root = sample_framework(home)
+    made = ["project", "create", "shop", "--url", "https://staging.shop.test", "--env", "staging"]
+    assert runner.invoke(cli.app, made).exit_code == 0
+
+    early = runner.invoke(cli.app, ["automation", "suites", "-p", "shop"])
+    assert early.exit_code == 2
+    joined = runner.invoke(cli.app, ["automation", "connect", str(root), "-p", "shop"])
+    assert joined.exit_code == 0 and "suites" in joined.output
+    assert "smoke" in runner.invoke(cli.app, ["automation", "suites", "-p", "shop"]).output
+
+    no = runner.invoke(cli.app, ["automation", "run", "smoke", "-p", "shop", "--no-input"])
+    assert no.exit_code == 2 and maven.seen() is None
+    ran = runner.invoke(cli.app, ["automation", "run", "smoke", "-p", "shop", "--allow", "execute"])
+    assert ran.exit_code == 1  # two tests need a look
+    assert "0 tokens" in ran.output and "TC_003" in ran.output
+    again = runner.invoke(cli.app, ["automation", "results", "-p", "shop"])
+    assert again.exit_code == 0 and "TC_003" in again.output

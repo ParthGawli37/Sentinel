@@ -197,6 +197,7 @@ Sentinel shows its plan, each step and the evidence it saved, and asks before an
 | `sentinel report <task> -p demo --pdf` | Rebuild the HTML report, plus a PDF |
 | `sentinel findings list/verify/reject` | Review findings; only a person marks them verified |
 | `sentinel knowledge show/note/forget -p demo` | What Sentinel remembers about the app |
+| `sentinel automation connect FOLDER / suites / run SUITE / results -p demo` | Run your own Maven + TestNG framework with the saved logins, 0 tokens (chat: "run my automation smoke tests") |
 | `sentinel summary -p demo` | One report across all runs: trend, new / open / not-seen issues |
 | `sentinel keys set/list/remove` | Provider keys in Windows Credential Manager |
 | `sentinel providers` | Which provider keys are set, and from where |

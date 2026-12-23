@@ -38,6 +38,7 @@ PLAIN: dict[str, str] = {
     "android_key": "Press {key} on the phone",
     "android_swipe": "Swipe {direction}",
     "http_get": "Fetch {url}",
+    "framework_run": "Run your automation suite {suite}",
     "web_search": "Look up online: {question}",
     "remember": "Note for next time: {text}",
     "save_workflow": "Write down the workflow of {module}",

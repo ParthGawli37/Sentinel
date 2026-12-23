@@ -1,6 +1,7 @@
 # Plan: repeated tests without tokens
 
-Status: proposed, 23 Dec 2026. Nothing is built. Needs Parth's OK.
+Status: 23 Dec 2026. Parth chose way A. **Step 1 is built (ADR-051) and in review.** Steps 2 to 4
+wait for his go-ahead.
 
 ## What Parth asked
 
@@ -98,12 +99,14 @@ Each step is one pull request, then stop for your review.
 - **Your files are safe.** New tests go in their own `generated` folders. Hand-written files are
   never changed without showing the change first.
 - **Passwords** are handed to the run as environment variables, as the framework already
-  expects. They are never written to a file, a report or the logs.
+  expects. Sentinel never writes them to a file, a report or the logs. TestNG itself writes the
+  values of data-driven rows to its results file in the framework's `target` folder, so a login
+  passed that way is in there.
 - **Test or local sites only** by default. Tests that create, change or delete data need a yes
   for that run.
 - **Sentinel starts only fixed commands**, such as `mvn test` with a suite name. It cannot run
   free-form commands. Single clicks inside a framework run do not pass Sentinel's per-action
-  check, so permission is asked for the whole run. This exception to rule 4 gets its own ADR.
+  check, so permission is asked for the whole run. This exception to rule 4 is ADR-051.
 - Sentinel stays general: the framework's folder is a setting in the project profile, and no
   TickBoxes detail goes into Sentinel's code.
 

@@ -68,6 +68,7 @@ class ProjectProfile(BaseModel):
     # Roles with a saved login, in the order they were added (ADR-033). Names only: the
     # logins themselves are in the keyring.
     roles: list[str] = Field(default_factory=list[str])
+    framework: str = ""  # folder of the person's own test framework (ADR-051)
 
     def env_for(self, url: str) -> EnvClass:
         """Environment class of a URL; anything not in a target is unclassified."""

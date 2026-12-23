@@ -1,0 +1,8 @@
+<!DOCTYPE suite SYSTEM "https://testng.org/testng-1.0.dtd">
+<!-- Fast health check: run after every deployment. -->
+<suite name="Shop Smoke">
+  <test name="All">
+    <groups><run><include name="smoke"/></run></groups>
+    <classes><class name="sample.ShopTests"/></classes>
+  </test>
+</suite>

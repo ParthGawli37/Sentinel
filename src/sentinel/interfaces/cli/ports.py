@@ -154,6 +154,8 @@ class ConsoleProgressSink:
                 c.print(Panel(event.message, title="New test cases", expand=False))
             case "qa.suite":
                 c.print(f"\n[bold green]Suite[/] {event.message}")
+            case "automation.step":
+                c.print(f"[bold green]Automation[/] {escape(event.message)}", soft_wrap=True)
             case "qa.case":
                 c.print(f"\n[bold cyan]Test case[/] {event.message}")
             case "qa.recheck":
