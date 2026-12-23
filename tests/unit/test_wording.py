@@ -12,7 +12,7 @@ from rich.console import Console
 
 from sentinel.adapters.browser.playwright_adapter import Element
 from sentinel.core.plain import clean_text
-from sentinel.interfaces.cli.ports import DETAILS, ConsoleProgressSink, approval_text
+from sentinel.interfaces.cli.ports import DETAILS, ConsoleProgressSink, approval_parts
 from sentinel.policy.engine import Permission
 from sentinel.ports import ApprovalRequest, ProgressEvent
 from sentinel.tools.browser import _with_words, element_locator, element_name  # pyright: ignore[reportPrivateUsage]
@@ -134,18 +134,21 @@ def test_approval_text_says_the_effect_and_where() -> None:
         effect="it deletes data ('Delete')",
         where='/inv · button "Delete invoice" (#del)',
     )
-    text = approval_text(req)
+    text, facts = approval_parts(req)
     assert 'Sentinel wants to click button "Delete invoice" on your test site.' in text
-    assert "This deletes data" in text and "#del" in text and "browser_click" not in text
+    assert facts == [
+        ("What it does", "Deletes data ('Delete')"),
+        ("Where", '/inv · button "Delete invoice" (#del)'),
+    ]
     DETAILS.set()
     try:
-        assert "browser_click" in approval_text(req)
+        assert "browser_click" in approval_parts(req)[1][-1][1]
     finally:
         DETAILS.clear()
-    bare = approval_text(
+    bare, where = approval_parts(
         ApprovalRequest(action="http_get", target="https://o.test", permission="read")
     )
-    assert "Sentinel wants to http get." in bare and "https://o.test" in bare
+    assert "Sentinel wants to http get." in bare and where == [("Where", "https://o.test")]
 
 
 def test_a_step_is_one_plain_line_with_where() -> None:

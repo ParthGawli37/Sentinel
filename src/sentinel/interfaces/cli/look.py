@@ -13,8 +13,9 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from typing import NamedTuple
 
 from rich import box
 from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
@@ -162,10 +163,66 @@ def view_table(console: Console, view: View) -> Table:
     return made
 
 
-def pick_lines(labels: Iterable[tuple[str, bool]]) -> Iterator[str]:
-    """Numbered picks as markup lines."""
-    for n, (label, best) in enumerate(labels, 1):
-        yield f"  [bold {YOU}]{n})[/] {escape(label)}" + (f" [{WARN}](my pick)[/]" if best else "")
+class Pick(NamedTuple):
+    """One numbered option: its name, what it does and how much it is."""
+
+    label: str
+    about: str = ""
+    size: str = ""
+    best: bool = False
+
+
+def pick_lines(console: Console, picks: Sequence[Pick], start: int = 1) -> Iterator[Text]:
+    """Numbered options, always laid out the same way (ADR-050): the number and the name,
+    how much it is in one column beside the names, and under it in grey what it does."""
+    room = width(console)
+    digits = len(str(start + len(picks) - 1))
+    indent = " " * (digits + 4)  # under the name
+    names = [Text(p.label, style="bold" if p.about or p.size else "") for p in picks]
+    for name, p in zip(names, picks, strict=True):
+        if p.best:
+            name.append(" (my pick)", style=f"not bold {WARN}")
+    column = max((n.cell_len for n, p in zip(names, picks, strict=True) if p.size), default=0)
+    longest = max((len(p.size) for p in picks), default=0)
+    beside = len(indent) + column + 3 + longest <= room  # else the size goes under the name
+    for n, (name, p) in enumerate(zip(names, picks, strict=True), start):
+        number = Text.assemble((f"  {n:>{digits}}) ", f"bold {YOU}"))
+        if p.size and beside:
+            name.append(" " * (column - name.cell_len + 3)).append(p.size, style="not bold")
+        yield _hanging(console, number, name, indent)
+        if p.size and not beside:
+            yield Text(indent + p.size)
+        if p.about:
+            yield _hanging(console, Text(indent), Text(p.about, style=QUIET), indent)
+
+
+def _hanging(console: Console, first: Text, body: Text, indent: str) -> Text:
+    """``body`` after ``first``, its next lines starting under it."""
+    lines = body.wrap(console, max(20, width(console) - len(indent)))
+    return Text("\n" + indent, end="\n").join([first + lines[0], *lines[1:]]) if lines else first
+
+
+def ask_box(
+    console: Console, asks: str, facts: Sequence[tuple[str, str]], picks: Sequence[Pick]
+) -> Panel:
+    """The amber box: what Sentinel wants to do, the facts one under the other, then the
+    answers in the same layout as every other list of options."""
+    grid = Table.grid(padding=(0, 3, 0, 0))
+    grid.add_column(style=QUIET, no_wrap=True)
+    grid.add_column(overflow="fold")
+    for name, value in facts:
+        grid.add_row(name, Text(value))
+    parts: list[RenderableType] = [Text(asks, style="bold")]
+    if facts:
+        parts += [Text(), grid]
+    if picks:
+        names = Table.grid(padding=(0, 3, 0, 0))
+        names.add_column(no_wrap=True)
+        names.add_column(style=QUIET, overflow="fold")
+        for n, p in enumerate(picks, 1):
+            names.add_row(Text.assemble((f"{n}) ", f"bold {YOU}"), (p.label, "bold")), p.about)
+        parts += [Text(), names]
+    return panel(console, Group(*parts), "Your OK is needed", ask=True)
 
 
 # -- one line per step -------------------------------------------------------------------

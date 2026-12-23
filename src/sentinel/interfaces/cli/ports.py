@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from urllib.parse import urlparse
 
-from rich.console import Console, Group
+from rich.console import Console
 from rich.markup import escape
 from rich.prompt import Prompt
 from rich.text import Text
@@ -16,8 +16,8 @@ from sentinel.interfaces.cli.look import (
     QUIET,
     WARN,
     WORKING,
-    YOU,
-    panel,
+    Pick,
+    ask_box,
     sign,
     speaker,
     step_line,
@@ -51,24 +51,26 @@ class ConsoleApprovalPort:
             if key in self._always:
                 return ApprovalDecision.ALLOW
             with WORKING.paused():
-                answer = self._ask(approval_text(request), host)
+                # A question about one piece of work has no "always": it is asked once.
+                answer = self._ask(request, "" if request.permission == "review" else host)
             if answer in ("3", "a"):
                 self._always.add(key)
             allowed = answer in ("1", "3", "y", "a")
             return ApprovalDecision.ALLOW if allowed else ApprovalDecision.DENY
 
-    def _ask(self, text: str, host: str) -> str:
-        """The question in the one amber box, then the answer on the typing line."""
+    def _ask(self, request: ApprovalRequest, host: str) -> str:
+        """The question in the one amber box, then the answer on the typing line. ``host``
+        is the site or app that "yes, always" would be for, "" when there is none."""
         c = self._console
-        picks = (
-            f"[bold {YOU}]1[/] Yes, once    [bold {YOU}]2[/] No    "
-            f"[bold {YOU}]3[/] Yes, for {escape(host)} until I close Sentinel"
-        )
-        body = [Text.from_markup(text)]
-        if not self._assume_no:
-            body += [Text(), Text.from_markup(picks)]
+        picks = [
+            Pick("Yes", "Do it this one time." if host else "Start now."),
+            Pick("No", "Nothing happens. Enter alone means No."),
+        ]
+        if host:
+            picks.append(Pick("Always", f"Yes to all like this on {host} until I close Sentinel."))
+        asks, facts = approval_parts(request)
         c.print()
-        c.print(panel(c, Group(*body), "Your OK is needed", ask=True))
+        c.print(ask_box(c, asks, facts, [] if self._assume_no else picks))
         if self._assume_no:
             c.print(f"[{BAD}]Not done[/]: nobody is here to say yes.")
             return "2"
@@ -76,7 +78,7 @@ class ConsoleApprovalPort:
         try:
             return _Answer.ask(
                 speaker("you"),
-                choices=["1", "2", "3", "y", "n", "a"],
+                choices=["1", "2", "y", "n", *(["3", "a"] if host else [])],
                 default="2",
                 show_choices=False,
                 show_default=False,
@@ -90,23 +92,24 @@ class ConsoleApprovalPort:
 _ENV_WORDS = {"production": "live", "staging": "test", "local": "local"}
 
 
-def approval_text(request: ApprovalRequest) -> str:
-    """``Sentinel wants to click button "Delete invoice" on your test site. This deletes
-    data.`` plus a dim line with the page address and locator (ADR-026)."""
+def approval_parts(request: ApprovalRequest) -> tuple[str, list[tuple[str, str]]]:
+    """``Sentinel wants to click button "Delete invoice" on your test site.`` and the facts
+    to decide on: what it does, how much, where (page address and locator, ADR-026)."""
     action = request.plain or request.action.replace("_", " ")
     action = action[:1].lower() + action[1:]
     env = next((w for k, w in _ENV_WORDS.items() if k in request.reason), "")
     site = f" on your {env} site" if env else ""
-    text = f"Sentinel wants to {escape(action)}{site}."
-    if request.effect:
-        effect = request.effect.removeprefix("it ")
-        text += f" This {escape(effect)}."
-    where = request.where or request.target
-    if where:
-        text += f"\n[{QUIET}]{escape(where)}[/]"
-    if DETAILS.is_set():
-        text += f"\n[{QUIET}]{escape(request.action)}: {escape(request.reason)}[/]"
-    return text
+    effect = request.effect.removeprefix("it ")
+    # What the target says is already there in plain words when the request has a detail.
+    where = request.where or ("" if request.plain and request.detail else request.target)
+    facts = [
+        ("What it does", effect[:1].upper() + effect[1:]),
+        ("Exactly", request.detail),
+        ("How much", request.size),
+        ("Where", where),
+        ("Details", f"{request.action}: {request.reason}" if DETAILS.is_set() else ""),
+    ]
+    return f"Sentinel wants to {action}{site}.", [(n, v) for n, v in facts if v]
 
 
 def step_outcome(event: ProgressEvent) -> tuple[str, str]:

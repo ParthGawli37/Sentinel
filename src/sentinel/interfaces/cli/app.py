@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -1459,11 +1459,13 @@ def _offer_unfinished(services: Services) -> str:
     opened = ""
     for item in services.resume.unfinished():
         console.print(f"\n[bold yellow]Unfinished:[/] {item.title}")
-        console.print("  1 Continue  2 Show what was done  3 Leave it")
+        go_on = look.Pick("Continue", "I go on with what is left and skip what is done.")
+        leave = look.Pick("Leave it", "Nothing runs. You can continue it later.")
+        _show_picks([go_on, look.Pick("Show what was done", "You read it, then decide."), leave])
         choice = _pick(3, "  Pick", default=1)
         if choice == 2:
             console.print(item.details)
-            console.print("  1 Continue  2 Leave it")
+            _show_picks([go_on, leave])
             choice = 1 if _pick(2, "  Pick", default=1) == 1 else 3
         if choice == 3:
             services.resume.leave(item.project, item.job_id)
@@ -1664,9 +1666,13 @@ def _show_reply(reply: ChatReply) -> list[ChatOption]:
         _say(reply.text, kind=reply.kind)
     if reply.options:
         console.print()
-    for line in look.pick_lines((o.label, o.recommended) for o in reply.options):
-        console.print(line, highlight=False)
+    _show_picks([look.Pick(o.label, o.about, o.size, o.recommended) for o in reply.options])
     return reply.options
+
+
+def _show_picks(picks: Sequence[look.Pick]) -> None:
+    for line in look.pick_lines(console, picks):
+        console.print(line, highlight=False)
 
 
 _PICKS = re.compile(r"^\d+(?:\s*(?:,|;|&|\+|then|and|\s)\s*\d+)*$", re.IGNORECASE)
@@ -1806,13 +1812,13 @@ def _show_settings(services: Services, project: str) -> None:
     rows = services.settings.lines(project)
     width = max(len(r.label) for r in rows)
     body = "\n".join(
-        f"[bold cyan]{n}[/]  {r.label:<{width}}  {escape_markup(r.value)}"
+        f"[bold cyan]{n})[/] {r.label:<{width}}  {escape_markup(r.value)}"
         for n, r in enumerate(rows, 1)
     )
     console.print(
         look.panel(
             console,
-            f"{body}\n[bold cyan]0[/]  Done: restart Sentinel and go back to the chat",
+            f"{body}\n[bold cyan]0)[/] Done: restart Sentinel and go back to the chat",
             "Settings mode",
         )
     )
@@ -1860,8 +1866,7 @@ def _pick_project(services: Services) -> str:
         console.print("No site is saved yet. Paste its URL in the chat first.")
         return ""
     console.print("Which site?")
-    for n, p in enumerate(projects, 1):
-        console.print(f"  {n}) {p.name}  [dim]{escape_markup(p.url)}[/]")
+    _show_picks([look.Pick(p.name, p.url) for p in projects])
     return projects[_pick(len(projects), "Site (number)") - 1].name
 
 
@@ -1892,22 +1897,19 @@ def _change_model(services: Services) -> None:
         console.print("Add an API key first (1).")
         return
     console.print("Which model do you want to change?")
-    for n, (_, what) in enumerate(MODEL_JOBS, 1):
-        console.print(f"  {n}) {what}")
+    _show_picks([look.Pick(what) for _, what in MODEL_JOBS])
     role, what = MODEL_JOBS[_pick(len(MODEL_JOBS), "Job (number)") - 1]
     provider = keys[0]
     if len(keys) > 1:
         console.print("From which provider?")
-        for n, name in enumerate(keys, 1):
-            console.print(f"  {n}) {name}")
+        _show_picks([look.Pick(name) for name in keys])
         provider = keys[_pick(len(keys), "Provider (number)") - 1]
     search = _ask_line(f"Part of the {provider} model's name (Enter = all)", optional=True)
     models = services.chat.find_models(provider, search.strip())
     if not models:
         console.print("No models match. Nothing changed.")
         return
-    for n, m in enumerate(models, 1):
-        console.print(f"  {n:>2}) {m}", highlight=False)
+    _show_picks([look.Pick(m) for m in models])
     model = models[_pick(len(models), "Model (number)") - 1]
     services.settings.use_model(role, provider, model)
     console.print(f"[green]Changed.[/] For {what}: {provider}:{model}", highlight=False)
