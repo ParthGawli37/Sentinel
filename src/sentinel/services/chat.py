@@ -64,6 +64,7 @@ from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskResult, TaskService
 from sentinel.services.typeahead import JOBS, TypeAhead
 from sentinel.services.typed_login import HIDDEN, asks_for_more, find_password, find_user, hide
+from sentinel.services.view import Cell, Fact, Standing, Tone, View
 from sentinel.services.words import plain_command
 from sentinel.workspace.knowledge import KnowledgeStore, NavItem, NavStatus, matches
 from sentinel.workspace.logins import LoginStore
@@ -966,6 +967,7 @@ class ChatReply(BaseModel):
     login: LoginAsk | None = None  # the terminal asks for this login now, hidden
     streamed: str = ""  # the text already shown while it was written (ADR-040)
     talk: bool = False  # a conversation, not the result of a job: options stay on topic
+    view: View | None = None  # the same as a box or a table, for a screen (ADR-050)
 
     @property
     def went_on(self) -> bool:
@@ -1731,19 +1733,23 @@ class ChatService:
     def welcome(self, session: ChatSession) -> ChatReply:
         """The first options shown, before the person types anything."""
         if session.project:
-            since = self.picture(session.project).since_lines()
+            pic = self.picture(session.project)
+            since = pic.since_lines()
+            bugs = self._with(session.project, lambda p: len(_open_bugs(p)))
             lead = (
                 ("Since last time:\n" + "\n".join(f"- {line}" for line in since) + "\n")
                 if since
                 else ""
             )
-            return ChatReply(
-                kind="command",
-                project=session.project,
-                text=f"Project {session.project}. {self.login_line(session.project)}\n"
-                f"{lead}What should we look at? These are my picks, with why:",
-                options=self._starters(session),
+            options = self._starters(session)
+            text = (
+                f"Project {session.project}. {self.login_line(session.project)}\n"
+                f"{lead}What should we look at? These are my picks, with why:"
             )
+            return ChatReply(
+                kind="command", project=session.project, text=text, options=options,
+                view=_welcome_view(text, session.project, pic, bugs, options),
+            )  # fmt: skip
         options = [
             ChatOption(label=f"Open {p.name} ({p.url or 'no URL'})", command=f"/open {p.name}")
             for p in self.projects()
@@ -1754,6 +1760,22 @@ class ChatService:
         return ChatReply(
             kind="command", text="Paste a site URL to test, or pick one:", options=options
         )
+
+    def standing(self, session: ChatSession) -> Standing:
+        """Project, kind of site, role and open bugs, for the status bar (ADR-050)."""
+        if not session.project:
+            return Standing()
+        targets = self._projects.get(session.project).targets
+        kind = ""
+        if targets:
+            t = targets[0]
+            what = "app" if t.url.startswith("android://") else "site"
+            kind = {"production": f"live {what}", "staging": f"test {what}",
+                    "local": f"local {what}"}.get(t.env.value, t.env.value)  # fmt: skip
+            if not t.kind_confirmed:
+                kind = f"{what}, look only"
+        bugs = self._with(session.project, lambda p: len(_open_bugs(p)))
+        return Standing(project=session.project, site=kind, role=session.acting, open_bugs=bugs)
 
     def type_ahead(self, session: ChatSession) -> TypeAhead:
         """What the person may be about to type, from this project's own records
@@ -1942,6 +1964,8 @@ class ChatService:
             reply.options = _new_choices(session, reply.options)
         session.shown = [*session.shown, *(o.command for o in reply.options)][-12:]
         reply.text = clean_text(reply.text)  # plain words on screen (ADR-026)
+        if reply.view is not None:
+            reply.view = reply.view.cleaned(clean_text)
         if reply.kind == "answer" and session.streamed:
             reply.streamed = session.streamed
         return reply if reply.kind == "exit" else self._said(session, reply)
@@ -2928,11 +2952,23 @@ class ChatService:
         lines = [f"{len(design.cases)} test cases in {len(groups)} scenario(s):"]
         for scenario, items in groups.items():
             lines += [f"Scenario: {scenario}", *items]
+        view = View(
+            text="\n".join(lines),
+            lead=lines[0],
+            columns=["Case", "Priority", "What it checks", "Scenario"],
+            rows=[
+                [Cell(text=c.id), _priority(c), Cell(text=c.title),
+                 Cell(text=c.scenario or "General", tone=Tone.QUIET)]
+                for c in design.cases
+            ],
+            wide=2,
+        )  # fmt: skip
         return ChatReply(
             kind="qa",
             ran=True,
             task_id=design.task_id,
             text="\n".join(lines),
+            view=view,
             options=[
                 ChatOption(
                     label=f"Run all {len(design.cases)} cases now (one yes for the whole run)",
@@ -2941,7 +2977,7 @@ class ChatService:
                 ),
                 ChatOption(label="Save them as an Excel file", command="/export excel"),
                 ChatOption(label="Save them as a Word document", command="/export word"),
-                ChatOption(label="Show the steps of every case", command="/cases"),
+                ChatOption(label="Show the steps of every case", command="/cases steps"),
             ],
         )
 
@@ -3361,8 +3397,10 @@ class ChatService:
         name, _, arg = text[1:].partition(" ")
         name, arg = name.lower(), arg.strip()
 
-        def done(body: str, options: list[ChatOption] | None = None) -> ChatReply:
-            return ChatReply(kind="command", text=body, options=options or [])
+        def done(
+            body: str, options: list[ChatOption] | None = None, view: View | None = None
+        ) -> ChatReply:
+            return ChatReply(kind="command", text=body, options=options or [], view=view)
 
         def need(what: str) -> str:
             if not arg:
@@ -3517,13 +3555,16 @@ class ChatService:
             case "suggest":
                 return self._suggest(session, sink)
             case "status":
-                return done(self._with(project, _runs) or "No runs yet.")
+                body, view = self._with(project, lambda p: (_runs(p), _runs_view(p)))
+                return done(body or "No runs yet.", view=view if body else None)
             case "findings":
-                return done(self._with(project, _findings) or "No findings yet.")
+                body, view = self._with(project, lambda p: (_findings(p), _bugs_view(p)))
+                return done(body or "No findings yet.", view=view)
             case "cases":
+                body, view = self._with(project, lambda p: (_case_steps(p), _cases_view(p)))
                 return done(
-                    self._with(project, _case_steps)
-                    or 'No test cases yet. Say "write test cases for AREA".'
+                    body or 'No test cases yet. Say "write test cases for AREA".',
+                    view=view if body and arg != "steps" else None,
                 )
             case "verify" | "reject":
                 status = Verification.VERIFIED if name == "verify" else Verification.REJECTED
@@ -3846,7 +3887,7 @@ def _run_choices(file: str = "") -> list[ChatOption]:
         ChatOption(label="Run with the review's fixes (one yes)", command=f"/runfile fixed{tail}",
                    recommended=True),
         ChatOption(label="Run exactly as written (one yes)", command=f"/runfile asis{tail}"),
-        ChatOption(label="Show every step first", command="/cases"),
+        ChatOption(label="Show every step first", command="/cases steps"),
     ]  # fmt: skip
 
 
@@ -3869,7 +3910,7 @@ def _import_reply(got: ImportSummary, review: CaseReview) -> ChatReply:
         options = [
             ChatOption(label="Run them in this order (one yes)", command="/runfile asis",
                        recommended=True),
-            ChatOption(label="Show every step first", command="/cases"),
+            ChatOption(label="Show every step first", command="/cases steps"),
         ]  # fmt: skip
         return ChatReply(kind="command", text="\n".join(lines), options=options)
     lines.append(f"Senior QA review before running: {len(review.issues)} weak spots.")
@@ -3880,9 +3921,81 @@ def _import_reply(got: ImportSummary, review: CaseReview) -> ChatReply:
     options = [
         ChatOption(label="Run exactly as written (one yes)", command="/runfile asis",
                    recommended=True),
-        ChatOption(label="Show every step first", command="/cases"),
+        ChatOption(label="Show every step first", command="/cases steps"),
     ]  # fmt: skip
     return ChatReply(kind="command", text="\n".join(lines), options=options)
+
+
+_RECHECK = {
+    "reproduced": "re-check repeated the same steps and saw it again: a real bug",
+    "not reproduced": "re-check could not repeat it: likely flaky or timing",
+    "could not replay": "re-check could not replay the steps: the page changed",
+}
+
+
+def _run_view(text: str, run: QaRunResult) -> View:
+    """The result of a run as a box with the counts and one row per case (ADR-050)."""
+    said = {
+        "passed": Cell(text="passed", tone=Tone.GOOD),
+        "failed": Cell(text="failed", tone=Tone.BAD),
+    }
+    unrun = Cell(text="could not run", tone=Tone.WARN)
+    results = [said.get(v.run.status.value, unrun) for v in run.runs]
+    counts = [
+        c.model_copy(update={"text": f"{n} {c.text}"})
+        for c in (*said.values(), unrun)
+        if (n := results.count(c))
+    ]
+    rows: list[list[Cell]] = []
+    for v, result in zip(run.runs, results, strict=True):
+        why = ""
+        if result.tone is not Tone.GOOD:
+            why = " ".join(v.run.actual.split())[:240] or "no details recorded"
+            if v.run.recheck.value:
+                why += f". {_RECHECK.get(v.run.recheck.value, v.run.recheck.value)}"
+        rows.append([Cell(text=v.case.id), result, Cell(text=v.case.title, note=why)])
+    files = [("Report", run.report), ("Excel", run.excel)]
+    return View(
+        text=text,
+        title="Test run finished",
+        counts=counts,
+        facts=[
+            Fact(name=n, value=Cell(text=str(f), tone=Tone.QUIET), whole=True)
+            for n, f in files
+            if f
+        ],
+        columns=["Case", "Result", "What was tested"],
+        rows=rows,
+        wide=2,
+    )
+
+
+def _welcome_view(
+    text: str, project: str, pic: QualityPicture, bugs: int, options: Sequence[ChatOption]
+) -> View:
+    """The start box: the project, what happened last time, what is open, what is next."""
+    facts = [Fact(name="Project", value=Cell(text=project))]
+    for line in pic.since_lines():
+        for start, name in (("Last run ", "Last time"), ("Changed: ", "Changed")):
+            if line.startswith(start):
+                facts.append(Fact(name=name, value=Cell(text=line.removeprefix(start))))
+    unchecked = f" ({pic.open_findings} not checked yet)" if pic.open_findings else ""
+    left = [
+        f"{n} {what}{'' if n == 1 else 's'}{more}"
+        for n, what, more in (
+            (bugs, "bug", unchecked),
+            (len(pic.failing), "test case", " failing"),
+            (len(pic.flaky), "test case", " flaky"),
+            (len(pic.roles_unchecked), "role", " never checked"),
+        )
+        if n
+    ]
+    if left:
+        facts.append(Fact(name="Still open", value=Cell(text=", ".join(left), tone=Tone.WARN)))
+    title = "Welcome back" if len(facts) > 1 else "Ready"
+    if options:
+        facts.append(Fact(name="Next", value=Cell(text=f"1) {options[0].label}")))
+    return View(text=text, title=title, facts=facts, first_only=True)
 
 
 def _qa_reply(run: QaRunResult) -> ChatReply:
@@ -3897,11 +4010,7 @@ def _qa_reply(run: QaRunResult) -> ChatReply:
         cause = " ".join(v.run.actual.split())[:240] or "no details recorded"
         lines.append(f"  {v.case.id}: {cause}")
         if v.run.recheck.value:
-            note = {
-                "reproduced": "re-check repeated the same steps and saw it again: a real bug",
-                "not reproduced": "re-check could not repeat it: likely flaky or timing",
-                "could not replay": "re-check could not replay the steps: the page changed",
-            }.get(v.run.recheck.value, v.run.recheck.value)
+            note = _RECHECK.get(v.run.recheck.value, v.run.recheck.value)
             lines.append(f"    re-check: {note}")
     if run.report:
         lines.append(f"Report: {run.report}\nExcel: {run.excel}")
@@ -3912,7 +4021,11 @@ def _qa_reply(run: QaRunResult) -> ChatReply:
         ChatOption(label="Run the cases again", command="/runcases"),
     ]
     options.sort(key=lambda o: not o.recommended)
-    return ChatReply(kind="qa", ran=True, report=run.report, options=options, text="\n".join(lines))
+    text = "\n".join(lines)
+    return ChatReply(
+        kind="qa", ran=True, report=run.report, options=options, text=text,
+        view=_run_view(text, run),
+    )  # fmt: skip
 
 
 def _host(url: str) -> str:
@@ -3955,6 +4068,59 @@ def _bug_count(bugs: Sequence[Finding]) -> str:
 
 
 _STATE = {Verification.VERIFIED: "confirmed", Verification.UNVERIFIED: "not confirmed yet"}
+
+
+def _runs_view(p: Project, limit: int = 8) -> View:
+    tones = {TaskStatus.DONE: Tone.GOOD, TaskStatus.FAILED: Tone.BAD}
+    return View(
+        text=_runs(p, limit),
+        lead="The latest runs, newest first.",
+        columns=["Run", "How it ended", "What was asked"],
+        rows=[
+            [Cell(text=t.id), Cell(text=t.status.value, tone=tones.get(t.status, Tone.WARN)),
+             Cell(text=t.instruction.splitlines()[0][:80], note=t.summary[:120])]
+            for t in HistoryStore(p.db, p.log_dir).list(limit)
+        ],
+        wide=2,
+    )  # fmt: skip
+
+
+def _open_bugs(p: Project) -> list[Finding]:
+    return [b for b in FindingStore(p.db).bugs() if b.status is not Verification.REJECTED]
+
+
+_SEVERITY_TONE = {
+    Severity.CRITICAL: Tone.BAD,
+    Severity.HIGH: Tone.BAD,
+    Severity.MEDIUM: Tone.WARN,
+}
+
+
+def _bugs_view(p: Project) -> View | None:
+    """The open bugs as a table, in the order of ``_findings``."""
+    bugs = _open_bugs(p)
+    if not bugs:
+        return None
+    text = _findings(p)
+    lines = text.splitlines()
+    return View(
+        text=text,
+        lead=lines[0],
+        columns=["Bug", "How bad", "What is wrong", "Checked?"],
+        rows=[
+            [
+                Cell(text=b.code),
+                Cell(text=b.severity.value.title(),
+                     tone=_SEVERITY_TONE.get(b.severity, Tone.QUIET), rating=True),
+                Cell(text=b.title, note=f"seen {b.seen} times" if b.seen > 1 else ""),
+                Cell(text="real", tone=Tone.GOOD) if b.status is Verification.VERIFIED
+                else Cell(text="not yet", tone=Tone.QUIET),
+            ]
+            for level in Severity for b in bugs if b.severity is level
+        ],
+        wide=2,
+        after=lines[-1] if lines[-1].endswith("rejected as not a bug.") else "",
+    )  # fmt: skip
 
 
 def _findings(p: Project) -> str:
@@ -4019,6 +4185,31 @@ def _cases(p: Project, limit: int = 20) -> str:
         + (f" ({c.area}: {c.scenario})" if c.scenario else f" ({c.area})" if c.area else "")
         for c in CaseStore(p.db).list()[-limit:]
     )
+
+
+def _priority(case: TestCase) -> Cell:
+    tones = {Priority.HIGH: Tone.WARN, Priority.MEDIUM: Tone.PLAIN}
+    tone = tones.get(case.priority, Tone.QUIET)
+    return Cell(text=case.priority.value.title(), tone=tone, rating=True)
+
+
+def _cases_view(p: Project, limit: int = 20) -> View:
+    every = CaseStore(p.db).list()
+    cases = every[-limit:]
+    shown = f"The last {len(cases)} of {len(every)}" if len(every) > limit else f"{len(cases)}"
+    return View(
+        text=_case_steps(p, limit),
+        lead=f"{shown} test case{'' if len(every) == 1 else 's'}.",
+        columns=["Case", "Priority", "What it checks", "Status"],
+        rows=[
+            [Cell(text=c.id), _priority(c), Cell(text=c.title),
+             Cell(text=c.status.value,
+                  tone=Tone.GOOD if c.status is CaseStatus.APPROVED else Tone.QUIET)]
+            for c in cases
+        ],
+        wide=2,
+        after='Say "show the steps" to read every step.',
+    )  # fmt: skip
 
 
 def _case_steps(p: Project, limit: int = 20) -> str:

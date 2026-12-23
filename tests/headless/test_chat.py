@@ -430,7 +430,7 @@ def test_demo_schedule_and_case_options(tmp_path: Path) -> None:
         "/runall",
         "/export excel",
         "/export word",
-        "/cases",
+        "/cases steps",
     ]
     assert "Scenario: Home" in drafted.text
     assert say("/export excel").text.endswith("cases.xlsx")

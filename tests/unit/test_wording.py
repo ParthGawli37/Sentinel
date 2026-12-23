@@ -148,7 +148,7 @@ def test_approval_text_says_the_effect_and_where() -> None:
     assert "Sentinel wants to http get." in bare and "https://o.test" in bare
 
 
-def test_step_lines_are_plain_with_a_dim_where_line() -> None:
+def test_a_step_is_one_plain_line_with_where() -> None:
     out = io.StringIO()
     sink = ConsoleProgressSink(Console(file=out, width=200))
     now = datetime.now(UTC)
@@ -173,7 +173,7 @@ def test_step_lines_are_plain_with_a_dim_where_line() -> None:
         )
     )
     text = out.getvalue()
-    assert '> Click link "Roles" ...' in text and "#nav-roles" in text and "  done" in text
+    assert '√ Click link "Roles"' in text and "#nav-roles" in text and text.count("\n") == 1
     assert "browser_click" not in text and "e26" not in text and "ev_" not in text
     DETAILS.set()
     try:

@@ -11,9 +11,9 @@ comic character. The lettering is drawn as shapes, so no font is needed.
 | `sentinel-wordmark-dark.svg` | SENTINEL lettering for light backgrounds |
 | `sentinel-banner.svg`, `.png` | Face and lettering side by side |
 | `sentinel-poster.svg`, `.png` | Face above the lettering |
-| `terminal-start.png` | Preview of the terminal logo, with example data |
+| `terminal-start.png` | The terminal start screen |
 
-The terminal logo itself is in `src/sentinel/interfaces/cli/logo_art.py`.
+The terminal logo itself is in `src/sentinel/interfaces/cli/logo.py`.
 
 | Colour | Value | Where |
 |---|---|---|

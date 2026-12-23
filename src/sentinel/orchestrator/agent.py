@@ -260,6 +260,7 @@ class Agent:
                 seq += 1
                 try:
                     args = parse_arguments(call.arguments)
+                    args.pop("at", None)  # only a replay may aim by saved locators
                 except (ValueError, json.JSONDecodeError) as exc:
                     messages.append(
                         Message(
@@ -269,7 +270,9 @@ class Agent:
                         )
                     )
                     continue
-                key = json.dumps([call.name, args], sort_keys=True)
+                # A new reason does not make the same action a new one.
+                same = {k: v for k, v in args.items() if k != "why"}
+                key = json.dumps([call.name, same], sort_keys=True)
                 tries, fails = recent.count(key), failed.count(key)
                 plain, where = self._pipeline.describe(call.name, args)
                 started: dict[str, object] = {

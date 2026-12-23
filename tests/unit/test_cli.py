@@ -307,7 +307,7 @@ def test_chat_command(home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyP
     )
     assert out.exit_code == 0, out.output
     assert "No runs yet" in out.output and "passed: Home page loads." in out.output
-    assert "[done]" in out.output and "Bye." in out.output
+    assert "√ done" in out.output and "Bye." in out.output
     again = runner.invoke(cli.app, ["chat", "-p", "demo", "--resume"], input="")
     assert "check home" in again.output and "Bye." in again.output
 
@@ -323,11 +323,10 @@ def test_bare_sentinel_start_screen_setup_and_numbers(
     assert "▀▀▀▀" in out.output and "No model key is saved" in out.output
     assert "Skipped" in out.output and "Add a key first" in out.output
     assert "-> Open demo (https://demo.test)" in out.output
-    assert (
-        "Project demo. No saved login yet" in out.output and "What should we look at?" in out.output
-    )
+    assert "Ready" in out.output and "Project" in out.output  # the start box (ADR-050)
     assert "No runs yet." in out.output and "1) Save a test login" in out.output
-    assert "★ recommended" in out.output and "Bye." in out.output
+    assert "2)" not in out.output.split("Ready")[1]  # one suggestion, not a list
+    assert "(my pick)" in out.output and "Bye." in out.output
 
 
 def test_setup_saves_key_and_models(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -402,9 +401,11 @@ def test_settings_mode_changes_then_restarts_into_the_same_chat(
     assert "Settings mode" in out.output and "That is work for the chat" in out.output
     assert "Restarting Sentinel" in out.output and out.output.count("▀▀▀▀") >= 2
     before, after = out.output.split("Restarting Sentinel")
-    assert "browser hidden" in before and "browser shown live" in after
-    assert "chat nim:m2" in after and "nim, groq" in after
-    assert "you (demo)>" in after  # the same project, the same chat
+    assert "Browser window" in before and "Browser window" not in after
+    home_now = starts[-1].chat.home()
+    assert home_now.show_browser and home_now.routes["chat"][0] == "nim:m2"
+    assert home_now.keys == ["nim", "groq"]
+    assert "you (demo) >" in after  # the same project, the same chat
     assert "Bye." in after and "gsk_abcdefgh12345678" not in out.output
     assert len(starts) == 3  # the log at start-up, the chat, the restarted chat
     assert cli.DETAILS.is_set()
@@ -454,17 +455,16 @@ def test_leaving_settings_with_nothing_changed_goes_straight_back(
     assert "Restarting" not in out.output and "Bye." in out.output
 
 
-def test_logo_face_only_when_there_is_room(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_logo_face_only_when_there_is_room() -> None:
     from rich.console import Console
 
-    from sentinel.interfaces.cli import logo_art
+    from sentinel.interfaces.cli import logo
 
-    for art in (logo_art.FACE, logo_art.WORDMARK):  # a crooked row would bend the drawing
+    for art in (logo.FACE, logo.WORDMARK):  # a crooked row would bend the drawing
         assert len({len(row) for row in art.strip("\n").splitlines()}) == 1
     for width, rows in ((120, 13), (80, 5), (40, 1)):
         out = io.StringIO()
-        monkeypatch.setattr(cli, "console", Console(file=out, width=width))
-        cli._logo()  # type: ignore[attr-defined]
+        logo.show(Console(file=out, width=width))
         lines = out.getvalue().rstrip("\n").splitlines()
         assert len(lines) == rows and max(map(len, lines)) <= width
         # only signs the usual Windows cmd fonts have

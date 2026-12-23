@@ -82,6 +82,10 @@ class _Session:
         return ""
 
 
+def _aim(element: str, label: str) -> dict[str, object]:
+    return {"element": element, "label": label, "why": "step 1 of the test"}
+
+
 def _pipe(
     tmp_path: Path, env: EnvClass, approve: bool, grants: list[Permission]
 ) -> tuple[ToolPipeline, _Session, HeadlessApprovalPort, AuditLog]:
@@ -105,10 +109,10 @@ def test_unattended_run_on_staging_clicks_links_but_not_delete(tmp_path: Path) -
     # /auto grants Execute on test sites and cannot ask anybody (ADR-018).
     pipe, session, approvals, audit = _pipe(tmp_path, EnvClass.STAGING, False, [Permission.EXECUTE])
 
-    assert pipe.invoke("browser_click", {"element": "e1"}, CTX).ok
-    denied = pipe.invoke("browser_click", {"element": "e2"}, CTX)
+    assert pipe.invoke("browser_click", _aim("e1", "Employee List"), CTX).ok
+    denied = pipe.invoke("browser_click", _aim("e2", "Delete Selected"), CTX)
     assert denied.decision is Decision.DENY and "deletes data ('Delete')" in denied.text
-    paid = pipe.invoke("browser_double_click", {"element": "e3"}, CTX)
+    paid = pipe.invoke("browser_double_click", _aim("e3", "confirm-payment"), CTX)
     assert paid.decision is Decision.DENY and "moves money" in paid.text
     assert session.clicked == ["e1"]
     assert [r.permission for r in approvals.requests] == ["delete", "modify"]
@@ -118,14 +122,14 @@ def test_unattended_run_on_staging_clicks_links_but_not_delete(tmp_path: Path) -
 
 def test_a_person_can_allow_a_risky_click_on_staging(tmp_path: Path) -> None:
     pipe, session, _approvals, _ = _pipe(tmp_path, EnvClass.STAGING, True, [Permission.EXECUTE])
-    assert pipe.invoke("browser_click", {"element": "e2"}, CTX).ok
+    assert pipe.invoke("browser_click", _aim("e2", "Delete Selected"), CTX).ok
     assert session.clicked == ["e2"]
 
 
 def test_production_never_allows_a_delete_click_even_with_grants(tmp_path: Path) -> None:
     grants = [Permission.EXECUTE, Permission.DELETE]
     pipe, session, _approvals, _ = _pipe(tmp_path, EnvClass.PRODUCTION, True, grants)
-    obs = pipe.invoke("browser_click", {"element": "e2"}, CTX)
+    obs = pipe.invoke("browser_click", _aim("e2", "Delete Selected"), CTX)
     assert obs.decision is Decision.DENY and session.clicked == []
 
 

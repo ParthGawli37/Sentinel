@@ -66,7 +66,7 @@ def test_replay_heals_a_renamed_element_and_stops_when_it_is_gone(
         [
             "1. Search",
             call("browser_open", url=url + "/index.html"),
-            call("browser_click", element=button),
+            call("browser_click", element=button, label="Search", why="step 1: search"),
             call("finish", summary="Searched.", passed=True),
         ]
     )

@@ -169,7 +169,7 @@ def test_a_tap_needs_a_reason_and_the_element_it_names(tmp_path: Path) -> None:
     tap = next(s for s in specs if s.name == "android_tap")
     assert {"element", "label", "why"} <= set(tap.input_model.model_json_schema()["required"])
     for bad in ({}, {"label": "LOG IN"}, {"why": "sign in"}, {"label": " ", "why": "x"}):
-        with pytest.raises(ValidationError, match="why the task needs this"):
+        with pytest.raises(ValidationError, match=r"say in `(why|label)`"):
             tap.input_model.model_validate({"element": "a4", **bad})
     tap.input_model.model_validate({"element": "a4", "at": {"element": {"text": "LOG IN"}}})
 
@@ -180,7 +180,7 @@ def test_a_tap_needs_a_reason_and_the_element_it_names(tmp_path: Path) -> None:
         args = {"element": "a4", "label": name, "why": "step 2: sign in, the home screen opens"}
         tap.handler(tap.input_model.model_validate(args), ctx)
 
-    with pytest.raises(AdbError, match="a4 is now 'log in', not 'Bills'"):
+    with pytest.raises(AdbError, match="a4 is now 'LOG IN', not 'Bills'"):
         go("Bills")  # the ID is from an older screen
     assert not any(c[:3] == ["shell", "input", "tap"] for c in fake.calls)
     said = tap.input_model.model_validate({"element": "a4", "label": "LOG IN", "why": "sign in"})
