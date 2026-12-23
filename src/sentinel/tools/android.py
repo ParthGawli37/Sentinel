@@ -6,9 +6,9 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from sentinel.adapters.android.adb import AdbClient, AdbError, ScreenState, UiElement
@@ -21,6 +21,11 @@ from sentinel.workspace.locators import LocatorStore, best, clean, find, heal_no
 from sentinel.workspace.profiles import Target
 
 
+def _must_say(schema: dict[str, Any]) -> None:
+    """The model must give these; they have defaults only for older recorded steps."""
+    schema["required"] = [*schema.get("required", []), "label", "why"]
+
+
 class AppArgs(BaseModel):
     app: str = Field(
         default="",
@@ -28,12 +33,38 @@ class AppArgs(BaseModel):
     )
 
 
-class TapArgs(BaseModel):
+class AimedArgs(BaseModel):
+    """A touch needs a reason and a named element: never a random or trial one. A replay
+    of recorded steps (``at`` is set) finds its element by the saved locators instead."""
+
+    model_config = ConfigDict(json_schema_extra=_must_say)
+
     element: str = Field(description="Element ID from the latest screen, e.g. a3.")
+    label: str = Field(
+        default="",
+        description="That element's words exactly as listed on the latest screen, e.g. LOG IN. "
+        "For one listed without words: unnamed.",
+    )
+    why: str = Field(
+        default="",
+        description="Which step of the task this is for, and what you expect to happen.",
+    )
+
+    @model_validator(mode="after")
+    def _aimed(self) -> Self:
+        if getattr(self, "at", None) is None and not (self.label.strip() and self.why.strip()):
+            raise ValueError(
+                "say the element's name as listed on the screen and why the task needs this; "
+                "never touch something just to see what happens"
+            )
+        return self
 
 
-class TypeArgs(BaseModel):
-    element: str = Field(description="Element ID of a text field, e.g. a2.")
+class TapArgs(AimedArgs):
+    pass
+
+
+class TypeArgs(AimedArgs):
     text: str = Field(description="Text to type. Use only test data.")
 
 
@@ -43,6 +74,9 @@ class KeyArgs(BaseModel):
 
 class SwipeArgs(BaseModel):
     direction: str = Field(description="up (scroll down the page) or down.")
+
+
+UNNAMED_TAP = "Tap an unnamed control"
 
 
 class NoArgs(BaseModel):
@@ -150,8 +184,8 @@ def android_tools(
             el = adb.element(a.element)
         except AdbError:
             return f"Tap {a.element}", ""
-        label = el.text or el.desc or el.resource_id.rsplit("/", 1)[-1]
-        return f'Tap "{label}"', state.get("package", "")
+        where = " | ".join(t for t in (state["package"], a.why and f"Why: {a.why}") if t)
+        return (f'Tap "{_label(el)}"' if _label(el) else UNNAMED_TAP), where
 
     def risky(a: TapArgs) -> tuple[Permission, str] | None:
         """A tap that deletes, pays or sends needs more than Execute (ADR-024)."""
@@ -204,7 +238,8 @@ def android_tools(
         ),
         ToolSpec(
             "android_tap",
-            "Tap an element by its ID from the latest screen.",
+            "Tap one element the task needs, by its ID and name from the latest screen, with "
+            "the reason. One tap at a time: the IDs change after each.",
             TapArgs,
             Permission.EXECUTE,
             here,
@@ -238,6 +273,25 @@ def android_tools(
         ),
     ]
     return [_with_locators(spec, adb, locators) for spec in specs]
+
+
+def _label(e: UiElement) -> str:
+    return e.text or e.desc or e.resource_id.rsplit("/", 1)[-1]
+
+
+def _check_aim(adb: AdbClient, a: AimedArgs) -> None:
+    """The ID must still be the element that was meant: IDs change with every screen."""
+    label = " ".join(_label(adb.element(a.element)).lower().split())
+    name = " ".join(a.label.lower().split())
+    if not label:
+        same = name in ("unnamed", "")
+    else:  # the listing cuts long texts, so the start is enough
+        same = name == label or (len(name) >= 20 and label.startswith(name.rstrip(". ")))
+    if not same:
+        raise AdbError(
+            f"Not touched: {a.element} is now '{label or 'unnamed'}', not '{a.label}'. Read the "
+            "screen again and pick the element the task needs."
+        )
 
 
 AtMap = dict[str, dict[str, str]]
@@ -292,6 +346,8 @@ def _with_locators(spec: ToolSpec, adb: AdbClient, store: LocatorStore | None) -
                 notes.append(note)
                 if store is not None:
                     store.healed(page, _name(elements[hit[0]]), note)
+        else:
+            _check_aim(adb, a)
         used: AtMap = {}
         try:
             el = adb.element(str(a.element))

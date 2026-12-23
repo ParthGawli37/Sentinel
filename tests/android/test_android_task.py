@@ -61,9 +61,21 @@ def test_android_login_crash_is_found_with_evidence(android_home: Path) -> None:
             "1. install\n2. launch\n3. log in\n4. check",
             call("android_install"),
             call("android_launch", app="app"),
-            call("android_type", element="a2", text="qa@example.com"),
-            call("android_type", element="a3", text="secret1"),
-            call("android_tap", element="a4"),
+            call(
+                "android_type",
+                element="a2",
+                label="email",
+                why="sign in",
+                text="qa@example.com",
+            ),
+            call(
+                "android_type",
+                element="a3",
+                label="Password",
+                why="sign in",
+                text="secret1",
+            ),
+            call("android_tap", element="a4", label="LOG IN", why="sign in"),
             call(
                 "record_finding",
                 title="App crashes on login",
@@ -163,7 +175,7 @@ def test_android_taps_save_locators_and_a_replay_heals(
         [
             "1. launch\n2. log in",
             call("android_launch", app="app"),
-            call("android_tap", element="a4"),
+            call("android_tap", element="a4", label="LOG IN", why="sign in"),
             call("finish", summary="Tapped.", passed=True),
         ]
     )

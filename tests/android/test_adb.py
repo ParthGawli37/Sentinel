@@ -2,9 +2,16 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from sentinel.adapters.android import AdbClient, AdbError, find_adb, parse_devices, parse_ui
 from sentinel.adapters.android.adb import _subprocess_runner, escape_input_text
+from sentinel.policy import EnvClass
+from sentinel.runtime.cancellation import CancellationToken
+from sentinel.tools import ScreenTracker, android_tools
+from sentinel.tools.contract import ToolContext
+from sentinel.workspace.knowledge import KnowledgeStore
+from sentinel.workspace.profiles import ProjectProfile, ProjectStore, Target
 from tests.android.fake_adb import LOGIN_XML, PNG, FakeAdb
 
 
@@ -148,3 +155,36 @@ def test_only_the_apps_own_crashes_and_errors_count() -> None:
     assert adb.log_errors()[1]
     now["log"] = log[: log.index("E/AndroidRuntime( 2987)")]
     assert not adb.log_errors()[1]
+
+
+def test_a_tap_needs_a_reason_and_the_element_it_names(tmp_path: Path) -> None:
+    adb, fake = _client()
+    store = ProjectStore(tmp_path)
+    store.create(ProjectProfile(name="notes"))
+    project = store.open("notes")
+    target = Target(name="app", url="android://com.example.notes", env=EnvClass.LOCAL)
+    specs = android_tools(
+        adb, [target], KnowledgeStore(project.db), ScreenTracker(), settle=lambda: None
+    )
+    tap = next(s for s in specs if s.name == "android_tap")
+    assert {"element", "label", "why"} <= set(tap.input_model.model_json_schema()["required"])
+    for bad in ({}, {"label": "LOG IN"}, {"why": "sign in"}, {"label": " ", "why": "x"}):
+        with pytest.raises(ValidationError, match="why the task needs this"):
+            tap.input_model.model_validate({"element": "a4", **bad})
+    tap.input_model.model_validate({"element": "a4", "at": {"element": {"text": "LOG IN"}}})
+
+    adb.screen()
+    ctx = ToolContext(task_id="t", cancel=CancellationToken())
+
+    def go(name: str) -> None:
+        args = {"element": "a4", "label": name, "why": "step 2: sign in, the home screen opens"}
+        tap.handler(tap.input_model.model_validate(args), ctx)
+
+    with pytest.raises(AdbError, match="a4 is now 'log in', not 'Bills'"):
+        go("Bills")  # the ID is from an older screen
+    assert not any(c[:3] == ["shell", "input", "tap"] for c in fake.calls)
+    said = tap.input_model.model_validate({"element": "a4", "label": "LOG IN", "why": "sign in"})
+    assert tap.describe is not None and tap.describe(said) == ('Tap "LOG IN"', "Why: sign in")
+    go("log in")
+    assert any(c[:3] == ["shell", "input", "tap"] for c in fake.calls)
+    project.close()
