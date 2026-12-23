@@ -1,5 +1,7 @@
 # Sentinel
 
+![Sentinel: a green robot face with red eyes beside the thin SENTINEL lettering](docs/brand/sentinel-banner.png)
+
 A local, terminal-first QA agent. Give it a task in plain language; it drives a browser (and, later, an Android emulator), asks before risky actions, keeps evidence of everything it does and writes a report whose every finding links to that evidence.
 
 Status: early development. See [the week-one plan](docs/plan-week1.md) and [the blueprint](docs/blueprint.md).

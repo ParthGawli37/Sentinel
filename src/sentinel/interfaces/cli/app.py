@@ -39,6 +39,7 @@ from sentinel import __version__
 from sentinel.core.errors import SentinelError
 from sentinel.history.cases import CaseStatus, TestCase
 from sentinel.history.suites import Suite
+from sentinel.interfaces.cli import logo_art
 from sentinel.interfaces.cli.ports import (
     ASKING,
     DETAILS,
@@ -1217,28 +1218,6 @@ def cases_export(project: ProjectOpt) -> None:
 
 # -- chat --------------------------------------------------------------------------
 
-LOGO = r"""
- ███████ ███████ ███    ██ ████████ ██ ███    ██ ███████ ██
- ██      ██      ████   ██    ██    ██ ████   ██ ██      ██
- ███████ █████   ██ ██  ██    ██    ██ ██ ██  ██ █████   ██
-      ██ ██      ██  ██ ██    ██    ██ ██  ██ ██ ██      ██
- ███████ ███████ ██   ████    ██    ██ ██   ████ ███████ ███████"""
-
-# Sentinel's own guardian face (an original drawing): an armored faceplate with a
-# heavy brow, two glowing slit eyes ({eye} marks them) and a grille for a mouth.
-FACE = r"""
-     ▄▄▄█████████▄▄▄
-   ▄██▀▀▀▀▀▀▀▀▀▀▀▀▀██▄
-  ██  ▄▄▄▄▄▄▄▄▄▄▄▄▄  ██
-██  ██▀▀▀▄▄▄▄▄▄▄▀▀▀██  ██
-██  ██ {eye}▀▀▀{eye} ██  ██
-██  ██      █      ██  ██
-██  ▀█▄    ▐█▌    ▄█▀  ██
- ██   █▄ ▐▌▌▌▌▌▌ ▄█   ██
-  ▀█▄  ▀▀▄▄▄▄▄▄▄▀▀  ▄█▀
-     ▀▀▀▄▄▄▄▄▄▄▄▄▀▀▀"""
-EYE = "▄▄▄▄"
-
 GUIDE = (
     "[bold]Paste a site URL[/] or just tell me in your own words what to do. "
     "A [cyan]number[/] picks a suggestion ([yellow]★[/] = my pick).\n"
@@ -1393,28 +1372,9 @@ def _line_reader() -> LineReader | None:
 
 
 def _logo() -> None:
-    """The guardian face beside the word SENTINEL; above it in a narrow window."""
-    eye = f"[bold #e6ffb3]{EYE}[/][#00c853]"
-    face = [f"[#00c853]{f.replace('{eye}', eye)}[/]" for f in FACE.strip("\n").splitlines()]
-    colours = ["#87ff5f", "#5fff5f", "#00e676", "#00c853", "#00a844"]
-    word = [
-        f"[bold {c}]{line}[/]"
-        for line, c in zip(LOGO.strip("\n").splitlines(), colours, strict=False)
-    ]
-    plain = FACE.strip("\n").replace("{eye}", EYE).splitlines()
-    width = max(len(p) for p in plain) + 2
-    if console.width >= width + 4 + max(len(w) for w in LOGO.strip("\n").splitlines()):
-        top = (len(face) - len(word)) // 2
-        for i, line in enumerate(face):
-            pad = " " * (width - len(plain[i]))
-            j = i - top
-            right = word[j] if 0 <= j < len(word) else ""
-            console.print(f"{line}{pad}  {right}", highlight=False)
-        return
-    for line in face:
-        console.print(" " * 20 + line, highlight=False)
-    for line in word:
-        console.print(line, highlight=False)
+    """The robot face beside the word SENTINEL; only the word in a narrow window."""
+    for line in logo_art.logo(console.width):
+        console.print(line, no_wrap=True)
 
 
 def _print_log(view: LogView) -> None:
