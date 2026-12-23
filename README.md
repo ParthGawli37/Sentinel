@@ -102,6 +102,7 @@ Sentinel drives Android through ADB. No Appium is needed.
 
 **Easiest: drag the APK into Sentinel.** Type `sentinel`, drag the `.apk` file from Downloads into the window and press Enter. Sentinel reads the app's name and package from the file, asks once what kind of build it is (test build, live app or your own local build), then finds a phone or emulator, installs the app, opens it and takes a read-only first look. You get the usual numbered options.
 
+- **Sentinel's own phone** (Windows, recommended): the first time, Sentinel offers to set up Google's Android emulator for itself. One yes, about 2 GB to download, 12 GB of free disk; 16 GB of memory is advised and virtualisation must be on. After that it starts the phone, installs the app and closes the phone by itself. Say "hide the emulator", "show the emulator", "start with a fresh phone", "remove the emulator", "use my phone" or "use BlueStacks" (ADR-048).
 - **BlueStacks 5** is set up for you: Sentinel uses the ADB that comes with BlueStacks, asks once to turn on ADB in BlueStacks' settings (BlueStacks restarts), starts BlueStacks when it is closed and connects to it every time. If the settings file can't be changed, turn on ADB yourself in BlueStacks: Settings > Advanced > Android Debug Bridge.
 - **Android Studio emulator**: start a virtual device in Device Manager before you drop the APK. Sentinel finds ADB in `%LOCALAPPDATA%\Android\Sdk\platform-tools`.
 - **A phone**: plug it in with USB debugging on.

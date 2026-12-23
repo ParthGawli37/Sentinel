@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import re
@@ -106,9 +107,11 @@ _STYLE = {CheckStatus.OK: "green", CheckStatus.WARN: "yellow", CheckStatus.MISSI
 ProjectOpt = Annotated[str, typer.Option("--project", "-p", help="Project name.")]
 
 
-def _services(headless: bool | None = None) -> Services:
+def _services(headless: bool | None = None, *, unattended: bool = False) -> Services:
     """``headless`` None follows the saved /browser setting."""
-    return build_services(headless=headless)
+    services = build_services(headless=headless, unattended=unattended)
+    atexit.register(services.devices.close)  # the phone it opened closes with it (ADR-048)
+    return services
 
 
 def _fail(exc: SentinelError) -> typer.Exit:
@@ -682,8 +685,8 @@ def devices() -> None:
     if not found:
         console.print(
             "No devices. Open BlueStacks (turn on ADB in its Settings > Advanced) or start "
-            "an emulator in Android Studio. Or drag an APK into `sentinel`: it sets "
-            "BlueStacks up for you."
+            "an emulator in Android Studio. Or drag an APK into `sentinel`: it can set up "
+            "its own Android phone."
         )
         return
     table = Table("Serial", "State", "Model", "Emulator")
@@ -773,7 +776,7 @@ def watch(
     poll: Annotated[float, typer.Option(help="Seconds between checks for due tasks.")] = 30.0,
 ) -> None:
     """Run scheduled tasks unattended until Ctrl+C. Approval prompts are denied."""
-    services = _services()
+    services = _services(unattended=True)
     stop = threading.Event()
     cancel = CancellationToken()
     console.print(

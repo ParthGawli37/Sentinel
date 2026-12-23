@@ -61,6 +61,7 @@ def android_tools(
     *,
     settle: Callable[[], None] = lambda: time.sleep(0.8),
     locators: LocatorStore | None = None,
+    refresh: Callable[[str], str] = lambda _apk: "",
 ) -> list[ToolSpec]:
     apps = [t for t in targets if t.url.startswith("android://")]
     state = {"package": ""}
@@ -127,11 +128,17 @@ def android_tools(
         return ToolOutput(observation=f"Installed {Path(t.apk).name}: {result[-200:]}")
 
     def launch(a: AppArgs, ctx: ToolContext) -> ToolOutput:
-        pkg = package_of(app(a.app))
+        t = app(a.app)
+        pkg = package_of(t)
+        adb.device()  # starts Sentinel's own phone when that is the one in use (ADR-048)
+        note = refresh(t.apk or "")
         adb.clear_logs()
         adb.launch(pkg)
         state["package"] = pkg
-        return after(ctx, f"launched {pkg}")
+        out = after(ctx, f"launched {pkg}")
+        if note:
+            out.observation = f"{note}\n{out.observation}"
+        return out
 
     def read(_a: NoArgs, ctx: ToolContext) -> ToolOutput:
         return screen_output(adb.screen(), ctx, "screen")

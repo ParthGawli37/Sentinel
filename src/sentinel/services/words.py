@@ -193,6 +193,44 @@ _ROUTES: list[tuple[re.Pattern[str], str]] = [
     ),
 ]
 
+# Sentinel's own Android phone, or another device (ADR-048).
+_OWN_PHONE = (
+    r"(?:the\s+|your\s+(?:own\s+)?|sentinel(?:'?s)?\s+(?:own\s+)?)?(?:(?:built-?\s?in|android)\s+)*"
+    r"(?:phone|emulator)"
+)
+_ROUTES.extend(
+    [
+        (
+            _one(
+                rf"(?:use|switch\s+to|set\s*up|install|open|start|go\s+back\s+to)\s+{_OWN_PHONE}(?:\s+again)?"
+            ),
+            "/phone built-in",
+        ),
+        (
+            _one(
+                r"(?:use|switch\s+to|test\s+on)\s+my\s+(?:own\s+|real\s+|android\s+)*"
+                r"(?:phone|mobile|device)(?:\s+instead)?"
+            ),
+            "/phone phone",
+        ),
+        (
+            _one(r"(?:use|switch\s+to|go\s+back\s+to)\s+blue\s?stacks?(?:\s+instead)?"),
+            "/phone bluestacks",
+        ),
+        (_one(rf"show(?:\s+me)?\s+{_OWN_PHONE}(?:\s+window)?"), "/phone show"),
+        (_one(rf"(?:hide|don'?t\s+show)\s+{_OWN_PHONE}(?:\s+window)?"), "/phone hide"),
+        (_one(rf"(?:close|stop|turn\s+off)\s+{_OWN_PHONE}"), "/phone close"),
+        (
+            _one(
+                r"(?:start\s+(?:with|on)\s+|use\s+|give\s+me\s+)?a\s+(?:fresh|clean|new)\s+"
+                rf"(?:android\s+)?(?:phone|emulator)|(?:reset|wipe|clean)\s+{_OWN_PHONE}"
+            ),
+            "/phone fresh",
+        ),
+        (_one(rf"(?:remove|delete|uninstall)\s+{_OWN_PHONE}"), "/phone remove"),
+    ]
+)
+
 _ROUTES.append(
     (
         _one(

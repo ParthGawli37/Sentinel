@@ -1,6 +1,13 @@
 # Plan: Sentinel's own Android emulator
 
-Status: draft, 23 Dec 2026. Nothing is built until Parth approves it.
+Status: approved and built, 23 Dec 2026 (ADR-048). Step 3, the try on Parth's PC, is open.
+
+Changed while building:
+- **Size:** the download is 1.9 GB on Linux and about 2 GB on Windows, 5 GB unpacked. Sentinel
+  asks for 12 GB of free disk (Google advises 16).
+- **No Android CLI.** Sentinel downloads Google's files itself: it can show progress, carry on
+  after a break and check each file, and no extra program is needed.
+- **The chat waits during the one-time download.** Esc pauses it; asking again carries on.
 
 ## What Parth asked
 

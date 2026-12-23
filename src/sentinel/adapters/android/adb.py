@@ -188,10 +188,12 @@ class AdbClient:
         serial: str | None = None,
         run: Runner | None = None,
         on_empty: Callable[[AdbClient], None] | None = None,
+        pick: Callable[[AdbClient], str | None] | None = None,
     ) -> None:
         self._adb = adb
         self.serial = serial
         self._run = run or _subprocess_runner
+        self._pick = pick  # names the device the person chose, starting it if needed (ADR-048)
         self._on_empty = on_empty  # e.g. connect to BlueStacks when nothing is attached
         self._elements: dict[str, UiElement] = {}
         self.last_package = ""  # the app on the latest screen read
@@ -205,6 +207,10 @@ class AdbClient:
                 "platform-tools and add them to PATH)."
             )
         return self._adb
+
+    def use(self, adb: str) -> None:
+        """Use this ADB from now on (the one that came with Sentinel's own phone)."""
+        self._adb = adb
 
     def _call(self, *args: str, device: bool = True) -> bytes:
         cmd = [self._exe()]
@@ -237,6 +243,9 @@ class AdbClient:
     def device(self) -> str:
         if self.serial:
             return self.serial
+        if self._pick is not None and (chosen := self._pick(self)):
+            self.serial = chosen
+            return chosen
         ready = [d for d in self.devices() if d.state == "device"]
         if not ready and self._on_empty is not None:
             self._on_empty(self)
@@ -253,6 +262,13 @@ class AdbClient:
         if not apk.is_file():
             raise AdbError(f"APK not found: {apk}")
         return self._text("install", "-r", "-g", str(apk)).strip()
+
+    def has(self, package: str) -> bool:
+        """The app is installed on the device."""
+        try:
+            return "package:" in self._text("shell", "pm", "path", package)
+        except AdbError:  # pm answers with an error code when it is not there
+            return False
 
     def launch(self, package: str) -> None:
         self._call("shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1")

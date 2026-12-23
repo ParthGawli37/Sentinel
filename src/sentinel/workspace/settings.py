@@ -14,6 +14,9 @@ ROLES = ("planner", "actor", "backup", "chat")
 class Settings(BaseModel):
     roles: dict[str, list[str]] = Field(default_factory=dict[str, list[str]])
     show_browser: bool = False  # watch runs live in a browser window (/browser show)
+    # Android (ADR-048): "" until the person chose; built-in, phone, bluestacks or other.
+    phone: str = ""
+    show_phone: bool = True  # Sentinel's own phone in a window, or hidden
     details: bool = False  # also show the technical side of each step (/details on)
     debug: bool = False  # DEBUG lines in sentinel.log (/debug on)
     # Skill tier of each model, 1 = best (`sentinel models tier ROUTE N`, ADR-021).

@@ -544,6 +544,8 @@ HELP_WORDS = """Just tell me in your own words. For example:
               "how did the last run go", "give me the Excel", "make the report"
   Settings    "add a Groq key", "which API keys are set up?", "which models are you using?"
   Browser     "show me the browser", "run in the background"
+  Android     drop an .apk in: I use my own phone (set up once). "hide the emulator",
+              "start with a fresh phone", "use my phone", "use BlueStacks"
 Pick a numbered option by typing its number: options are only suggestions, what you type
 comes first. Nothing runs until you say yes. Esc stops a run; "bye" leaves.
 Grey text is my guess at the rest of your line: Tab takes it. Type a slash for settings."""
@@ -595,6 +597,8 @@ Commands:
   /settings           every setting in one place; done restarts Sentinel
   /keys [PROVIDER]    add or change an API key: nvidia, groq or openrouter
   /browser show|hide  watch runs live in a browser window, or keep it hidden
+  /phone built-in|phone|bluestacks  which Android phone to use
+  /phone show|hide|close|fresh|remove  Sentinel's own phone
   /logs [open]        Sentinel's own log (sentinel.log), or open its folder
   /debug on|off       also write DEBUG lines to the log
   /details on|off     also show each step's technical view (tool, arguments, evidence)
@@ -1157,6 +1161,8 @@ class ChatService:
         if devices:
             names = ", ".join(d.model or d.serial for d in devices)
             can.append(f"Android: {names} connected (tap, type, swipe, read screens)")
+        elif self._devices is not None and self._devices.own_phone():
+            can.append("Android: my own phone, closed now; I start it when a test needs it")
         elif devices is None:
             cannot.append("Android: ADB is not set up on this PC")
         else:
@@ -2568,6 +2574,63 @@ class ChatService:
         )
         return name
 
+    def _phone(
+        self,
+        what: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        cancel: CancellationToken | None,
+    ) -> str:
+        """Which Android phone to use, and Sentinel's own one (ADR-048)."""
+        devices = self._devices
+        if devices is None:
+            raise ConfigError("Android is not set up in this Sentinel.")
+        match what:
+            case "built-in":
+                devices.set_up(
+                    approvals,
+                    lambda text: sink.publish(ProgressEvent(kind="app.step", message=text)),
+                    cancel,
+                )
+                return "My own Android phone is open. Drop an app file (.apk) in to test it."
+            case "phone":
+                devices.choose("phone")
+                return "I'll use your own phone. Plug it in with USB debugging on."
+            case "bluestacks":
+                devices.choose("bluestacks")
+                return "I'll use BlueStacks for Android apps."
+            case "show" | "hide":
+                was_open = devices.show(what == "show")
+                now = "in a window" if what == "show" else "hidden"
+                closed = " I closed it; it opens that way next time." if was_open else ""
+                return f"My Android phone runs {now} from now on.{closed}"
+            case "close":
+                devices.close_phone()
+                return "My Android phone is closed. Its apps and logins are kept."
+            case "fresh" | "remove":
+                wipe = what == "fresh"
+                answer = approvals.request(
+                    ApprovalRequest(
+                        action=f"{'wipe' if wipe else 'remove'} the built-in phone",
+                        target="Sentinel's own phone",
+                        permission="delete",
+                        plain="wipe its own Android phone" if wipe else "remove its Android phone",
+                        effect="deletes the apps and logins on it"
+                        + ("" if wipe else ", and Android itself"),
+                        where="Your own phone and BlueStacks are not touched",
+                    )
+                )
+                if answer is not ApprovalDecision.ALLOW:
+                    return "OK, nothing changed."
+                if wipe:
+                    devices.fresh()
+                    return "Done. The next start is a phone as new (about a minute)."
+                return f"Removed. That freed {devices.remove():.1f} GB."
+            case _:
+                raise ConfigError(
+                    "Usage: /phone built-in|phone|bluestacks, or show|hide|close|fresh|remove"
+                )
+
     def _open_app(
         self,
         session: ChatSession,
@@ -2582,12 +2645,18 @@ class ChatService:
         if self._devices is None:
             raise ConfigError("Android is not set up in this Sentinel.")
         sink.publish(ProgressEvent(kind="app.step", message="Looking for a phone or emulator"))
-        ready = self._devices.ready(approvals)
+        ready = self._devices.ready(
+            approvals,
+            abis=info.abis,
+            tell=lambda text: sink.publish(ProgressEvent(kind="app.step", message=text)),
+            cancel=cancel,
+        )
         for note in ready.notes:
             sink.publish(ProgressEvent(kind="app.step", message=note))
         sink.publish(ProgressEvent(kind="app.step", message=f"Installing and opening {info.name}"))
         self._devices.open_app(Path(info.path), info.package)
-        opened = f"{info.name} is installed and open on {ready.serial}."
+        own = "my Android phone" if self._devices.is_own(ready.serial) else ready.serial
+        opened = f"{info.name} is installed and open on {own}."
         if self._investigate is not None:
             return self._opened(session, f"{lead} {opened}")
         look = self._tasks.run(
@@ -3304,6 +3373,8 @@ class ChatService:
         match name:
             case "exit" | "quit" | "q":
                 return ChatReply(kind="exit", text="Bye.")
+            case "phone":
+                return done(self._phone(arg.lower(), approvals, sink, cancel))
             case "around":
                 return done(self._surroundings_text(session))
             case "help" | "?":
