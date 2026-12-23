@@ -30,6 +30,12 @@ BlueStacks is made for games and has no supported way to run hidden that we know
 7. The project's APK is installed again on this phone when the file changed. It happens inside
    the `android_launch` tool, so policy, evidence and audit are as before.
 8. Wiping or removing the phone needs a yes (delete).
+9. **No tap without intent** (Parth, 23 Dec: "it shouldn't randomly tap"). On any Android
+   device, `android_tap` and `android_type` need the element's name and the reason. Without them
+   the call is refused before policy; if the name is not what that ID is now, nothing is touched
+   (IDs change with every screen, so a second tap from an old screen could hit something else).
+   The reason is shown, asked with and kept in the step's record. A look-only check never taps a
+   control that has no name. Replays aim by the saved locators, as before.
 
 ## Consequences
 

@@ -34,6 +34,7 @@ from sentinel.reporting.guide import AccessRow, PageSeen
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services.qa import QAService
 from sentinel.services.tasks import TaskService
+from sentinel.tools.android import UNNAMED_TAP
 from sentinel.workspace.profiles import Project, ProjectStore
 
 MAX_PAGES = 40
@@ -68,9 +69,10 @@ nothing is wrong)."""
 APP_PROMPT = """Investigate whether the Android app {app} works. It is installed and open.
 You are checking it on your own, look-only. Nobody gave you a test; find out.
 1. Read the screen with `android_screen`. Did the app start? Did it crash or freeze?
-2. Visit every tab, menu item and main screen once, up to {pages} screens: tap it,
-   read it, press back. On each screen look for crashes and logcat errors, error text,
-   blank or broken screens, cut-off text, and buttons, tabs or menus that do nothing.
+2. Visit every tab, menu item and main screen once, up to {pages} screens: tap it by
+   its name, read it, press back. Tap only what opens a screen or shows more; never tap
+   something just to see what happens. On each screen look for crashes and logcat errors,
+   error text, blank or broken screens, cut-off text, and buttons, tabs or menus that do nothing.
 3. If a login screen appears, stop there and say so (no typing).
 4. Record every defect you saw with `record_finding` (steps, expected, actual, the
    evidence of the step that showed it). Only what you saw, never a guess.
@@ -115,6 +117,8 @@ class LookOnlyApprovals:
             return ApprovalDecision.DENY
         if request.action == "browser_login":
             return ApprovalDecision.ALLOW
+        if request.plain == UNNAMED_TAP or re.fullmatch(r"Tap a\d+", request.plain):
+            return ApprovalDecision.DENY  # nobody can tell what it would do
         label = request.plain.partition(" ")[2]  # 'Click button "Save"' -> button "Save"
         return ApprovalDecision.DENY if _CHANGES.search(label) else ApprovalDecision.ALLOW
 

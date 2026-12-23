@@ -321,7 +321,9 @@ def test_drop_an_apk_pick_test_build_and_the_app_opens(tmp_path: Path) -> None:
         [
             "1. read the screen",
             call("android_screen"),
-            call("android_tap", element="a4"),  # refused: the first look is read-only
+            call(
+                "android_tap", element="a4", label="LOG IN", why="sign in"
+            ),  # refused: the first look is read-only
             call("finish", summary="A notes app with a sign-in screen.", passed=True),
             _j(
                 type="answer",
@@ -406,8 +408,12 @@ def test_drop_an_apk_and_it_opens_then_checks_when_picked(tmp_path: Path) -> Non
         [
             "1. read the screen 2. visit each screen",
             call("android_screen"),
-            call("android_type", element="a2", text="me@x.test"),  # typing: refused
-            call("android_tap", element="a4"),  # "LOG IN" with empty boxes changes nothing
+            call(
+                "android_type", element="a2", label="email", why="sign in", text="me@x.test"
+            ),  # typing: refused
+            call(
+                "android_tap", element="a4", label="LOG IN", why="sign in"
+            ),  # "LOG IN" with empty boxes changes nothing
             call("finish", summary="Only the sign-in screen; it needs a login.", passed=True),
         ]
     )

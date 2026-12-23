@@ -237,6 +237,8 @@ def test_look_only_answers() -> None:
     assert ask("browser_click", 'Click button "Log out"') is deny
     assert ask("android_tap", 'Tap "Submit"') is deny
     assert ask("android_tap", 'Tap "Settings"') is allow
+    assert ask("android_tap", "Tap an unnamed control") is deny
+    assert ask("android_tap", "Tap a7") is deny
     assert ask("browser_type", 'Type "a" into field "Name"') is deny
     assert ask("browser_press", "Press Escape") is allow
     assert ask("browser_press", "Press Enter") is deny
