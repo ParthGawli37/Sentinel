@@ -39,5 +39,8 @@ BlueStacks is made for games and has no supported way to run hidden that we know
 - Checked for real on Linux without hardware acceleration: download, unpack, first start, the
   state saved on closing, and a second start. There the emulator refused its own saved state and
   started in full instead, so the quick start is not proven yet.
+- That real Android 14 also showed two faults of our own, fixed here: the app in front was not
+  recognised (`dumpsys window windows` no longer says it), and a crash or error of any other
+  program on the phone counted as the app's.
 - The Windows parts (PC checks, the Windows feature, the window, the quick start) are tested with
   fakes only; the first run on Parth's PC is the check.

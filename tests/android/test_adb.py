@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -116,3 +117,34 @@ def test_escape_and_real_runner() -> None:
     assert escape_input_text("a b&c") == "a%sb\\&c"
     code, out = _subprocess_runner(["python3", "-c", "print('hi')"])
     assert code == 0 and b"hi" in out
+
+
+def test_only_the_apps_own_crashes_and_errors_count() -> None:
+    """Seen on a real Android 14: Google's services and uiautomator fail by themselves."""
+    log = (
+        "E/AndroidRuntime( 1983): FATAL EXCEPTION: main\n"
+        "E/AndroidRuntime( 1983): PID: 1983\n"
+        "E/AndroidRuntime( 2987): FATAL EXCEPTION: main\n"
+        "E/AndroidRuntime( 2987): Process: com.google.android.gms, PID: 2987\n"
+        "E/Notes   (  321): could not save\n"
+    )
+    mine = "E/AndroidRuntime(  321): FATAL EXCEPTION: main\n"
+    mine += "E/AndroidRuntime(  321): Process: com.example.notes:sync, PID: 321\n"
+    now = {"log": log}
+
+    def run(cmd: Sequence[str]) -> tuple[int, bytes]:
+        if "pidof" in cmd:
+            return 0, b"321\n"
+        return 0, now["log"].encode() if "-d" in cmd else b""
+
+    adb = AdbClient(adb="adb", serial="x", run=run)
+    adb.app = "com.example.notes"
+    assert adb.log_errors() == (["E/Notes   (  321): could not save"], False)
+    now["log"] = log + mine
+    errors, crashed = adb.log_errors()
+    assert crashed and len(errors) == 3
+    adb.app = ""  # not known: any app counts, a shell command never does
+    now["log"] = log
+    assert adb.log_errors()[1]
+    now["log"] = log[: log.index("E/AndroidRuntime( 2987)")]
+    assert not adb.log_errors()[1]

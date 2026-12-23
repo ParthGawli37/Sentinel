@@ -65,6 +65,7 @@ def android_tools(
 ) -> list[ToolSpec]:
     apps = [t for t in targets if t.url.startswith("android://")]
     state = {"package": ""}
+    adb.app = package_of(apps[0]) if len(apps) == 1 else ""
 
     def app(name: str) -> Target:
         for t in apps:

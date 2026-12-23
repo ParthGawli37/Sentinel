@@ -22,6 +22,8 @@ Runner = Callable[[Sequence[str]], tuple[int, bytes]]
 
 _BOUNDS = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 _FOCUS = re.compile(r"mCurrentFocus=Window\{[^ ]+ [^ ]+ ([\w.]+)/")
+_LOG_PID = re.compile(r"^[EF]/.*?\(\s*(\d+)\)")
+_CRASHED = re.compile(r"\): Process: ([\w.:]+), PID: \d+")
 _DUMP_PATH = "/sdcard/sentinel_ui.xml"
 KEYS = {
     "back": "KEYCODE_BACK",
@@ -167,6 +169,21 @@ def parse_ui(xml: str, limit: int = 80) -> list[UiElement]:
     return out
 
 
+def _crashes(lines: Sequence[str], app: str) -> set[str]:
+    """Process IDs that crashed: the app's own, not another program's or a shell tool's."""
+    found: set[str] = set()
+    for i, line in enumerate(lines):
+        if "FATAL EXCEPTION" not in line or (pid := _LOG_PID.match(line)) is None:
+            continue
+        after = next((ln for ln in lines[i + 1 :] if f"({pid.group(1):>5})" in ln), "")
+        who = _CRASHED.search(after)
+        if who is None and "): PID: " in after:
+            continue  # a command such as uiautomator, which is no app
+        if who is None or not app or who.group(1).split(":")[0] == app:
+            found.add(pid.group(1))
+    return found
+
+
 def escape_input_text(text: str) -> str:
     """Escape text for ``adb shell input text``: spaces become %s, specials are quoted."""
     out: list[str] = []
@@ -196,6 +213,7 @@ class AdbClient:
         self._pick = pick  # names the device the person chose, starting it if needed (ADR-048)
         self._on_empty = on_empty  # e.g. connect to BlueStacks when nothing is attached
         self._elements: dict[str, UiElement] = {}
+        self.app = ""  # the app under test: only its crashes and errors count
         self.last_package = ""  # the app on the latest screen read
 
     def _exe(self) -> str:
@@ -277,7 +295,7 @@ class AdbClient:
         self._call("shell", "am", "force-stop", package)
 
     def foreground(self) -> str:
-        m = _FOCUS.search(self._text("shell", "dumpsys", "window", "windows"))
+        m = _FOCUS.search(self._text("shell", "dumpsys", "window"))
         return m.group(1) if m else ""
 
     def clear_logs(self) -> None:
@@ -286,7 +304,16 @@ class AdbClient:
     def log_errors(self) -> tuple[list[str], bool]:
         out = self._text("logcat", "-d", "-v", "brief", "*:E")
         lines = [ln.strip() for ln in out.splitlines() if ln.startswith(("E/", "F/"))]
-        crashed = any("FATAL EXCEPTION" in ln for ln in lines)
+        crashes = _crashes(lines, self.app)
+        if self.app:  # Android's own programs log errors all the time
+            try:
+                pids = set(self._text("shell", "pidof", self.app).split())
+            except AdbError:  # not running
+                pids = set[str]()
+            pids |= crashes
+            if pids:
+                lines = [ln for ln in lines if (m := _LOG_PID.match(ln)) and m.group(1) in pids]
+        crashed = bool(crashes)
         self.clear_logs()
         return lines[-20:], crashed
 
