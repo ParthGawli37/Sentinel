@@ -82,3 +82,11 @@ Then all the gates, an ADR, and a stop for Parth's review.
 ## Based on
 
 The PR 19 branch, so PR 18 and PR 19 should be merged first.
+
+## Added after the first look (23 Dec 2026)
+
+Parth: the numbered options "look like confusing sentence". Now every option is a short name,
+how much it is, and one line on what it does. The amber OK box has the same layout.
+Before and after:
+
+![Numbered options, before and after](images/ui-options-before-after.png)

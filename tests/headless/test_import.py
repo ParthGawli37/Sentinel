@@ -290,7 +290,7 @@ def test_import_without_a_path_offers_files_and_runfile_asks_how(
     )
     offer = say("/import")
     assert "drag the file into this window" in offer.text and "inbox" in offer.text
-    assert [o.label for o in offer.options] == ["pack.xlsx (Downloads)"]
+    assert [o.label for o in offer.options] == ["pack.xlsx"]
     assert (shop / "projects" / "shop" / "inbox").is_dir()
     reviewed = say(offer.options[0].command)
     assert reviewed.text.startswith("Read 2 test cases")

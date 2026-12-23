@@ -34,6 +34,16 @@ and results came as lists of text.
 9. **Sentinel asks a cmd window for full colours** at the start. If the window refuses, colours
    fall back to the basic 16 and nothing moves; steps are still printed as they finish.
 
+10. **Every numbered option has the same layout** (added 23 Dec 2026, Parth: "they look like
+    confusing sentence", "so we know this option is this and this is this much"): a short bold
+    name, how much it is in one column beside the names, and under it one grey line on what it
+    does or why it is offered. `services/options.py` fills these in for every command, also for
+    options the model made. Sizes come only from the records and fixed limits; minutes only
+    after three case runs, from what they took. No number is shown when none is known.
+11. **The amber box uses the same layout:** what Sentinel wants in bold, then what it does,
+    exactly what, how much and where, then the answers one under the other. "Always" is offered
+    only for a site or an app, not for a question about one run, where it had no meaning.
+
 ## Consequences
 
 - Models, keys and the browser are no longer on the start screen; they are in `/settings`, and

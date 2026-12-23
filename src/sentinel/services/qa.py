@@ -277,6 +277,10 @@ class QAService:
                     target=", ".join(ids),
                     permission="review",
                     reason="cases run only after a person approves them",
+                    plain="run the new test cases",
+                    effect="approves them, then clicks and types on the site",
+                    detail=", ".join(ids),
+                    size=f"{len(ids)} case{'' if len(ids) == 1 else 's'}",
                 )
             )
             if answer is not ApprovalDecision.ALLOW:

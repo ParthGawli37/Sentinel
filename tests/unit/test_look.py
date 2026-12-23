@@ -92,7 +92,7 @@ def test_the_question_takes_the_moving_line_away(monkeypatch: pytest.MonkeyPatch
         assert ConsoleApprovalPort(console).request(ask) is ApprovalDecision.ALLOW
         assert WORKING.shown  # back again
     assert seen == [False]
-    assert "Your OK is needed" in out.getvalue() and "This deletes data." in out.getvalue()
+    assert "Your OK is needed" in out.getvalue() and "Deletes data" in out.getvalue()
 
 
 def test_a_file_that_cannot_hold_the_signs_gets_letters() -> None:
@@ -132,3 +132,35 @@ def test_a_long_path_is_kept_whole_under_the_box() -> None:
     console.print(look.view_box(console, view), soft_wrap=True)
     lines = out.getvalue().splitlines()
     assert f"Report: {path}" in lines and max(map(len, lines[:4])) == 59
+
+
+def test_every_option_says_what_it_is_and_how_much() -> None:
+    picks = [
+        look.Pick("Check BUG-02 again", "The total does not change.", "1 bug", best=True),
+        look.Pick("Run them all", "I click and type on the site.", "8 cases, about 12 min"),
+        look.Pick("Leave it"),
+    ]
+    lines = [str(t) for t in look.pick_lines(Console(width=80), picks)]
+    assert lines == [
+        "  1) Check BUG-02 again (my pick)   1 bug",
+        "     The total does not change.",
+        "  2) Run them all                   8 cases, about 12 min",
+        "     I click and type on the site.",
+        "  3) Leave it",
+    ]
+    narrow = [str(t) for t in look.pick_lines(Console(width=40), picks[1:2])]
+    assert narrow[0].startswith("  1) Run them all") and all(
+        len(part) < 40 for line in narrow for part in line.split("\n")
+    )
+
+
+def test_a_question_about_one_run_offers_no_always(monkeypatch: pytest.MonkeyPatch) -> None:
+    console, out = _screen()
+    monkeypatch.setattr(console, "input", lambda *_a, **_k: "1")
+    ask = ApprovalRequest(
+        action="run the suite", target="Smoke", permission="review",
+        plain="run the suite Smoke", effect="clicks and types on test sites", size="8 cases",
+    )  # fmt: skip
+    assert ConsoleApprovalPort(console).request(ask) is ApprovalDecision.ALLOW
+    shown = out.getvalue()
+    assert "How much" in shown and "8 cases" in shown and "2) " in shown and "3) " not in shown

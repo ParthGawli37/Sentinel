@@ -322,7 +322,7 @@ def test_bare_sentinel_start_screen_setup_and_numbers(
     assert out.exit_code == 0, out.output
     assert "███" in out.output and "No model key is saved" in out.output
     assert "Skipped" in out.output and "Add a key first" in out.output
-    assert "-> Open demo (https://demo.test)" in out.output
+    assert "-> Open demo" in out.output
     assert "Ready" in out.output and "Project" in out.output  # the start box (ADR-050)
     assert "No runs yet." in out.output and "1) Save a test login" in out.output
     assert "2)" not in out.output.split("Ready")[1]  # one suggestion, not a list
@@ -439,7 +439,7 @@ def test_several_role_logins_are_added_in_settings_and_picked_by_name(
     saved = [logins.get("demo", r) for r in ("Super Admin", "Society Manager", "Tenant")]
     users = [got.username for got in saved if got]
     assert users == ["root@demo.test", "asha@demo.test", "tim@demo.test"]
-    assert "do these steps in order as Tenant" in " ".join(out.output.split())
+    assert "in order as Tenant" in " ".join(out.output.split())
     assert "pw-asha-1" not in out.output and "Bye." in out.output
 
 
