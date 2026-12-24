@@ -1241,7 +1241,7 @@ EYE = "▄▄▄▄"
 
 GUIDE = (
     "[bold]Paste a site URL[/] or just tell me in your own words what to do. "
-    "When I ask \"Shall I ...?\", [cyan]yes[/] does it. In a list, type the number.\n"
+    'When I ask "Shall I ...?", [cyan]yes[/] does it. In a list, type the number.\n'
     "[dim]Grey text[/] is my guess at what you mean: [cyan]Tab[/] takes it, Enter sends only "
     "what you typed. A slash shows the settings.\n"
     'Not sure? Ask "what can you do?" · Nothing runs until you say yes · '
