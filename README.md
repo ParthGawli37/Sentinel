@@ -23,7 +23,7 @@ Then make `sentinel` a command you can run from any terminal (once):
 install.bat
 ```
 
-Now open a new terminal and type **`sentinel`**. It updates itself, checks your key and models (and asks for anything missing), shows the start screen and opens the chat. Paste a site URL (Sentinel opens it and waits for you), pick a numbered option (★ is Sentinel's recommendation) or type your own idea. `sentinel --no-update` skips the update.
+Now open a new terminal and type **`sentinel`**. It updates itself, checks your key and models (and asks for anything missing), shows the start screen and opens the chat. Paste a site URL (Sentinel opens it and waits for you), say what you want in your own words, or say "yes" to the next step it offers. `sentinel --no-update` skips the update.
 
 Without the installer, run it from this folder with `uv run sentinel`. Later, to get the newest version by hand: `git pull` then `uv sync`. Close any window still running `sentinel` (for example `demo-site` or `watch`) first; otherwise `uv sync` fails with "os error 32" because `sentinel.exe` is in use.
 
