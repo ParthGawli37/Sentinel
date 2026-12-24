@@ -35,6 +35,7 @@ from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services.grounding import items, numbers, read_json, rests_on, shared, words_of
 from sentinel.services.guide import GuideService
 from sentinel.services.research import ResearchService
+from sentinel.services.waiting import still_waiting
 from sentinel.services.words import idea_orders, recommend_command
 from sentinel.workspace.knowledge import KnowledgeStore, NavStatus
 from sentinel.workspace.profiles import Project, ProjectStore
@@ -386,7 +387,8 @@ class RecommendService:
 
     # -- helpers ------------------------------------------------------------------------
     def _ask(self, prompt: str, sink: ProgressSink) -> str:
-        done = self._llm(sink).complete([Message(role="user", content=prompt)], [])
+        with still_waiting(sink):
+            done = self._llm(sink).complete([Message(role="user", content=prompt)], [])
         return done.message.content or ""
 
     def _with[T](self, project_name: str, fn: Callable[[Project], T]) -> T:

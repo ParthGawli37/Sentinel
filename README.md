@@ -40,16 +40,11 @@ Sentinel ships a tiny practice shop with bugs planted on purpose (a missing page
 
    (A `NVIDIA_API_KEY` environment variable also works; the keyring is checked first.)
 
-2. Choose the model (pick a Nemotron model whose card says it supports tool calling):
+2. Let Sentinel pick the models for that key (the `sentinel` start screen does this by itself):
 
    ```bat
-   uv run sentinel models list nim --contains nemotron
-   uv run sentinel models use actor nim:<model-id>
-   uv run sentinel models use planner nim:<model-id>
-   uv run sentinel models show
+   uv run sentinel models auto
    ```
-
-   The planner writes the plan; the actor runs the steps. Skip the planner line to use the actor for both.
 
 3. Start the demo site in this window and leave it running:
 
@@ -173,14 +168,14 @@ Or all at once, with one approval prompt after the cases are written: `uv run se
 ## Your own app
 
 1. Save your model key in the OS keyring: `uv run sentinel keys set nim` (also `groq`, `openrouter`; Ollama needs no key). Environment variables (`NVIDIA_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`) work too. Never put a key in a file in this repo.
-2. Pick the model chain Sentinel uses. Find an ID, then set it (later IDs are fallbacks):
+2. There is no model to set. At launch Sentinel looks up what your keys offer, tests the promising models in the background and gives each kind of work the one that fits: a fast one for quick replies, a powerful one for plans, documents and hard questions, an able and quick one for the steps of a run. `/models` shows which. To look and test again right now: `uv run sentinel models auto`. To choose one yourself: `/settings`, or
 
    ```bat
    uv run sentinel models list nim --contains nemotron
    uv run sentinel models use actor nim:<model-id> groq:<model-id>
    ```
 
-   Choose a model whose card says it supports tool calling. Switching models is quiet: if a model has not started answering within its usual time, Sentinel also asks a backup and uses the first good answer, preferring models of equal or better skill; a model that is down is skipped and rejoins by itself when it answers again. Add backups in one go with `sentinel models use backup nim:ID1 nim:ID2` (or `--add`), Sentinel ranks models itself: `sentinel models test` gives each one a short skills test (new models take it in the background at start), real runs adjust the score, and `sentinel models rank` shows tier, score and speed. `sentinel models tier nim:ID N` overrides a tier by hand; `N = 0` goes back to the measured one.
+   Switching models is quiet: if a model has not started answering within its usual time, Sentinel also asks a backup and uses the first good answer, preferring models of equal or better skill; a model that is down is skipped and rejoins by itself when it answers again. Add backups in one go with `sentinel models use backup nim:ID1 nim:ID2` (or `--add`), Sentinel ranks models itself: `sentinel models test` gives each one a short skills test (new models take it in the background at start), real runs adjust the score, and `sentinel models rank` shows tier, score and speed. `sentinel models tier nim:ID N` overrides a tier by hand; `N = 0` goes back to the measured one.
 3. Create a project for the app you want to test, then run a task:
 
    ```bat

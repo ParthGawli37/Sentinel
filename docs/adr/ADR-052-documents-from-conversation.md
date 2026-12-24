@@ -27,6 +27,13 @@ Changes CLAUDE.md rule 6 and ADR-042 for these documents only.
 - Web research may shape the method and is listed as a reference. It is never a fact about the
   app. Without it the plan is written just the same.
 
+- **Speed** (24 Dec, "why does it take time"): the first plan read the whole chat history of the
+  project, piece by piece, with the planner, the largest and slowest model. Now code first
+  leaves out orders, picks and questions, so often nothing has to be read. What is left is
+  read by the chat model, the fast one; the planner only words the document. The web look-up
+  on methods is kept until Sentinel closes. Each step says what it does, and a wait of more
+  than 15 seconds says how long it has been.
+
 ## Limits
 
 - Not tried with real models: the build sandbox has no keys.

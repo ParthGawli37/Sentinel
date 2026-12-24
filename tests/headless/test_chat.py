@@ -255,7 +255,7 @@ def test_slash_commands(shop: Path) -> None:
     assert "confirmed" in say(f"/verify {fid}")
     assert say("/report").startswith("Report: ")
     assert say("/summary").startswith("Summary: ")
-    assert "actor: nim:m" in say("/models")
+    assert "Doing steps: nim:m" in say("/models")
     assert "Scenario: General" in say("/qa cart")
     assert "TC-01" in say("/cases")
     assert "Approved: TC-01" in say("/approve all")

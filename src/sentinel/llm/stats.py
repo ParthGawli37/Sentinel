@@ -150,7 +150,8 @@ class ModelStats:
         s = self.speed(route)
         p90 = s.percentile(0.9)
         if p90 is None or len(s.seconds) < MIN_SAMPLES:
-            return default
+            # Not used much yet: its skills test says how long an answer takes (ADR-054).
+            return max(default, min(MAX_WAIT, (s.exam_seconds or 0.0) * 1.5))
         return max(MIN_WAIT, min(MAX_WAIT, p90 * 1.5))
 
     def _save(self) -> None:

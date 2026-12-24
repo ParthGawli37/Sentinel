@@ -13,6 +13,8 @@ from pydantic import BaseModel
 
 STRONGEST = 3  # of each provider, how many of its largest models are tried
 QUICKEST = 3  # and how many of its quickest
+MIDDLE = (60.0, 250.0)  # and the quickest of this size: able, for many steps in a row
+LIGHT = 20.0  # billions at work on each word; more is slow for steps
 MIN_SIZE = 20.0  # billions; smaller ones rarely follow Sentinel's formats
 TOO_SLOW = 20.0  # seconds for one short answer
 MAX_FAILS = 0.3  # share of requests that failed or stayed silent
@@ -26,7 +28,7 @@ _NOT_CHAT = re.compile(
     r"video|diffusion|starcoder|cosmos|riva|compound",
     re.IGNORECASE,
 )
-_TOTAL = re.compile(r"(?<![\w.])(\d+(?:[-.]\d+)?)([bt])(?![a-z0-9])", re.IGNORECASE)
+_TOTAL = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)([bt])(?![a-z0-9])", re.IGNORECASE)
 _ACTIVE = re.compile(r"(?<![a-z0-9])a(\d+(?:\.\d+)?)b(?![a-z0-9])", re.IGNORECASE)
 _WORDS = (  # word in the name -> (size, share that works at once), when no size is given
     (re.compile(r"nano|tiny|lite", re.IGNORECASE), (10.0, 5.0)),
@@ -72,18 +74,21 @@ def _size(spec: str) -> tuple[float, float]:
     active = _ACTIVE.search(name)
     total = _TOTAL.search(_ACTIVE.sub("", name))
     if total:
-        size = float(total[1].replace("-", ".")) * (1000 if total[2].lower() == "t" else 1)
+        size = float(total[1]) * (1000 if total[2].lower() == "t" else 1)
         return size, float(active[1]) if active else size
     return next((guess for word, guess in _WORDS if word.search(name)), _UNKNOWN)
 
 
 def shortlist(provider: str, models: list[str]) -> list[str]:
-    """The few models of a provider worth testing: its largest and its quickest."""
+    """The few models of a provider worth testing: its largest, its quickest
+    and one in between."""
     found = [Candidate(spec=f"{provider}:{m}") for m in models if not _NOT_CHAT.search(m)]
     found = [c for c in found if c.size >= MIN_SIZE] or found
     strong = sorted(found, key=lambda c: (-c.size, c.weight))[:STRONGEST]
     quick = sorted(found, key=lambda c: (c.weight, -c.size))[:QUICKEST]
-    return list(dict.fromkeys(c.spec for c in [*strong, *quick]))
+    middle = [c for c in found if MIDDLE[0] <= c.size <= MIDDLE[1]]
+    middle = sorted(middle, key=lambda c: (c.weight, -c.size))[:1]
+    return list(dict.fromkeys(c.spec for c in [*strong, *middle, *quick]))
 
 
 def pick(found: list[Candidate], saved: dict[str, list[str]]) -> dict[str, list[str]]:
@@ -104,7 +109,14 @@ def pick(found: list[Candidate], saved: dict[str, list[str]]) -> dict[str, list[
     # Demanding work: the best tier, and of those the largest model.
     strong = min(found, key=lambda c: (c.standing, mine("planner", c), tier(c), -c.size, secs(c)))
     # Steps in the browser: just as able, but there are many of them, so the quicker one.
-    steps = min(found, key=lambda c: (c.standing, mine("actor", c), tier(c), secs(c), -c.size))
+    # A small model passes a short test and still loses its way in a long run: only if needed.
+    steps = min(
+        found,
+        key=lambda c: (
+            c.standing, mine("actor", c), tier(c), c.size < MIDDLE[0], secs(c),
+            c.weight > LIGHT, -c.size,
+        ),
+    )  # fmt: skip
     # Quick replies: good enough is enough, the quickest wins.
     quick = min(found, key=lambda c: (c.standing, mine("chat", c), secs(c), c.weight))
     chosen = {"planner": [strong.spec], "actor": [steps.spec], "chat": [quick.spec]}

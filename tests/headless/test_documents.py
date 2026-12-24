@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -18,10 +19,11 @@ from sentinel.ports import RecordingProgressSink
 from sentinel.reporting.findings import FindingStore, Severity
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services.chat import AnswerStream, ChatReply, ChatService, ChatSession, parse_intent
-from sentinel.services.documents import DocumentService
+from sentinel.services.documents import DocumentService, tells_something
 from sentinel.services.grounding import carried_by, rests_on
 from sentinel.services.qa import QAService
 from sentinel.services.research import ResearchService
+from sentinel.services.waiting import still_waiting
 from sentinel.services.words import plan_command
 from sentinel.workspace.keys import MemoryKeyStore
 from sentinel.workspace.profiles import ProjectStore
@@ -240,7 +242,7 @@ def test_what_he_said_is_checked_against_the_records(tmp_path: Path) -> None:
 
 
 def test_another_request_is_not_taken_as_the_answer(tmp_path: Path) -> None:
-    chat = _chat(tmp_path, FakeLLM([NOTHING, "Sure.", NOTHING]))
+    chat = _chat(tmp_path, FakeLLM(["Sure."]))
     session = chat.start("shop")
     _say(chat, session, "write the test plan")
     assert _say(chat, session, "what does exit criteria mean?").text == "Sure."
@@ -255,7 +257,7 @@ def test_the_model_being_down_loses_nothing(tmp_path: Path) -> None:
             raise ProviderError("no answer")
 
     chat = _chat(tmp_path, _Down([]))
-    reply = _say(chat, chat.start("shop"), "write the test plan")
+    reply = _say(chat, chat.start("shop"), "write the test plan, Meera approves")
     assert reply.kind == "error" and "no answer" in reply.text
 
 
@@ -327,6 +329,9 @@ def test_a_sentence_must_rest_on_what_it_names() -> None:
         ("create a test plan for bills, Meera approves", "/testplan"),
         ("i want a test plan", "/testplan"),
         ("write a Test plan for the site", "/testplan"),
+        ("i want you create a test Plan document", "/testplan"),
+        ("i want you to write a test plan", "/testplan"),
+        ("i need to write a test plan", "/testplan"),
         ("Test Plan", "/testplan"),
         ("test plan for the site", "/testplan"),
         ("test plan for bills is wrong", ""),
@@ -401,3 +406,67 @@ def test_a_test_plan_for_the_site_is_the_document(tmp_path: Path, text: str) -> 
     chat = _chat(tmp_path, FakeLLM([]))
     session = chat.start("shop")
     assert chat._document_said(session, text) == "/testplan"  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    ("text", "before", "tells"),
+    [
+        ("the release is on Friday", "", True),
+        ("we care most about payments", "", True),
+        ("run it on Chrome only", "", True),
+        ("Meera", "Who approves this plan?", True),
+        ("run by me and Asha", "Who does the testing?", True),
+        ("i want you create a test Plan document", "", False),
+        ("write a Test plan for the site", "", False),
+        ("create a test plan for bills, Meera approves", "", True),
+        ("3", "What should we look at?", False),
+        ("/open web", "", False),
+        ("open the bills page", "", False),
+        ("what bugs did you find?", "", False),
+        ("what does exit criteria mean?", "Who approves this plan?", False),
+        ("https://shop.test/login", "", False),
+    ],
+)
+def test_only_messages_that_may_tell_a_fact_are_read(text: str, before: str, tells: bool) -> None:
+    assert tells_something(text, before) is tells
+
+
+def test_a_chat_full_of_orders_needs_no_model_to_ask_its_questions(tmp_path: Path) -> None:
+    llm = FakeLLM([])
+    chat = _chat(tmp_path, llm)
+    p = ProjectStore(tmp_path).open("shop")
+    for _ in range(60):
+        CaseStore(p.db).add_message("s", "user", "open the bills page")
+        CaseStore(p.db).add_message("s", "sentinel", "done " * 300)
+    p.close()
+    asked = _say(chat, chat.start("shop"), "i want you create a test Plan document")
+    assert "Who approves this plan?" in asked.text and llm.requests == []
+
+
+def test_the_fast_model_reads_and_the_strong_one_writes(tmp_path: Path) -> None:
+    _shop(tmp_path)
+    fast, strong = FakeLLM([NOTHING]), FakeLLM([WORDING])
+    chat = _build(tmp_path, fast, MemoryKeyStore(), [])
+    docs = DocumentService(
+        tmp_path, llm=lambda _s: strong, reader=lambda _s: fast,
+        qa=chat._qa,  # pyright: ignore[reportPrivateUsage]
+    )  # fmt: skip
+    p = ProjectStore(tmp_path).open("shop")
+    CaseStore(p.db).add_message("s", "user", "we care most about payments")
+    p.close()
+    sink = RecordingProgressSink()
+    docs.catch_up("shop", sink)
+    docs.write_test_plan("shop", sink, CancellationToken())
+    assert len(fast.requests) == 1 and len(strong.requests) == 1
+    steps = [e.message for e in sink.events if e.kind == "document.step"]
+    assert steps[0].startswith("Reading 1 message of yours") and "longest step" in steps[1]
+
+
+def test_a_long_wait_says_how_long(tmp_path: Path) -> None:
+    sink = RecordingProgressSink()
+    with still_waiting(sink, every=0.01):
+        time.sleep(0.05)
+    seen = len(sink.events)
+    assert seen >= 1 and sink.events[0].kind == "document.wait"
+    time.sleep(0.03)
+    assert len(sink.events) == seen  # nothing after the answer

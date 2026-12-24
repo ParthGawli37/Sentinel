@@ -1203,6 +1203,14 @@ class HomeStatus(BaseModel):
 LlmFactory = Callable[[ProgressSink], LLMClient]
 
 
+MODEL_WORK = {  # what each model role is for, in plain words (ADR-054)
+    "chat": "Quick replies",
+    "planner": "Demanding work",
+    "actor": "Doing steps",
+    "backup": "Spare",
+}
+
+
 def _name(client: LLMClient) -> str:
     return client.labels[0].split("/")[-1] if isinstance(client, Router) else ""
 
@@ -3816,7 +3824,10 @@ class ChatService:
                 return done(self.keys_text())
             case "models":
                 routes = self._routes()
-                body = "\n".join(f"{r}: {' -> '.join(c) or '(not set)'}" for r, c in routes.items())
+                body = "\n".join(
+                    f"{MODEL_WORK.get(r, r)}: {', then '.join(c) or '(not set)'}"
+                    for r, c in routes.items()
+                )
                 used = [
                     f"  {m.route}: {line}"
                     for m in (self._providers.rank() if self._providers else [])

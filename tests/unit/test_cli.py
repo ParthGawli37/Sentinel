@@ -332,17 +332,13 @@ def test_bare_sentinel_start_screen_setup_and_numbers(
 def test_setup_saves_key_and_models(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     services = build_services(home, {})
     monkeypatch.setattr(cli, "_services", lambda headless=True: services)
-    monkeypatch.setattr(services.providers, "list_models", lambda _p: ["x/nemotron-a", "y/b"])
-    out = runner.invoke(cli.app, [], input="2\ngsk-abcdefghijklmnop\n\n7\n1\n1\n/exit\n")
+    monkeypatch.setattr(services.providers, "list_models", lambda _p: ["x/big-300b", "y/quick-20b"])
+    out = runner.invoke(cli.app, [], input="2\ngsk-abcdefghijklmnop\n/exit\n")
     assert out.exit_code == 0, out.output
-    assert "Saved in the OS keyring" in out.output and "1) x/nemotron-a" in out.output
-    assert "Type a number from 1 to 2" in out.output
-    assert services.providers.routes() == {
-        "planner": ["groq:x/nemotron-a"],
-        "actor": ["groq:x/nemotron-a"],
-        "backup": [],
-        "chat": [],
-    }
+    assert "Saved in the OS keyring" in out.output
+    assert "I picked these models for you" in out.output  # nobody is asked for a model
+    assert services.providers.routes()["planner"] == ["groq:x/big-300b"]
+    assert services.providers.routes()["chat"] == ["groq:y/quick-20b"]
 
 
 def test_a_key_is_added_and_removed_in_the_chat(
@@ -402,7 +398,7 @@ def test_settings_mode_changes_then_restarts_into_the_same_chat(
     assert "Restarting Sentinel" in out.output and out.output.count("███") >= 2
     before, after = out.output.split("Restarting Sentinel")
     assert "browser hidden" in before and "browser shown live" in after
-    assert "chat nim:m2" in after and "nim, groq" in after
+    assert "quick replies   nim:m2 (your choice)" in after and "nim, groq" in after
     assert "you (demo)>" in after  # the same project, the same chat
     assert "Bye." in after and "gsk_abcdefgh12345678" not in out.output
     assert len(starts) == 3  # the log at start-up, the chat, the restarted chat
