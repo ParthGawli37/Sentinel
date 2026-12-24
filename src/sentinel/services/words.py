@@ -266,7 +266,7 @@ _OPEN = re.compile(
 
 # "write the test plan", also with the facts in the same breath ("... for Bills, Meera approves").
 _PLAN = re.compile(
-    r"^\W*(?:(?:ok(?:ay)?|now|then|please|pls|can\s+you|could\s+you|i\s+(?:want|need)(?:\s+you\s+to)?|"
+    r"^\W*(?:(?:ok(?:ay)?|now|then|please|pls|can\s+you|could\s+you|i\s+(?:want|need)(?:\s+you)?(?:\s+to)?|"
     r"let'?s|just)\W+)*(?:(?:write|make|create|prepare|generate|draft|build|do|give\s+me|update|"
     r"redo|rewrite)\s+)?(?:(?:me|up|the|a|an|our|my|new|full|proper|professional)\s+)*"
     r"test\s*-?\s*plan\b(?!\s+(?:page|module|menu|screen|button|tab|form|feature|field))",

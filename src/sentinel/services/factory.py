@@ -234,7 +234,7 @@ def build_services(
         ]
 
     research = ResearchService(home, search=providers.web_search, private=private)
-    documents = DocumentService(home, llm=planner, qa=qa, research=research)
+    documents = DocumentService(home, llm=planner, reader=talk, qa=qa, research=research)
     recommend = RecommendService(home, llm=planner, guide=guide, research=research)
     chat = ChatService(
         home,

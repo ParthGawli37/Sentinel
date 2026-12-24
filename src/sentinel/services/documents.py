@@ -44,6 +44,8 @@ from sentinel.services.grounding import carried_by, items, read_json, rests_on, 
 from sentinel.services.qa import QAService
 from sentinel.services.research import ResearchService
 from sentinel.services.typed_login import HIDDEN, find_password
+from sentinel.services.waiting import still_waiting
+from sentinel.services.words import ideas_command, plain_command, plan_command, recommend_command
 from sentinel.workspace.profiles import Project, ProjectStore
 
 NOTED = "Noted: "
@@ -156,12 +158,17 @@ class DocumentService:
         llm: Callable[[ProgressSink], LLMClient],
         qa: QAService,
         research: ResearchService | None = None,
+        reader: Callable[[ProgressSink], LLMClient] | None = None,
     ) -> None:
+        """``llm`` words the document. ``reader`` lists the facts in the talk: a simpler
+        job, so a fast model does it (``llm`` when there is none)."""
         self._home = home
         self._projects = ProjectStore(home)
         self._llm = llm
+        self._reader = reader or llm
         self._qa = qa
         self._research = research
+        self._methods: dict[str, tuple[str, list[str]]] = {}  # looked up once per start
 
     # -- notes ------------------------------------------------------------------------
     def notes(self, project_name: str) -> list[TalkNote]:
@@ -212,12 +219,16 @@ class DocumentService:
             got = self._store(project_name, _next_talk)
             if got is None:
                 return found, True
-            talk, shown, prompt, last = got
-            if shown:
-                sink.publish(ProgressEvent(kind="document.step", message="Reading what we said"))
-                body = read_json(self._ask(prompt, sink))
+            talk, told, prompt, last = got
+            if told:
+                many = "1 message" if told == 1 else f"{told} messages"
+                say = f"Reading {many} of yours for facts that belong in the plan"
+                sink.publish(ProgressEvent(kind="document.step", message=say))
+                body = read_json(self._ask(prompt, sink, self._reader))
                 if "notes" not in body:
-                    body = read_json(self._ask(prompt, sink))
+                    say = "That answer was not readable, asking once more"
+                    sink.publish(ProgressEvent(kind="document.step", message=say))
+                    body = read_json(self._ask(prompt, sink, self._reader))
                 if "notes" not in body:
                     return found, False
                 found += self._store(
@@ -309,7 +320,8 @@ class DocumentService:
         """Write the next version from the notes and records as they are now."""
         notes = self.notes(project_name)
         records = self._qa.doc_data(project_name)
-        sink.publish(ProgressEvent(kind="document.step", message="Writing the test plan"))
+        say = "Writing the test plan (the longest step)"
+        sink.publish(ProgressEvent(kind="document.step", message=say))
         text, own = self._words(project_name, notes, records, sink, cancel)
 
         def write(p: Project) -> Written:
@@ -410,15 +422,24 @@ class DocumentService:
             "Software testing methods: which risks and test techniques matter most when testing "
             f"these areas of a business application: {'; '.join(areas)[:200]}?",
         )
+        if question in self._methods:
+            return self._methods[question]
         sink.publish(ProgressEvent(kind="research.step", message=question))
         found = self._research.look_up(project_name, question, cancel)
         if found.problem or not found.sources:
             return "", []
-        return found.text[:3000], found.sources
+        self._methods[question] = (found.text[:3000], found.sources)
+        return self._methods[question]
 
     # -- helpers ------------------------------------------------------------------------
-    def _ask(self, prompt: str, sink: ProgressSink) -> str:
-        done = self._llm(sink).complete([Message(role="user", content=prompt)], [])
+    def _ask(
+        self,
+        prompt: str,
+        sink: ProgressSink,
+        llm: Callable[[ProgressSink], LLMClient] | None = None,
+    ) -> str:
+        with still_waiting(sink):
+            done = (llm or self._llm)(sink).complete([Message(role="user", content=prompt)], [])
         return done.message.content or ""
 
     def _store[T](self, project_name: str, fn: Callable[[DiscussionStore], T]) -> T:
@@ -443,9 +464,55 @@ def _before(talk: Sequence[ChatMessage], at: int) -> str:
     return ""
 
 
-def _next_talk(store: DiscussionStore) -> tuple[list[ChatMessage], bool, str, int] | None:
-    """The next piece of talk to read: its messages, whether the person said anything in it,
-    the prompt, and its last message. None when everything was read."""
+# A message with one of these may tell a fact, whatever else it is.
+_FACT = re.compile(
+    r"\b(?:releas\w*|scope|only|approv\w*|risk\w*|sign(?:s|ed)?\s*-?\s*off|deadline|must|before|"
+    r"critical|important|worr\w*|skip|exclude\w*|leave\s+out|not\s+(?:in|part)|chrome|firefox|safari|"
+    r"edge|android|iphone|ios|tablet|mobile|test\s+data|decid\w*|agreed|today|tomorrow|week\w*|"
+    r"(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b"
+    r"|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)",
+    re.IGNORECASE,
+)
+_ACTION = re.compile(
+    r"^\W*(?:(?:please|pls|now|then|ok(?:ay)?)\s+)*(?:open|click|go\s+to|log\s*-?\s*in|sign\s+in|"
+    r"show|hide|explore|select|search|run|type|fill|scroll|stop|help|https?:)",
+    re.IGNORECASE,
+)
+_ASKS = re.compile(
+    r"^\W*(?:what|which|why|how|when|where|who|is|are|was|were|do|does|did|can|could|will|would|"
+    r"should|have|has)\b",
+    re.IGNORECASE,
+)
+_ORDER = re.compile(
+    r"\b(?:i|you|to|want|need|please|can|write|make|create|prepare|generate|give|me|us|a|an|the|"
+    r"test|plan|testplan|document|doc|word|in|for|of|this|our|my|site|app|website|project|now)\b|\W",
+    re.IGNORECASE,
+)
+
+
+def tells_something(text: str, before: str = "") -> bool:
+    """Whether a message may hold a fact for a document. Orders, picks and questions do
+    not, and there is no need to pay a model for finding that out. ``before``: what
+    Sentinel said; the answer to a question of its own is always read."""
+    text = " ".join(text.split())
+    if not re.search(r"[A-Za-z]", text) or text.startswith(("/", "(a login")):
+        return False
+    if plan_command(text) and not _ORDER.sub("", text):
+        return False  # "I want you to create a test plan document"
+    if _FACT.search(text):
+        return True
+    if text.endswith("?") and _ASKS.match(text):
+        return False
+    if "?" in before and "Shall I" not in before:
+        return True
+    if plain_command(text, []) or recommend_command(text) or ideas_command(text, shown=True):
+        return False
+    return not _ACTION.match(text)
+
+
+def _next_talk(store: DiscussionStore) -> tuple[list[ChatMessage], int, str, int] | None:
+    """The next piece of talk to read: its messages, how many of the person's may tell a
+    fact, the prompt, and its last message. None when everything was read."""
     start = store.read_up_to()
     talk = store.talk(max(start - 1, 0))  # one earlier line, for "yes" and "only web"
     fresh = [m for m in talk if m.seq > start]
@@ -457,21 +524,21 @@ def _next_talk(store: DiscussionStore) -> tuple[list[ChatMessage], bool, str, in
     piece: list[ChatMessage] = []
     lines: list[str] = []
     size = 0
-    spoke = False
+    told = 0
     for m in [*lead, *fresh]:
-        mine = m.role == "user"
-        if mine and not m.text.startswith(("/", "(a login")):
-            spoke = True
+        line = ""
+        asked = _before([*piece, m], len(piece))
+        if m.role == "user" and tells_something(m.text, asked):
             line = f"{m.seq}. Tester: {' '.join(m.text.split())[:1500]}"
-        elif mine:
-            line = ""
-        else:
-            line = f"{m.seq}. Sentinel: {' '.join(m.text.split())[:400]}"
+            if piece and piece[-1].role != "user":  # what it answers: the end is the question
+                line = f"{piece[-1].seq}. Sentinel: {' '.join(asked.split())[-300:]}\n{line}"
         if piece and size + len(line) > _PER_READ:
             break
         size += len(line)
         piece.append(m)
-        lines += [line] if line else []
+        if line:
+            lines.append(line)
+            told += 1
     every = store.notes(active=False)
     active = [n for n in every if n.state is NoteState.ACTIVE]
     ended = [n for n in every if n.state is not NoteState.ACTIVE]
@@ -481,7 +548,7 @@ def _next_talk(store: DiscussionStore) -> tuple[list[ChatMessage], bool, str, in
         ended="\n".join(f"- {n.text}" for n in ended[-30:]) or "(none)",
         talk="\n".join(lines),
     )
-    return piece, spoke, prompt, piece[-1].seq
+    return piece, told, prompt, piece[-1].seq
 
 
 def _changed(store: DiscussionStore, last: DocumentVersion) -> str:
