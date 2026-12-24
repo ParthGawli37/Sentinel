@@ -67,7 +67,7 @@ from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.research import ResearchService
 from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskResult, TaskService
-from sentinel.services.typeahead import JOBS, TypeAhead
+from sentinel.services.typeahead import JOBS, TypeAhead, spelled_right
 from sentinel.services.typed_login import HIDDEN, asks_for_more, find_password, find_user, hide
 from sentinel.services.words import (
     idea_orders,
@@ -2324,6 +2324,12 @@ class ChatService:
         return self._recheck(session, intent.finding, approvals, sink, grants, cancel)
 
     # -- notes and documents (ADR-052) -----------------------------------------------
+    def _ideas_said(self, text: str) -> str:
+        """ "/recommend ..." with the person's own words, also when some are misspelled."""
+        if said := recommend_command(text):
+            return said
+        return f"/recommend {text}" if recommend_command(spelled_right(text)) else ""
+
     def _document_said(self, session: ChatSession, text: str) -> str:
         """The command behind words about the notes or the test plan, or "". While the test
         plan waits for answers, the next message is the answer unless it is clearly another
@@ -2332,13 +2338,13 @@ class ChatService:
         ideas = (
             ""
             if self._recommend is None or waiting
-            else (recommend_command(text) or ideas_command(text, shown=session.ideas_shown))
+            else (self._ideas_said(text) or ideas_command(text, shown=session.ideas_shown))
         )
         if ideas:
             return ideas
         if self._documents is None:
             return ""
-        if said := plan_command(text):
+        if said := plan_command(text) or plan_command(spelled_right(text)):
             return said
         if _FORGET_THAT.match(text):
             said_last = self._with(

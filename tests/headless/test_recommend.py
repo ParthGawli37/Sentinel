@@ -261,7 +261,17 @@ def test_service_alone(tmp_path: Path) -> None:
         ("what can be improved?", True),
         ("analyse the software and recommend new features", True),
         ("which features are missing compared to Acme?", True),
+        ("what features should we add or improve? drop ideas", True),
+        ("give me some new feature ideas", True),
+        ("any ideas to improve the site?", True),
+        ("ideas for new features", True),
+        ("list of features to add", True),
+        ("how can we improve the site?", True),
+        ("what is missing in the app?", True),
         ("what features should I test?", False),
+        ("any ideas why the login failed?", False),
+        ("how can we improve the test cases?", False),
+        ("what is missing in the bug report?", False),
         ("suggest test cases for bills", False),
         ("what is a feature?", False),
         ("open the features page", False),
@@ -306,3 +316,9 @@ def test_bare_numbers_mean_nothing_until_the_list_was_shown() -> None:
 )
 def test_products_named(text: str, names: list[str]) -> None:
     assert other_products(text) == names
+
+
+@pytest.mark.parametrize("text", [f"{ASK}, drop", "recomend new featurs", "sugest improvments"])
+def test_ideas_come_as_a_list_also_when_misspelled(tmp_path: Path, text: str) -> None:
+    chat = _chat(tmp_path, FakeLLM([_ideas(_idea())]))
+    assert "REC-01 (improve)" in _say(chat, chat.start("shop"), text).text

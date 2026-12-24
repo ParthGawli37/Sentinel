@@ -326,6 +326,12 @@ def test_a_sentence_must_rest_on_what_it_names() -> None:
         ("can you make me a professional test plan in word?", "/testplan"),
         ("create a test plan for bills, Meera approves", "/testplan"),
         ("i want a test plan", "/testplan"),
+        ("write a Test plan for the site", "/testplan"),
+        ("Test Plan", "/testplan"),
+        ("test plan for the site", "/testplan"),
+        ("test plan for bills is wrong", ""),
+        ("where is the test plan?", ""),
+        ("run the test plan", ""),
         ("just write it", "/testplan now"),
         ("write the test plan without asking", "/testplan now"),
         ("what is a test plan?", ""),
@@ -384,3 +390,14 @@ def test_service_works_without_the_chat(tmp_path: Path) -> None:
     names: Sequence[str] = got.to_confirm
     assert Path(got.path).exists() and "who approves this plan" in names
     assert docs.plan_exists("shop") and NoteState.ACTIVE and Topic.RISK
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["write a Test plan for the site", "Test plan for the site", "wirte a test paln for the site"],
+)
+def test_a_test_plan_for_the_site_is_the_document(tmp_path: Path, text: str) -> None:
+    """Never the planning of scenarios and cases: that is another job."""
+    chat = _chat(tmp_path, FakeLLM([]))
+    session = chat.start("shop")
+    assert chat._document_said(session, text) == "/testplan"  # pyright: ignore[reportPrivateUsage]

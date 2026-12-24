@@ -235,3 +235,15 @@ class TypeAhead:
             if " " in name:
                 line = re.sub(rf"\b{re.escape(name)}\b", lambda _m, n=name: n, line, flags=re.I)
         return line
+
+
+_SPELLING = TypeAhead(
+    JOBS,
+    ["recommend suggest improve improvement improvements features ideas test plan write"],
+)
+
+
+def spelled_right(text: str) -> str:
+    """``text`` with misspelled everyday testing words put right: to understand a request
+    ("wirte a test paln"), never to change what the person said."""
+    return _SPELLING.fixed(text + " ").strip() or text

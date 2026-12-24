@@ -22,6 +22,8 @@ picked "Build it now" (docs/plan-feature-recommendations.md). Builds on ADR-052.
 - **Privacy.** The web question names the other product and the areas, never the app or its address.
 - `test-plan.docx` and `recommendations.docx` in the templates folder can be restyled. A table
   whose every row belongs to one item is repeated as a whole.
+- **Said in many ways** (24 Dec, after his first try): "ideas for new features", "how can we improve the
+  site?" and misspelled requests ("recomend new featurs") give the list too.
 
 ## Limits
 

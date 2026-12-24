@@ -276,6 +276,12 @@ _PLAN_VERB = re.compile(
     r"\b(?:write|make|create|prepare|generate|draft|build|give|update|redo|rewrite|want|need)\b",
     re.IGNORECASE,
 )
+# "Test plan for the site": the name of the document alone is an order for it too.
+_PLAN_NAME = re.compile(
+    r"^\W*(?:(?:ok(?:ay)?|now|please|the|a|full|new)\s+)*test\s*-?\s*plan(?:\s+(?:document|doc|please|now))*"
+    r"(?:\s+(?:for|of|on)\s+(?!(?:.*\s)?(?:is|are|was|were|has|looks?)\b)[\w\s'&-]{1,60})?\s*[.!]*$",
+    re.IGNORECASE,
+)
 _PLAN_NOW = re.compile(
     r"^\W*just\b|\bwithout\s+(?:asking|(?:any\s+)?questions)\b|\bno\s+questions\b", re.IGNORECASE
 )
@@ -291,6 +297,8 @@ def plan_command(text: str) -> str:
     text = text.strip()
     if _WRITE_IT.match(text):
         return "/testplan now"
+    if _PLAN_NAME.match(text):
+        return "/testplan"
     m = _PLAN.match(text)
     if not m or not _PLAN_VERB.search(m.group(0)) or re.search(r"\bthen\b", text[m.end() :]):
         return ""  # with more to do after it, the model reads the whole message
@@ -307,7 +315,14 @@ _RECOMMEND = re.compile(
     rf"|\b(?:recommend|suggest|propose)\s+(?:\w+\s+){{0,4}}{_FEATURE}\b"
     r"|\bwhat\s+(?:should|can|could|would)\s+(?:we|i|they|you|be)\s+(?:\w+\s+)?(?:add(?:ed)?|improved?)\b"
     r"|\b(?:analy[sz]e|review|study)\s+(?:the|this|my|our)\s+(?:app|software|site|website|product)\b"
-    rf".*\b(?:recommend|suggest|improve|{_FEATURE})\b",
+    rf".*\b(?:recommend|suggest|improve|{_FEATURE})\b"
+    r"|^\W*(?:(?:any|some|new|more|please|give\s+me|show\s+me|list|i\s+(?:want|need)|do\s+you\s+have)\s+)*"
+    rf"(?:(?:ideas?|suggestions?|recommendations?)\s+(?:for|to|on|of)\s+(?:\w+\s+){{0,3}}"
+    rf"(?:{_FEATURE}|improve|add)|(?:new\s+)?feature\s+(?:ideas?|suggestions?|recommendations?))\b"
+    r"|\bhow\s+(?:can|could|should|do|would)\s+(?:we|i|they|you)\s+(?:improve|make\s+.*\bbetter)\b"
+    rf"|\blist\s+(?:of\s+)?(?:the\s+|new\s+)?{_FEATURE}\s+(?:we\s+(?:should|can|could)|to)\s+(?:add|improve)\b"
+    r"|\bwhat(?:'s|\s+is)\s+missing\s+(?:in|from)\s+(?:the|this|my|our)\s+"
+    r"(?:app|software|site|website|product)\b",
     re.IGNORECASE | re.DOTALL,
 )
 _ABOUT_TESTS = re.compile(r"\b(?:tests?|testing|cases?|plan|suites?|bugs?)\b", re.IGNORECASE)
