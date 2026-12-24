@@ -217,6 +217,9 @@ class TypeAhead:
         hits = [right for d, right in near if d == best]
         # Swapped letters say more than a changed one: "tets" is "test", not "text".
         hits = [h for h in hits if sorted(h) == sorted(low)] or hits
+        if len(hits) == 2 and hits[1].rstrip("s") == hits[0].rstrip("s"):
+            # One word and its plural ("featurs"): the ending that was typed decides.
+            hits = [h for h in hits if h.endswith("s") == low.endswith("s")]
         return self._fixes[hits[0]] if len(hits) == 1 else ""
 
     def _ending_known(self, low: str) -> bool:
@@ -225,7 +228,8 @@ class TypeAhead:
             return True
         for end in ("s", "es", "ed", "d", "ing", "er", "ly"):
             stem = low.removesuffix(end)
-            if stem != low and len(stem) >= 3 and (stem in self._good or stem + "e" in self._good):
+            silent = end in ("es", "ed", "ing", "er") and stem + "e" in self._good  # "closing"
+            if stem != low and len(stem) >= 3 and (stem in self._good or silent):
                 return True
         return False
 
