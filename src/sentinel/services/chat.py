@@ -52,6 +52,7 @@ from sentinel.services.brain import QualityPicture, Rank, picture
 from sentinel.services.demo import DemoService
 from sentinel.services.devices import DeviceService
 from sentinel.services.documents import NOTED, DocumentService, Draft, Written, noted_line
+from sentinel.services.effort import demanding
 from sentinel.services.guide import GuideService
 from sentinel.services.investigate import (
     InvestigateService,
@@ -1202,6 +1203,10 @@ class HomeStatus(BaseModel):
 LlmFactory = Callable[[ProgressSink], LLMClient]
 
 
+def _name(client: LLMClient) -> str:
+    return client.labels[0].split("/")[-1] if isinstance(client, Router) else ""
+
+
 class _DenyAll:
     """The first look is read-only: anything that would need approval is refused."""
 
@@ -1215,6 +1220,7 @@ class ChatService:
         home: Path,
         *,
         llm: LlmFactory,
+        thinker: LlmFactory | None = None,
         tasks: TaskService,
         qa: QAService,
         findings: FindingsService,
@@ -1240,7 +1246,8 @@ class ChatService:
         self._investigate = investigate
         self._projects = ProjectStore(home)
         self._settings = SettingsStore(home)
-        self._llm = llm
+        self._llm = llm  # the fast model
+        self._thinker = thinker  # the powerful one, for a demanding question (ADR-054)
         self._tasks = tasks
         self._qa = qa
         self._findings = findings
@@ -2169,7 +2176,13 @@ class ChatService:
         return got.model_copy(update={"text": lead + got.text})
 
     def _model(
-        self, session: ChatSession, text: str, sink: ProgressSink, *, saved: bool
+        self,
+        session: ChatSession,
+        text: str,
+        sink: ProgressSink,
+        *,
+        saved: bool,
+        hard: bool = False,
     ) -> Intent | ChatReply:
         history = self._with(session.project, lambda p: CaseStore(p.db).messages(session.id, 20))
         if saved:
@@ -2183,7 +2196,10 @@ class ChatService:
             lambda t: sink.publish(ProgressEvent(kind="chat.delta", message=t)), session.saved_line
         )
         try:
-            client = self._llm(sink)
+            think = self._thinker if hard else None
+            client = (think or self._llm)(sink)
+            if think is not None:
+                sink.publish(ProgressEvent(kind="chat.thinking", message=_name(client)))
             if saved and isinstance(client, Router):  # words appear as they are written (ADR-040)
                 raw = client.complete(messages, [], on_text=live.feed).message.content
             else:
@@ -2206,7 +2222,7 @@ class ChatService:
     ) -> ChatReply:
         if self._research is not None and _WEB_ASKED.search(text):
             return self._look_up(session, text, "", sink, cancel)
-        intent = self._model(session, text, sink, saved=True)
+        intent = self._model(session, text, sink, saved=True, hard=demanding(text))
         if isinstance(intent, ChatReply):
             return intent
         noted = ""
@@ -2298,7 +2314,7 @@ class ChatService:
             else "From the web: " + (", ".join(found.sources) or "no source was named, check it")
         )
         prompt = RESEARCH_PROMPT.format(text=text, found=found.text or "(the search failed)")
-        intent = self._model(session, prompt, sink, saved=True)
+        intent = self._model(session, prompt, sink, saved=True, hard=demanding(text))
         if isinstance(intent, ChatReply):
             return intent
         answer = speakable(intent.text) if intent.type == "answer" else found.text

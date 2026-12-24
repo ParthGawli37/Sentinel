@@ -156,7 +156,10 @@ class DocumentService:
         llm: Callable[[ProgressSink], LLMClient],
         qa: QAService,
         research: ResearchService | None = None,
+        reader: Callable[[ProgressSink], LLMClient] | None = None,
     ) -> None:
+        """``llm`` words the document; ``reader``, a fast model, reads the talk."""
+        self._reader = reader or llm
         self._home = home
         self._projects = ProjectStore(home)
         self._llm = llm
@@ -215,8 +218,8 @@ class DocumentService:
             talk, shown, prompt, last = got
             if shown:
                 sink.publish(ProgressEvent(kind="document.step", message="Reading what we said"))
-                body = read_json(self._ask(prompt, sink))
-                if "notes" not in body:
+                body = self._read(prompt, sink)
+                if "notes" not in body:  # the fast model could not: the powerful one can
                     body = read_json(self._ask(prompt, sink))
                 if "notes" not in body:
                     return found, False
@@ -417,6 +420,10 @@ class DocumentService:
         return found.text[:3000], found.sources
 
     # -- helpers ------------------------------------------------------------------------
+    def _read(self, prompt: str, sink: ProgressSink) -> dict[str, Any]:
+        done = self._reader(sink).complete([Message(role="user", content=prompt)], [])
+        return read_json(done.message.content or "")
+
     def _ask(self, prompt: str, sink: ProgressSink) -> str:
         done = self._llm(sink).complete([Message(role="user", content=prompt)], [])
         return done.message.content or ""

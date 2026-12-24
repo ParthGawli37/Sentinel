@@ -194,10 +194,12 @@ class QAService:
         home: Path,
         tasks: TaskService,
         reviewer: Callable[[ProgressSink], LLMClient] | None = None,
+        reader: Callable[[ProgressSink], LLMClient] | None = None,
     ) -> None:
         """``reviewer`` is the model that reviews imported cases like a senior QA; without
-        one the review uses the fixed rules only."""
+        one the review uses the fixed rules only. ``reader``: a fast one for headings."""
         self._reviewer = reviewer
+        self._reader = reader or reviewer
         self._home = home
         self._projects = ProjectStore(home)
         self._tasks = tasks
@@ -343,14 +345,14 @@ class QAService:
         person wrote them). Importing the same file again replaces the earlier copy.
         Headings the rules do not know are read by the model (with ``sink``)."""
         mapper: Callable[[str], str] | None = None
-        if self._reviewer is not None and sink is not None:
-            reviewer, progress = self._reviewer, sink
+        if self._reader is not None and sink is not None:
+            reader, progress = self._reader, sink
 
             def read_headings(prompt: str) -> str:
                 progress.publish(
                     ProgressEvent(kind="qa.import", message="reading the headings with the model")
                 )
-                answer = reviewer(progress).complete([Message(role="user", content=prompt)], [])
+                answer = reader(progress).complete([Message(role="user", content=prompt)], [])
                 return answer.message.content or ""
 
             mapper = read_headings

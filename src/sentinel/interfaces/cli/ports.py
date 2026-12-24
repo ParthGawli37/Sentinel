@@ -136,6 +136,8 @@ class ConsoleProgressSink:
                     c.print(f"    [dim]{first}{'  ' + ev if ev else ''}[/]", soft_wrap=True)
             case "provider.fallback":
                 pass  # switching models is quiet (ADR-021); the answer line names the model
+            case "chat.thinking":
+                c.print(f"[dim]· thinking it through with {event.message or 'my best model'}[/]")
             case "provider.backup":
                 c.print(f"[dim]· model: {event.message}[/]")
             case "task.finished":
