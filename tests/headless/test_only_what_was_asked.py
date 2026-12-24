@@ -33,7 +33,7 @@ def test_pasting_a_site_opens_it_and_tests_nothing(tmp_path: Path, url: str) -> 
     reply = _say(_build(tmp_path, llm, MemoryKeyStore(), seen), url)
     assert not reply.ran and seen == [] and llm.requests == []
     assert "I have not tested anything" in reply.text
-    assert reply.options[0].command == "/investigate"  # one pick away
+    assert reply.next_command == "/investigate"  # one "yes" away
 
 
 def test_the_model_cannot_start_a_check_on_its_own(tmp_path: Path) -> None:

@@ -218,7 +218,7 @@ def test_without_the_web_the_app_still_gives_ideas(tmp_path: Path) -> None:
 def test_an_unknown_app_is_explored_first(tmp_path: Path) -> None:
     chat = _chat(tmp_path, FakeLLM([]), learn=False)
     reply = _say(chat, chat.start("shop"), ASK)
-    assert "not explored" in reply.text and reply.options[0].command == "/explore"
+    assert "not explored" in reply.text and reply.next_command == "/explore"
     assert not chat.asked  # type: ignore[attr-defined]  # pyright: ignore
 
 

@@ -967,6 +967,45 @@ def _answer_so_far(buf: str) -> str:
     return "".join(out)
 
 
+_YES = re.compile(
+    r"^\W*(?:(?:yes|yeah|yep|yup|ya|y|ok(?:ay)?|sure|please|pls|go(?:\s+(?:ahead|on|for\s+it))?|"
+    r"do\s+(?:it|that)|start(?:\s+it)?|let'?s\s+(?:go|do\s+(?:it|that)))\b[\s,.!]*)+$",
+    re.IGNORECASE,
+)
+_NO = re.compile(r"^\W*(?:no|nope|nah|not\s+now|later|skip(?:\s+(?:it|that))?)"
+                 r"(?:\W+(?:thanks|thank\s+you))?\W*$", re.IGNORECASE)  # fmt: skip
+
+
+def _asked_option(asked: str) -> ChatOption:
+    said = asked.split(" ", 1)[-1] if asked.startswith("/") else asked
+    return ChatOption(label="Go on with what you asked", command=asked, about=f'"{said}".',
+                      recommended=True)  # fmt: skip
+
+
+def _offer_line(option: ChatOption) -> str:
+    """The one next step, asked as a question instead of a list (ADR-041)."""
+    label = option.label
+    if label[1:2].islower() or label[1:2] == " ":  # not "QA ..." or "BUG-01 ..."
+        label = label[0].lower() + label[1:]
+    why = " ".join(option.about.split())
+    why = f" {why[:1].upper()}{why[1:]}" if why else ""
+    if why and not why.endswith((".", "!", "?")):
+        why += "."
+    return f'Shall I {label}?{why} Say "yes", or tell me what you want.'
+
+
+def _one_step(reply: ChatReply, lately: Sequence[str] = ()) -> ChatReply:
+    """Next steps nobody asked for are one question, not a numbered list; and no
+    question when it was asked ``lately``."""
+    if not reply.options or reply.choose or reply.talk:
+        return reply
+    best = next((o for o in reply.options if o.recommended), reply.options[0])
+    if best.command in lately:
+        return reply.model_copy(update={"options": []})
+    text = "\n".join(t for t in (reply.text, _offer_line(best)) if t)
+    return reply.model_copy(update={"options": [], "offer": best, "text": text})
+
+
 def _new_choices(session: ChatSession, options: list[ChatOption]) -> list[ChatOption]:
     """The options not offered lately; a list of one is no choice, so then none."""
     new = [o for o in options if o.command not in session.shown]
@@ -1024,6 +1063,7 @@ class ChatOption(BaseModel):
     label: str
     command: str
     recommended: bool = False
+    about: str = ""  # one plain sentence: why it is offered
 
 
 class Intent(BaseModel):
@@ -1066,6 +1106,13 @@ class ChatReply(BaseModel):
     login: LoginAsk | None = None  # the terminal asks for this login now, hidden
     streamed: str = ""  # the text already shown while it was written (ADR-040)
     talk: bool = False  # a conversation, not the result of a job: options stay on topic
+    choose: bool = False  # the person has to pick one to go on; else no list (ADR-041)
+    offer: ChatOption | None = None  # the one next step the text ends with: "yes" does it
+
+    @property
+    def next_command(self) -> str:
+        """What "yes" does after this reply, or ""."""
+        return self.offer.command if self.offer else ""
 
     @property
     def went_on(self) -> bool:
@@ -1122,6 +1169,7 @@ class ChatSession(BaseModel):
     plan_asked: bool = False  # the test plan waits for the answers to its questions
     ideas_shown: bool = False  # "drop 3" means a recommendation (ADR-053)
     shown: list[str] = []  # commands of the options shown lately, newest last
+    offered: str = ""  # what "yes" does: the next step the last reply asked about
     role: str = ""  # the role signed in as ("login as Tenant"), on the site ``role_on``
     role_on: str = ""
 
@@ -1470,7 +1518,7 @@ class ChatService:
                 ),
             )
             options[1] = options[1].model_copy(update={"recommended": False})
-        return ChatReply(kind="answer", text="\n".join(lines), options=options[:4])
+        return ChatReply(kind="answer", text="\n".join(lines), options=options[:4], choose=True)
 
     def _do_case(
         self,
@@ -1666,7 +1714,7 @@ class ChatService:
         recent = set(session.shown[-8:])
         steps = self.next_steps(session.project)
         broken = [
-            ChatOption(label=s.text, command=s.command)
+            ChatOption(label=s.label, command=s.command, about=s.why)
             for s in (self.picture(session.project).suggestions if session.project else [])
             if Rank.BROKEN <= s.rank <= Rank.NOT_RECHECKED
         ][:1]
@@ -1694,7 +1742,7 @@ class ChatService:
         if not project_name:
             return []
         out = [
-            ChatOption(label=s.text, command=s.command)
+            ChatOption(label=s.label, command=s.command, about=s.why)
             for s in self.picture(project_name).suggestions
         ]
         out += [
@@ -1757,8 +1805,9 @@ class ChatService:
         found = [(r, self._logins.get(project_name, r)) for r in ["", *self.roles(project_name)]]
         return [(role, got.username) for role, got in found if got is not None]
 
-    def login_line(self, project_name: str) -> str:
-        """What the screen says about the saved test logins; never a password."""
+    def login_line(self, project_name: str, *, brief: bool = False) -> str:
+        """What the screen says about the saved test logins; never a password. ``brief``:
+        without how to change them."""
         if not (self._logins and project_name):
             return 'No saved login yet: say "save a login" to add a test account.'
         saved = self._logins.get(project_name)
@@ -1769,6 +1818,8 @@ class ChatService:
                 lines.append(f"{role}: {got.username} (password saved, hidden)")
         if not lines:
             return 'No saved login yet: say "save a login" to add a test account.'
+        if brief:
+            return f"Saved login{'s' if len(lines) > 1 else ''}: {'; '.join(lines)}."
         if len(lines) == 1 and saved:
             return (
                 f'Saved login: {lines[0]}. Say "change the login" to change it, or '
@@ -1788,14 +1839,9 @@ class ChatService:
 
     def _login_status(self, session: ChatSession) -> ChatReply:
         line = self.login_line(session.project)
-        options = [ChatOption(label="Save or change the login", command="/login",
-                              recommended=not self.has_login(session.project))]  # fmt: skip
+        options = [ChatOption(label="Save a test login", command="/login", recommended=True)]
         if self.has_login(session.project):
-            options.insert(0, ChatOption(
-                label="Log in and map every module",
-                command="/explore every module in the main navigation",
-                recommended=True,
-            ))  # fmt: skip
+            options = []  # the question is answered
         return ChatReply(kind="answer", text=line, options=options)
 
     def has_login(self, project_name: str) -> bool:
@@ -1829,6 +1875,13 @@ class ChatService:
 
         return self._with(project_name, open_)
 
+    def meant(self, session: ChatSession, text: str) -> str:
+        """The /command behind a short message: "yes" to the step just offered, or plain
+        words for one of the jobs; "" for anything else."""
+        if session.offered and _YES.match(text):
+            return session.offered
+        return self.words(text)
+
     def words(self, text: str) -> str:
         """The /command a short request in plain words means ("what bugs did you find"
         -> /findings), or "" (ADR-037)."""
@@ -1843,13 +1896,24 @@ class ChatService:
                 if since
                 else ""
             )
-            return ChatReply(
-                kind="command",
-                project=session.project,
-                text=f"Project {session.project}. {self.login_line(session.project)}\n"
-                f"{lead}What should we look at? These are my picks, with why:",
-                options=self._starters(session),
+            steps = self._starters(session)
+            settings = self._settings.load()
+            last = settings.offered.get(session.project, "")  # not the same one every time
+            fresh = [o for o in steps if o.command != last] or steps
+            login = self.login_line(session.project, brief=True)
+            reply = _one_step(
+                ChatReply(
+                    kind="command",
+                    project=session.project,
+                    text=f"Project {session.project}. {login}\n{lead}".rstrip(),
+                    options=[o.model_copy(update={"recommended": False}) for o in fresh[:1]],
+                )
             )
+            if reply.offer is not None:
+                session.offered = reply.next_command
+                settings.offered[session.project] = session.offered
+                self._settings.save(settings)
+            return reply
         options = [
             ChatOption(label=f"Open {p.name} ({p.url or 'no URL'})", command=f"/open {p.name}")
             for p in self.projects()
@@ -1858,14 +1922,16 @@ class ChatService:
         options.append(ChatOption(label="Start the built-in demo site", command="/demo"))
         options[0].recommended = True
         return ChatReply(
-            kind="command", text="Paste a site URL to test, or pick one:", options=options
-        )
+            kind="command", text="Paste a site URL to test, or pick one:", options=options,
+            choose=True,
+        )  # fmt: skip
 
     def type_ahead(self, session: ChatSession) -> TypeAhead:
         """What the person may be about to type, from this project's own records
         (ADR-046). Local and quick: made anew for every line."""
         projects = [f"open {p.name}" for p in self.projects() if p.name != session.project]
-        picks = [_spoken(o) for o in self.welcome(session).options]
+        first = self._starters(session) if session.project else self.welcome(session).options
+        picks = [_spoken(o) for o in first]
         if not session.project:
             jobs = [j for j in JOBS if j in _ANYWHERE]
             return TypeAhead([*projects, *jobs], [], starters=[p for p in picks if p] or projects)
@@ -1924,6 +1990,12 @@ class ChatService:
         """One message. ``picked``: the options it was typed with ("1, but as Tenant")."""
         session.streamed = ""
         text = text.strip()
+        offered, session.offered = session.offered, ""
+        if offered and _YES.match(text):
+            text = offered
+        elif offered and _NO.match(text):
+            self._save(session, "user", text)
+            return self._said(session, ChatReply(kind="command", text="OK. What should we do?"))
         if keys := typed_keys(text):  # saved and hidden before anything else sees it
             for provider, key in keys:
                 self.save_key(provider, key)
@@ -2048,7 +2120,11 @@ class ChatService:
         reply.project = session.project
         if reply.talk:  # picks only to choose or to clear something up, never twice
             reply.options = _new_choices(session, reply.options)
-        session.shown = [*session.shown, *(o.command for o in reply.options)][-12:]
+        elif session.project:
+            reply = _one_step(reply, () if reply.ran else session.shown[-3:])
+        session.offered = reply.next_command
+        new = [o.command for o in ([reply.offer] if reply.offer else reply.options)]
+        session.shown = [*session.shown, *new][-12:]
         reply.text = clean_text(reply.text)  # plain words on screen (ADR-026)
         if reply.kind == "answer" and session.streamed:
             reply.streamed = session.streamed
@@ -2090,7 +2166,7 @@ class ChatService:
         except SentinelError as exc:
             got = ChatReply(kind="error", text=str(exc))
         lead = f"{reply.text}\n\nNow your file:\n" if reply.text else ""
-        return ChatReply(kind=got.kind, text=lead + got.text, options=got.options)
+        return got.model_copy(update={"text": lead + got.text})
 
     def _model(
         self, session: ChatSession, text: str, sink: ProgressSink, *, saved: bool
@@ -2308,8 +2384,7 @@ class ChatService:
         if answer is not ApprovalDecision.ALLOW:
             return ChatReply(
                 kind="answer" if intent.type == "research" else intent.type,
-                text="OK, not running it. Tell me what to change, or pick something else.",
-                options=intent.options,
+                text="OK, not running it. Tell me what to change, or what to do instead.",
             )
         if intent.type == "task":
             return self._run_task(
@@ -2548,9 +2623,9 @@ class ChatService:
             ChatOption(label="Learn the menu and how each page is used", command="/explore"),
         ]
         if asked:
-            options.insert(0, ChatOption(label=f"What you asked: {asked}", command=asked))
+            options.insert(0, _asked_option(asked))
         options[0].recommended = True
-        text = f"{lead} I have not tested anything. Tell me what you want, or pick one."
+        text = f"{lead} I have not tested anything."
         if not self.has_login(session.project):
             text += '\nIf it needs a login, say "save a login" first.'
         return ChatReply(kind="site", text=text, options=options)
@@ -2636,13 +2711,14 @@ class ChatService:
         asked, session.pending_request = session.pending_request, ""
         options = [ChatOption(label="Test the main flows", command="/qa main user flows")]
         if asked:
-            options.insert(0, ChatOption(label=f"What you asked: {asked}", command=asked))
+            options.insert(0, _asked_option(asked))
         options[0].recommended = True
         return ChatReply(kind="command", text=f"Saved: {_KIND_WORDS[env]}.", options=options)
 
     def _site_question(self, url: str) -> ChatReply:
         return ChatReply(
             kind="site",
+            choose=True,
             text=f"New site: {url}\nWhat kind of site is it? This sets what I may do there.",
             options=[
                 ChatOption(
@@ -2756,7 +2832,7 @@ class ChatService:
             for o in reply.options:
                 o.recommended = False
             reply.options = [
-                ChatOption(label=f"What you asked: {asked}", command=asked, recommended=True),
+                _asked_option(asked),
                 *reply.options,
             ][:4]
         if not self.has_login(name):
@@ -2795,6 +2871,7 @@ class ChatService:
         path = f'"{info.path}"'
         return ChatReply(
             kind="site",
+            choose=True,
             text=f"New app: {info.name} ({info.package}{version})\n"
             "What kind of build is it? This sets what I may do in it.",
             options=[
@@ -2963,11 +3040,11 @@ class ChatService:
         text = intent.text if intent.type == "answer" else ""
         options = intent.options or [
             ChatOption(
-                label="Quick check: open every page and record errors",
+                label="Open every page and write down the errors",
                 command="/run Open every page linked from the home page and record any errors",
                 recommended=True,
             ),
-            ChatOption(label="Full QA pass of the main flows", command="/qa main user flows"),
+            ChatOption(label="Write test cases for the main flows", command="/qa main user flows"),
         ]
         return ChatReply(
             kind="answer", text="\n".join(t for t in (lead, text) if t), options=options
@@ -2993,7 +3070,7 @@ class ChatService:
             return reply
         if intent.type == "answer" and intent.text and not intent.text.lstrip().startswith("{"):
             reply.text += "\nNext: " + intent.text.strip()
-        reply.options = _new_choices(session, intent.options)
+        reply.options, reply.choose = _new_choices(session, intent.options), True
         return reply
 
     def start_demo(self) -> str:
@@ -3217,7 +3294,8 @@ class ChatService:
             text="\n".join(lines),
             options=[
                 ChatOption(
-                    label=f"Run all {len(design.cases)} cases now (one yes for the whole run)",
+                    label=f"Run all {len(design.cases)} cases now",
+                    about='You can also say "save them as Excel" or "show the test cases".',
                     command="/runall",
                     recommended=True,
                 ),
@@ -3522,7 +3600,7 @@ class ChatService:
         if options:
             lines.append("Newest files I can see:")
             options[0].recommended = True
-        return ChatReply(kind="command", text="\n".join(lines), options=options)
+        return ChatReply(kind="command", text="\n".join(lines), options=options, choose=True)
 
     def _run_auto(
         self,
@@ -3643,8 +3721,10 @@ class ChatService:
         name, _, arg = text[1:].partition(" ")
         name, arg = name.lower(), arg.strip()
 
-        def done(body: str, options: list[ChatOption] | None = None) -> ChatReply:
-            return ChatReply(kind="command", text=body, options=options or [])
+        def done(
+            body: str, options: list[ChatOption] | None = None, *, choose: bool = False
+        ) -> ChatReply:
+            return ChatReply(kind="command", text=body, options=options or [], choose=choose)
 
         def need(what: str) -> str:
             if not arg:
@@ -3704,9 +3784,7 @@ class ChatService:
                     if live
                     else "Browser: hidden. Runs work in the background; results and "
                     "screenshots are the same.",
-                    [ChatOption(label="Hide the browser" if live else "Show the browser live",
-                                command="/browser hide" if live else "/browser show")],
-                )  # fmt: skip
+                )
             case "agreed":
                 settings = self._settings.load()
                 if arg.strip().lower() == "forget":
@@ -3869,12 +3947,7 @@ class ChatService:
                 return done(
                     f"Saved {len(scenarios)} test scenarios (TS) and {len(cases)} test cases "
                     f"(TC){_bug_count(self._findings.bugs(project))}: {path}",
-                    [
-                        ChatOption(label="Run all cases now", command="/runall", recommended=True),
-                        ChatOption(label="Save the other format", command="/export "
-                                   + ("excel" if path.endswith(".docx") else "word")),
-                    ],
-                )  # fmt: skip
+                )
             case "runcases":
                 run = self._qa.run(
                     project, approvals=approvals, sink=sink, grants=grants, cancel=cancel,
@@ -3899,6 +3972,7 @@ class ChatService:
                     return done(
                         "The review suggested changes. Run with them, or as you wrote them?",
                         _run_choices(rest),
+                        choose=True,
                     )
                 answer = approvals.request(
                     ApprovalRequest(
@@ -4271,7 +4345,7 @@ def _import_reply(got: ImportSummary, review: CaseReview) -> ChatReply:
     lines.append(f"Senior QA review before running: {len(review.issues)} weak spots.")
     lines += review.lines()
     if review.fixes or review.additions:
-        return ChatReply(kind="command", text="\n".join(lines), options=_run_choices())
+        return ChatReply(kind="command", text="\n".join(lines), options=_run_choices(), choose=True)
     lines.append("No rewrites suggested; fix the file and give it to me again, or run it as is.")
     options = [
         ChatOption(label="Run exactly as written (one yes)", command="/runfile asis",

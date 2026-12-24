@@ -1974,7 +1974,7 @@ def _chat_loop(
             elif picks:
                 turns = [Turn(text=options[n - 1].command) for n in picks]
             else:  # plain words (ADR-037)
-                turns = [Turn(text=services.chat.words(text) or text)]
+                turns = [Turn(text=services.chat.meant(session, text) or text)]
             for n in picks:
                 console.print(f"[dim]-> {options[n - 1].label}[/]")
             if any(t.picked for t in turns):
