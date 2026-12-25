@@ -53,7 +53,7 @@ answer approve approved attach automatically autopilot background boundary broke
 cancel case cases change changed check checked checkbox clear click close column command compare
 complete confirm console continue control correct create crash critical dashboard data date delete
 description detail details different disabled display download dropdown duplicate edit element
-email empty enter error errors evidence excel execute expected explain explore export failed
+email empty enter error errors everything evidence excel execute expected explain explore export failed
 feature field fields file filter filters finish first folder follow form forget found function
 generate getting guide high image import incorrect input instead instruction invalid issue issues
 keyboard label language last learn learned like link list loading login logout manager mandatory
@@ -66,7 +66,7 @@ scenarios schedule screen screenshot search section security select sentence sen
 severity should show similar simple site sites smoke society something sort spelling staging start
 status step steps still stop submit suggest suggestion suite summary switch table teach tell
 template tenant test tested testing tests text then these thing things think through today together
-total type understand unique update upload user username using valid validation value verify version
+total type understand unique understanding whole update upload user username using valid validation value verify version
 view wait website what when where which window with without word work workflow workflows working
 works write wrong yesterday your
 """

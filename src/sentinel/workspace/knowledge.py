@@ -70,6 +70,7 @@ class NavStatus:
     SKIPPED = "skipped"
 
 
+ENDS_SESSION = "ends the session"  # the note of a menu item that is never opened
 # Menu items that end the session or leave the app: never explored.
 _LEAVE = re.compile(r"^(log ?out|sign ?out|log off|exit)$", re.IGNORECASE)
 
@@ -218,7 +219,7 @@ class KnowledgeStore:
             before = old.get(_key(item.path))
             status, note = (before.status, before.note) if before else (NavStatus.PENDING, "")
             if status == NavStatus.PENDING and _LEAVE.match(item.label):
-                status, note = NavStatus.SKIPPED, "ends the session"
+                status, note = NavStatus.SKIPPED, ENDS_SESSION
             self._db.execute(
                 "INSERT INTO nav_items (seq, label, parent, url, status, note, task_id,"
                 " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -255,12 +256,15 @@ class KnowledgeStore:
         )
         return item.model_copy(update={"status": status, "note": note})
 
-    def restart_navigation(self) -> None:
-        """Explore the whole map again from the top (skipped exits stay skipped)."""
-        self._db.execute(
-            "UPDATE nav_items SET status = ?, note = '' WHERE note != 'ends the session'",
-            (NavStatus.PENDING,),
-        )
+    def restart_navigation(self, words: list[str] | None = None) -> None:
+        """Explore the map again from the top, or only the items that match ``words``
+        (skipped exits stay skipped)."""
+        for item in self.navigation():
+            if item.note != ENDS_SESSION and matches(item, words or []):
+                self._db.execute(
+                    "UPDATE nav_items SET status = ?, note = '' WHERE seq = ?",
+                    (NavStatus.PENDING, item.seq),
+                )
 
     def progress(self) -> tuple[int, int]:
         """(items done or skipped, all items) of the navigation map."""
