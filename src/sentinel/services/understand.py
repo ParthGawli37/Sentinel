@@ -1,4 +1,4 @@
-"""What does the person, a tester, want done? (ADR-055)
+"""What does the person, a tester, want done? (ADR-056)
 
 The fast chat model picks between talking and working. When it only talks although the
 message was an order ("learn everything about this site"), a second, short question goes
@@ -13,6 +13,8 @@ from sentinel.services.typeahead import spelled_right
 
 # What testers say, and the job it means. Used by the chat prompt and by READ_PROMPT.
 QA_TERMS = """- learn, study, understand, explore, get to know the app or a module: "explore".
+  The area is spelled as in the app's menu: name the pages their words mean ("accounts" may
+  be the money pages); empty for the whole app.
 - write, make or prepare test cases or scenarios (positive, negative, edge): "qa".
 - test, check, try or validate a page, feature or flow now: "task". The instruction says
   what to do and what must be true: the main flow first, then wrong, empty and limit
@@ -48,6 +50,7 @@ is never "talk" because records about it exist: they want it done now. Put a rol
 
 App: {project}
 Saved roles: {roles}
+Who uses the app: {people}
 Menu of the app: {menu}
 Test cases saved: {cases}
 Open bugs: {bugs}
@@ -70,7 +73,7 @@ _WORK = re.compile(
     r"get\s+to\s+know|find|look|search|hunt|cover|run|execut|perform|do\b|doing|carry\s+out|"
     r"writ|creat|generat|prepar|mak|build|design|draft|try|go\s+(?:through|over|to|and)|"
     r"walk\s+through|analy[sz]|review|inspect|investigat|audit|examin|map|scan|crawl|navigat|"
-    r"visit|open|break|automat|compar|figure\s+out|start|use)\w*\b",
+    r"visit|open|break|automat|figure\s+out|start|use)\w*\b",
     re.IGNORECASE,
 )
 _KIND_OF_TEST = re.compile(
@@ -98,6 +101,24 @@ def is_order(text: str) -> bool:
     return bool(_WORK.match(rest) or _KIND_OF_TEST.search(rest)) and not _ASKS.match(rest)
 
 
+_USERS = r"(?:customers?|users?|clients?|user\s+groups?|kinds?\s+of\s+(?:people|users?))"
+_PEOPLE = re.compile(
+    rf"\b(?:we|it|app|site|product)\s+(?:have|has|serves?)\s+(?:\w+\s+){{0,3}}{_USERS}\s*"
+    rf"(?:[,:;-]|\bare\b)|\b(?:our|main|final|end|real|the)\s+(?:\w+\s+)?{_USERS}\s+are\b"
+    r"|\b(?:app|site|product|it|this)\s+is\s+used\s+by\b",
+    re.IGNORECASE,
+)
+
+
+def people_said(text: str) -> str:
+    """The message when it tells who uses the app ("we have two customers, the residents
+    and the society staff"), else ""."""
+    said = " ".join(text.split())
+    if said.startswith("/") or said.endswith("?") or not _PEOPLE.search(said):
+        return ""
+    return re.sub(r"\s+([,.;:])", r"\1", said)
+
+
 _LEARN = re.compile(
     r"^(?:learn|stud(?:y|ying)|explore?|exploring|learning|understand|discover|get\s+to\s+know|"
     r"figure\s+out|map)\b",
@@ -105,124 +126,25 @@ _LEARN = re.compile(
 )
 _WHOLE = re.compile(
     r"\b(?:everything|site|website|app|application|software|system|portal|platform|menus?|"
-    r"modules|pages)\b",
+    r"modules|pages|(?:every|each|all)\s+(?:the\s+)?(?:single\s+)?(?:features?|roles?|screens?))\b",
     re.IGNORECASE,
 )
 # Every word an order to learn the whole app is made of; any other word narrows or adds to it.
-_LEARN_WORDS = set(
-    [
-        "learn",
-        "learning",
-        "study",
-        "studying",
-        "explore",
-        "exploring",
-        "understand",
-        "discover",
-        "get",
-        "to",
-        "know",
-        "figure",
-        "out",
-        "map",
-        "everything",
-        "every",
-        "thing",
-        "all",
-        "about",
-        "this",
-        "that",
-        "the",
-        "our",
-        "my",
-        "a",
-        "an",
-        "it",
-        "its",
-        "site",
-        "website",
-        "web",
-        "app",
-        "application",
-        "software",
-        "system",
-        "portal",
-        "platform",
-        "whole",
-        "full",
-        "entire",
-        "complete",
-        "completely",
-        "fully",
-        "properly",
-        "deeply",
-        "detail",
-        "details",
-        "in",
-        "of",
-        "on",
-        "and",
-        "or",
-        "how",
-        "what",
-        "works",
-        "work",
-        "working",
-        "is",
-        "does",
-        "do",
-        "done",
-        "people",
-        "person",
-        "user",
-        "users",
-        "customer",
-        "customers",
-        "they",
-        "use",
-        "uses",
-        "used",
-        "using",
-        "page",
-        "pages",
-        "module",
-        "modules",
-        "menu",
-        "menus",
-        "feature",
-        "features",
-        "screen",
-        "screens",
-        "section",
-        "sections",
-        "tab",
-        "tabs",
-        "navigation",
-        "each",
-        "part",
-        "parts",
-        "from",
-        "start",
-        "end",
-        "by",
-        "yourself",
-        "own",
-        "your",
-        "for",
-        "me",
-        "as",
-        "well",
-        "also",
-        "with",
-        "to",
-        "flow",
-        "flows",
-        "workflow",
-        "workflows",
-        "first",
-        "now",
-        "please",
-    ]
+_LEARN_WORDS = frozenset(
+    re.findall(
+        r"\w+",
+        """
+learn learning study studying explore exploring understand discover get to know figure out map
+everything every thing all about this that the our my a an it its site website web app
+application software system portal platform whole full entire complete completely fully properly
+deeply detail details in of on and or how what works work working is does do done people person
+user users customer customers they use uses used using page pages module modules menu menus
+single every role roles when why purpose
+feature features screen screens section sections tab tabs navigation each part parts from start
+end by yourself own your for me as well also with to flow flows workflow workflows first now
+please
+""",
+    )
 )
 
 

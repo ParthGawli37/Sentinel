@@ -100,4 +100,4 @@ def test_step_marks() -> None:
     text = out.getvalue()
     # Events without an outcome (older senders) still read plainly.
     assert "page shows problems" in text and "failed: TimeoutError: y" in text
-    assert "  done" in text
+    assert text.splitlines()[0].startswith("! page") and "√ Done" in text

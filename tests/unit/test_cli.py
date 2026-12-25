@@ -307,7 +307,7 @@ def test_chat_command(home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyP
     )
     assert out.exit_code == 0, out.output
     assert "No runs yet" in out.output and "passed: Home page loads." in out.output
-    assert "[done]" in out.output and "Bye." in out.output
+    assert "√ done" in out.output and "Bye." in out.output
     again = runner.invoke(cli.app, ["chat", "-p", "demo", "--resume"], input="")
     assert "check home" in again.output and "Bye." in again.output
 
@@ -322,11 +322,11 @@ def test_bare_sentinel_start_screen_setup_and_numbers(
     assert out.exit_code == 0, out.output
     assert "███" in out.output and "No model key is saved" in out.output
     assert "Skipped" in out.output and "Add a key first" in out.output
-    assert "-> Open demo (https://demo.test)" in out.output
-    assert "Project demo. No saved login yet" in out.output
-    assert "Shall I save a test login?" in out.output and "1) Save a test login" not in out.output
+    assert "-> Open demo" in out.output
+    assert "Ready" in out.output and "Project" in out.output  # the start box (ADR-050)
+    assert "Save a test login?" in out.output and "1) Save a test login" not in out.output
     assert "No runs yet." in out.output
-    assert "★ recommended" in out.output and "Bye." in out.output
+    assert "(my pick)" in out.output and "Bye." in out.output
 
 
 def test_setup_saves_key_and_models(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -397,9 +397,11 @@ def test_settings_mode_changes_then_restarts_into_the_same_chat(
     assert "Settings mode" in out.output and "That is work for the chat" in out.output
     assert "Restarting Sentinel" in out.output and out.output.count("███") >= 2
     before, after = out.output.split("Restarting Sentinel")
-    assert "browser hidden" in before and "browser shown live" in after
-    assert "quick replies   nim:m2 (your choice)" in after and "nim, groq" in after
-    assert "you (demo)>" in after  # the same project, the same chat
+    assert "Browser window" in before and "Browser window" not in after
+    home_now = starts[-1].chat.home()
+    assert home_now.show_browser and home_now.routes["chat"][0] == "nim:m2"
+    assert home_now.keys == ["nim", "groq"]
+    assert "you (demo) >" in after  # the same project, the same chat
     assert "Bye." in after and "gsk_abcdefgh12345678" not in out.output
     assert len(starts) == 3  # the log at start-up, the chat, the restarted chat
     assert cli.DETAILS.is_set()
@@ -433,7 +435,7 @@ def test_several_role_logins_are_added_in_settings_and_picked_by_name(
     saved = [logins.get("demo", r) for r in ("Super Admin", "Society Manager", "Tenant")]
     users = [got.username for got in saved if got]
     assert users == ["root@demo.test", "asha@demo.test", "tim@demo.test"]
-    assert "do these steps in order as Tenant" in " ".join(out.output.split())
+    assert "in order as Tenant" in " ".join(out.output.split())
     assert "pw-asha-1" not in out.output and "Bye." in out.output
 
 
@@ -449,13 +451,14 @@ def test_leaving_settings_with_nothing_changed_goes_straight_back(
     assert "Restarting" not in out.output and "Bye." in out.output
 
 
-def test_logo_face_beside_the_word_or_above_it(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_logo_face_beside_the_word_or_above_it() -> None:
     from rich.console import Console
+
+    from sentinel.interfaces.cli import logo
 
     for width, beside in ((120, True), (80, False)):
         out = Console(width=width, record=True, file=io.StringIO())
-        monkeypatch.setattr(cli, "console", out)
-        cli._logo()  # type: ignore[attr-defined]
+        logo.show(out)
         lines = out.export_text().splitlines()
         assert len(lines) == (10 if beside else 15)
         assert "▄▄▄▄▀▀▀▄▄▄▄" in lines[4] and (("██████" in lines[2]) is beside)

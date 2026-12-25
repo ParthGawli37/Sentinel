@@ -1,4 +1,4 @@
-"""ADR-055: an order gets work, not a talk about what is already known."""
+"""ADR-056: an order gets work, not a talk about what is already known."""
 
 from __future__ import annotations
 
@@ -12,9 +12,11 @@ from sentinel.llm import FakeLLM
 from sentinel.llm.fake import call
 from sentinel.ports import ApprovalDecision, ApprovalRequest, RecordingProgressSink
 from sentinel.services.chat import ChatReply, ChatService
-from sentinel.services.understand import is_order, learn_all
+from sentinel.services.documents import DocumentService
+from sentinel.services.understand import is_order, learn_all, people_said
+from sentinel.tools.common import WorkflowArgs
 from sentinel.workspace.keys import MemoryKeyStore
-from sentinel.workspace.knowledge import KnowledgeStore, NavItem
+from sentinel.workspace.knowledge import KnowledgeStore, NavItem, Workflow
 from sentinel.workspace.profiles import ProjectStore
 from tests.headless.test_paste_and_do import _shop
 from tests.headless.test_roles_and_guide import SITE, _build
@@ -132,7 +134,8 @@ def test_every_saved_role_is_looked_at_after_the_pages(tmp_path: Path) -> None:
     _shop(tmp_path)
     _learned(tmp_path, left=("Orders",))
     seen: list[str] = []
-    look = ["plan", call("browser_open", url=SITE + "/admin"), call("finish", summary="Seen.", passed=True)]  # fmt: skip
+    end = call("finish", summary="Seen.", passed=True)
+    look = ["plan", call("browser_open", url=SITE + "/admin"), end]
     llm = FakeLLM([*_visit("Orders"), *look, *look])  # type: ignore[list-item]
     chat = _build(tmp_path, llm, MemoryKeyStore(), seen)
     chat.save_login("shop", "a@shop.test", "pass-a-1", "Admin")
@@ -177,8 +180,9 @@ def test_talk_about_an_order_is_checked_and_becomes_the_work(
 
 
 @pytest.mark.parametrize(
-    "second", ['{"type": "talk"}', "no idea", '{"type": "task"}', '{"type": "command", "command": "/rm"}']
-)  # fmt: skip
+    "second",
+    ['{"type": "talk"}', "no idea", '{"type": "task"}', '{"type": "command", "command": "/rm"}'],
+)
 def test_the_talk_stands_when_no_work_was_meant(tmp_path: Path, second: str) -> None:
     _shop(tmp_path)
     ask = _Ask()
@@ -212,3 +216,123 @@ def test_a_role_without_a_login_is_asked_for(tmp_path: Path) -> None:
     ask = _Ask()
     reply = _say(_build(tmp_path, llm, MemoryKeyStore(), []), "learn the site as tenant", ask)
     assert reply.login is not None and reply.login.role == "Tenant" and ask.asked == []
+
+
+PEOPLE = (
+    "we have two customers , the residents who live there and the society staff , "
+    "the company staff , and the QA"
+)
+
+
+def test_who_uses_the_app_is_kept_and_every_run_is_told(tmp_path: Path) -> None:
+    _shop(tmp_path)
+    _learned(tmp_path, left=("Orders",))
+    llm = FakeLLM(["Good to know.", *_visit("Orders")])  # type: ignore[list-item]
+    chat = _build(tmp_path, llm, MemoryKeyStore(), [])
+    chat._documents = DocumentService(  # type: ignore[attr-defined]
+        tmp_path,
+        llm=lambda _s: llm,
+        qa=chat._qa,  # type: ignore[attr-defined]
+        research=None,
+    )
+    told = _say(chat, PEOPLE, _Ask())
+    assert "who uses the app: we have two customers, the residents" in told.text
+    _say(chat, LEARN, _Ask())
+    run = str(llm.requests[1])
+    assert "Who uses this app" in run and "the society staff" in run
+
+
+@pytest.mark.parametrize(
+    ("text", "tells"),
+    [
+        (PEOPLE, True),
+        ("our users are tenants and guards", True),
+        ("the app is used by residents", True),
+        ("who are our users?", False),
+        ("add three users", False),
+        ("the user list is empty", False),
+    ],
+)
+def test_people_said(text: str, tells: bool) -> None:
+    assert bool(people_said(text)) == tells
+
+
+def test_a_named_part_that_is_not_in_the_menu_is_said(tmp_path: Path) -> None:
+    _shop(tmp_path)
+    _learned(tmp_path, left=("Societies", "Income"))
+    llm = FakeLLM([json.dumps({"type": "explore", "area": "Societies, accounts"})])
+    ask = _Ask(yes=False)
+    _say(_build(tmp_path, llm, MemoryKeyStore(), []), "understand societies and accounts", ask)
+    assert "Societies. Not in the menu I know: accounts" in ask.asked[0][1]
+
+
+def test_notes_about_the_app_are_kept_with_the_project_and_given_to_runs(tmp_path: Path) -> None:
+    _shop(tmp_path)
+    _learned(tmp_path, left=("Orders",))
+    about = tmp_path / "my app.md"
+    about.write_text("Residents pay; the manager reconciles.", encoding="utf-8")
+    llm = FakeLLM(_visit("Orders"))  # type: ignore[arg-type]
+    chat = _build(tmp_path, llm, MemoryKeyStore(), [])
+    assert "will use it" in _say(chat, f'"{about}"', _Ask()).text
+    _say(chat, LEARN, _Ask())
+    assert "the manager reconciles" in str(llm.requests[0])
+    missing = _say(chat, str(tmp_path / "none.md"), _Ask())
+    assert missing.kind == "error" and "could not read" in missing.text
+
+
+def test_whose_work_comes_next_is_learned(tmp_path: Path) -> None:
+    _shop(tmp_path)
+    _learned(tmp_path, left=("Payments",))
+    save = call(
+        "save_workflow",
+        module="Payments",
+        purpose="A resident pays the bill",
+        handoffs=["The manager reconciles it"],
+    )
+    llm = FakeLLM(["plan", save, call("finish", summary="Done.", passed=True)])
+    chat = _build(tmp_path, llm, MemoryKeyStore(), [])
+    assert "Next: The manager reconciles it." in _say(chat, LEARN, _Ask()).text
+    project = ProjectStore(tmp_path).open("shop")
+    assert "Payments: The manager reconciles it" in KnowledgeStore(project.db).prompt_context()
+    project.close()
+
+
+def test_when_why_and_how_are_kept_for_each_role(tmp_path: Path) -> None:
+    _shop(tmp_path)
+    project = ProjectStore(tmp_path).open("shop")
+    store = KnowledgeStore(project.db)
+
+    def save(role: str, used: str, then: str) -> None:
+        flow = Workflow(module="Bills", roles=[role], usage=[f"{role}: {used}"], handoffs=[then])
+        store.save_workflow(flow)
+
+    save("Manager", "every month, to raise bills", "The tenant pays")
+    save("Tenant", "when a bill arrives, to pay it", "The manager reconciles")
+    save("Tenant", "before the due date, to pay it", "The manager reconciles")
+    flow = store.workflows()[0]
+    assert flow.usage == [
+        "Manager: every month, to raise bills",
+        "Tenant: before the due date, to pay it",
+    ]
+    assert flow.roles == ["Manager", "Tenant"]
+    assert flow.handoffs == ["The manager reconciles", "The tenant pays"]
+    assert "Bills: Tenant: before the due date" in store.prompt_context()
+    assert "How each role uses it" in flow.markdown()
+    project.close()
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "learn every single feature, how to use it, when to use it and why, by every role",
+        "learn how each role uses every feature",
+        "explore the site as every role",
+    ],
+)
+def test_learning_every_feature_for_every_role_is_learning_everything(said: str) -> None:
+    assert learn_all(said)
+
+
+def test_one_line_per_role_sent_as_text_is_not_cut_at_commas() -> None:
+    args = WorkflowArgs.model_validate({"module": "Bills", "usage": "Tenant: monthly, to pay"})
+    assert args.usage == ["Tenant: monthly, to pay"]

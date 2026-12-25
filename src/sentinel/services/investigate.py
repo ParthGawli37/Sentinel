@@ -61,7 +61,8 @@ You are checking it on your own, look-only. Nobody gave you a test; find out.
 5. Learn the site as you go, to guide people later: on each module's main page call
    `save_workflow` with what it is (module), why it is there (purpose: what users do
    there), how it is used (steps, fields, buttons), whom it is for (roles: {whom}) and
-   the rules you saw (required fields, limits, messages).
+   the rules you saw (required fields, limits, messages). In `usage` write one line per
+   role: when they come here, what for, and how.
 6. Record every defect you saw with `record_finding` (steps, expected, actual, the
    evidence of the step that showed it). Only what you saw, never a guess.
 Never type into forms, submit, save, send, delete, pay or log out: those are refused.

@@ -68,7 +68,9 @@ DESIGN_PROMPT = """QA design for this area: {area}
    `scenario`. Cover every module or page in the area: for each one at least one
    positive case (the happy path) and one negative case (validation, wrong or missing
    input, no permission), then edge cases. Write each step so a person could follow
-   it: page, field label, exact value. Give `steps` as a list.
+   it: page, field label, exact value. Give `steps` as a list. When the work of one person
+   goes on to another (sent for approval, paid, raised, assigned), add a case that checks
+   the other person sees it and can act on it, signed in as them.
 4. Do not execute the cases now. If you see an obvious bug, record it.
 5. Call `finish` with the scenarios you planned, one per line."""
 
@@ -279,6 +281,10 @@ class QAService:
                     target=", ".join(ids),
                     permission="review",
                     reason="cases run only after a person approves them",
+                    plain="run the new test cases",
+                    effect="approves them, then clicks and types on the site",
+                    detail=", ".join(ids),
+                    size=f"{len(ids)} case{'' if len(ids) == 1 else 's'}",
                 )
             )
             if answer is not ApprovalDecision.ALLOW:

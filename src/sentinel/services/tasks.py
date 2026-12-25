@@ -16,6 +16,7 @@ from sentinel.core.ids import new_id
 from sentinel.core.logs import add_secrets as add_log_secrets
 from sentinel.core.redact import Redactor
 from sentinel.evidence.store import EvidenceItem, EvidenceStore
+from sentinel.history.discussion import DiscussionStore
 from sentinel.history.store import HistoryStore, StepRecord, TaskRecord, TaskStatus
 from sentinel.llm.client import LLMClient
 from sentinel.orchestrator.agent import Agent
@@ -28,6 +29,7 @@ from sentinel.runtime.cancellation import CancellationToken
 from sentinel.tools.contract import Toolkit, ToolSpec
 from sentinel.tools.pipeline import ToolPipeline
 from sentinel.tools.registry import ToolRegistry
+from sentinel.workspace.brief import read_brief
 from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.profiles import Project, ProjectStore, same_app
 
@@ -161,7 +163,15 @@ class TaskService:
                 project=project.profile.name,
                 targets=[f"{t.name}: {t.url} ({t.env.value})" for t in project.profile.targets],
                 cancel=cancel or CancellationToken(),
-                knowledge=KnowledgeStore(project.db).prompt_context() + known_bugs(project),
+                knowledge="\n\n".join(
+                    t
+                    for t in (
+                        DiscussionStore(project.db).people(),
+                        read_brief(project.root),
+                        KnowledgeStore(project.db).prompt_context() + known_bugs(project),
+                    )
+                    if t
+                ),
             )
             toolkit.close()
             toolkit = None

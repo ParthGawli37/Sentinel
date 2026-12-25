@@ -26,6 +26,8 @@ class ApprovalRequest(BaseModel):
     plain: str = ""
     effect: str = ""
     where: str = ""
+    detail: str = ""  # what exactly, when the action has parts: the steps, the bugs
+    size: str = ""  # how much it is: "8 cases, about 12 min"
 
 
 class ProgressEvent(BaseModel):
