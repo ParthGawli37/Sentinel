@@ -280,8 +280,7 @@ def test_the_start_screen_offers_one_best_step(tmp_path: Path) -> None:
     chat = _build(tmp_path, FakeLLM([]), MemoryKeyStore(), [])
     chat.save_login("shop", "t@shop.test", "pw-1234", "Tenant")
     first = chat.welcome(chat.start("shop"))
-    assert first.options[0].command == "/investigate Tenant"
-    assert sum(o.recommended for o in first.options) == 1
+    assert first.next_command == "/investigate Tenant" and first.options == []
 
 
 def test_check_as_one_role_in_words(tmp_path: Path) -> None:

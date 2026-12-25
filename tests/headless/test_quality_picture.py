@@ -119,7 +119,8 @@ def test_the_chat_opens_with_since_last_time(tmp_path: Path) -> None:
     session = chat.start("shop")
     hello = chat.welcome(session)
     assert "Since last time:\n- Last run just now failed: Cart did not load." in hello.text
-    assert hello.options[0].command == f"/recheck {found.code}" and hello.options[0].recommended
+    assert hello.options == [] and hello.next_command == f"/recheck {found.code}"
+    assert f"Shall I check {found.code} again? Cart returns 500." in hello.text
     reply = chat.turn(
         session, "tell me about the cart", approvals=_Yes(), sink=RecordingProgressSink()
     )

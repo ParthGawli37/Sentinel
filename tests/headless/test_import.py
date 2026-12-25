@@ -142,7 +142,7 @@ def test_sentinel_workbook_round_trip_and_chat(shop: Path) -> None:
     assert reply.text.startswith("Read 3 test cases in 2 scenarios")
     assert "Senior QA review before running" in reply.text  # read first, never run blindly
     assert "only positive cases" in reply.text and not reply.ran
-    assert reply.options[0].command == "/runfile asis"
+    assert reply.next_command == "/runfile asis"
 
 
 def test_results_go_into_copies_of_csv_and_word_files(tmp_path: Path) -> None:

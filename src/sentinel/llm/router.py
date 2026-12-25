@@ -112,7 +112,10 @@ class Router:
         health: RouteHealth | None = None,
         hedge_after: float = HEDGE_AFTER,
         tier: Callable[[str], int | None] | None = None,
+        patience: float | None = None,
     ) -> None:
+        """``patience``: never wait longer than this for a first word before asking the
+        next route too, however slow the model usually is (quick replies, ADR-054)."""
         if not chain:
             raise ValueError("a router needs at least one route")
         self._chain = chain
@@ -120,6 +123,7 @@ class Router:
         self._on_backup = on_backup  # (primary, the backup that answered)
         self._health = health or RouteHealth()
         self._hedge_after = hedge_after
+        self._patience = patience
         self._tier: Callable[[str], int | None] = tier or _no_tier
         self.answered = ""
         self.spoke = ""
@@ -187,6 +191,8 @@ class Router:
                 hedge = held is None and nxt < len(order) and not newest.first.is_set()
                 # Wait about as long as this model usually takes to start answering.
                 patience = stats.wait_for(newest.label, self._hedge_after)
+                if self._patience is not None:
+                    patience = min(patience, self._patience)
                 done, _ = wait(
                     list(running),
                     timeout=patience if hedge else None,

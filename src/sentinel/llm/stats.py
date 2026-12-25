@@ -27,6 +27,7 @@ class ModelSpeed(BaseModel):
     failed: int = 0
     exam: float | None = None  # skills test score, 0-100 (llm/exam.py)
     exam_at: str = ""
+    exam_seconds: float | None = None  # its time per answer in the skills test
     good: int = 0  # answers in real runs that were usable (valid tool calls)
     bad: int = 0  # answers that were not (unknown tool, broken JSON, no tool call)
     # Token use (ADR-023). "Wasted" = answers paid for but not used: requests stopped
@@ -56,6 +57,14 @@ class ModelSpeed(BaseModel):
             return None
         return next((t for t, floor in TIER_FLOORS if score >= floor), 4)
 
+    def pace(self) -> float | None:
+        """Seconds for a short answer: as tested, or longer when it has become slower to
+        start since. None until it was tested."""
+        if self.exam_seconds is None:
+            return None
+        live = self.percentile(0.5) if len(self.seconds) >= MIN_SAMPLES else None
+        return max(self.exam_seconds, live or 0.0)
+
     def percentile(self, q: float) -> float | None:
         if not self.seconds:
             return None
@@ -74,6 +83,7 @@ class ModelStats:
     def __init__(self, path: Path | None = None) -> None:
         self._path = path
         self._lock = threading.Lock()
+        self.testing = threading.Lock()  # held while models take the skills test
         self._data: dict[str, ModelSpeed] = {}
         if path is not None and path.exists():
             try:
@@ -98,10 +108,15 @@ class ModelStats:
             self._data.setdefault(route, ModelSpeed()).failed += 1
             self._save()
 
-    def record_exam(self, route: str, score: float, when: str) -> None:
+    def record_exam(
+        self, route: str, score: float, when: str, seconds: float | None = None
+    ) -> None:
+        """A test is a fresh start: how slow or unreliable it was before counts no more,
+        so a model that had a bad week gets its place back (ADR-054)."""
         with self._lock:
             s = self._data.setdefault(route, ModelSpeed())
-            s.exam, s.exam_at = round(score, 1), when
+            s.exam, s.exam_at, s.exam_seconds = round(score, 1), when, seconds
+            s.seconds, s.ok, s.failed = [], 0, 0
             self._save()
 
     def record_quality(self, route: str, good: bool) -> None:
@@ -135,7 +150,8 @@ class ModelStats:
         s = self.speed(route)
         p90 = s.percentile(0.9)
         if p90 is None or len(s.seconds) < MIN_SAMPLES:
-            return default
+            # Not used much yet: its skills test says how long an answer takes (ADR-054).
+            return max(default, min(MAX_WAIT, (s.exam_seconds or 0.0) * 1.5))
         return max(MIN_WAIT, min(MAX_WAIT, p90 * 1.5))
 
     def _save(self) -> None:

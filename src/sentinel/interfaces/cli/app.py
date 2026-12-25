@@ -30,9 +30,7 @@ from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.output import ColorDepth
 from prompt_toolkit.styles import Style
 from rich.console import Console
-from rich.markdown import Markdown
 from rich.markup import escape as escape_markup
-from rich.table import Table
 
 from sentinel import __version__
 from sentinel.core.errors import SentinelError
@@ -46,6 +44,7 @@ from sentinel.interfaces.cli.ports import (
     ConsoleApprovalPort,
     ConsoleProgressSink,
 )
+from sentinel.interfaces.cli.writer import AnswerWriter
 from sentinel.llm.providers import get_provider
 from sentinel.policy import EnvClass, Permission
 from sentinel.reporting import Verification
@@ -353,7 +352,7 @@ def models_list(
 
 @models_app.command("use")
 def models_use(
-    role: Annotated[str, typer.Argument(help="planner, actor or backup.")],
+    role: Annotated[str, typer.Argument(help="planner, actor, chat or backup.")],
     routes: Annotated[
         list[str],
         typer.Argument(help="One or more provider:model, in order, separated by spaces."),
@@ -362,8 +361,9 @@ def models_use(
         bool, typer.Option("--add", help="Add to the role's models instead of replacing them.")
     ] = False,
 ) -> None:
-    """Set a role's models, in order. This replaces the role's list, so give every model in
-    one go (e.g. `models use backup nim:ID1 nim:ID2 groq:ID3`), or use --add."""
+    """Set a role's models by hand, in order. Not needed: Sentinel picks the models itself
+    (`sentinel models auto` goes back to that). This replaces the role's list, so give every
+    model in one go (e.g. `models use backup nim:ID1 nim:ID2 groq:ID3`), or use --add."""
     try:
         providers = _services().providers
         saved = providers.set_routes(role, routes, add=add)
@@ -376,6 +376,21 @@ def models_use(
             f"[yellow]Warning: {route} is not in the {provider} model list. "
             f"Check the ID with `sentinel models list {provider}`.[/yellow]"
         )
+
+
+@models_app.command("auto")
+def models_auto() -> None:
+    """Let Sentinel pick the models: it looks up what your keys offer, tests the promising
+    ones and gives each kind of work the model that fits (ADR-054)."""
+    providers = _services().providers
+    providers.pick_for_me()
+    if not providers.discover(force=True):
+        console.print("No models found. Is a key saved? See `sentinel keys set nim`.")
+        raise typer.Exit(code=1)
+    if todo := providers.untested():
+        console.print(f"Testing {len(todo)} model(s). This can take some minutes...")
+        providers.tune()
+    _print_models(_services())
 
 
 @models_app.command("tier")
@@ -1489,12 +1504,44 @@ def _continue(services: Services, item: Unfinished) -> None:
     console.print(auto_summary(job))
 
 
+def _print_models(services: Services) -> None:
+    for line in _model_lines(services):
+        console.print(f"  {line}", highlight=False)
+
+
+def _model_lines(services: Services) -> list[str]:
+    """Which model does what, in plain words."""
+    routes, by_hand = services.providers.routes(), services.providers.by_hand()
+
+    def show(role: str, unset: str) -> str:
+        return (", then ".join(routes[role]) or unset) + (" (your choice)" * (role in by_hand))
+
+    return [
+        f"quick replies   {show('chat', 'same as demanding work')}",
+        f"demanding work  {show('planner', 'same as the steps')}",
+        f"doing steps     {show('actor', '[red]not set[/]')}",
+        f"spare           {show('backup', 'the models above')}",
+    ]
+
+
+def _find_models(services: Services) -> bool:
+    """Look up what the saved keys offer and pick a model for each kind of work."""
+    with console.status("Finding the best models for your keys..."):
+        return services.providers.prepare()
+
+
 def _home_screen(services: Services) -> None:
     """The logo and two lines of help. Models, keys and the browser are in /settings; what
     is missing is asked for right after this."""
+    if sys.stdin.isatty():
+        _find_models(services)
     logo.show(console)
     console.print(f"\n[dim]{GUIDE}[/]")
-    if sys.stdin.isatty():  # a person at the keyboard: rank new models while they type
+
+
+def _test_models(services: Services) -> None:
+    """A person at the keyboard: test new models while they type."""
+    if sys.stdin.isatty():
         services.providers.test_in_background()
 
 
@@ -1531,7 +1578,10 @@ def _setup(services: Services) -> Services:
             if not home.keys:
                 console.print("  Add a key first: [bold]sentinel keys set nim[/], then restart.")
                 continue
-            if not _choose_models(services, home.keys[0]):
+            if _find_models(services):
+                console.print("  I picked these models for you:")
+                _print_models(services)
+            elif not _choose_models(services, home.keys[0]):
                 continue
             changed = True
     return _services() if changed else services
@@ -1598,7 +1648,11 @@ def _keys(services: Services, said: str) -> None:
         console.print(f"[yellow]But {name} did not accept it or could not be reached:[/] {exc}")
         return
     console.print(f"{name} answered: {count} models to choose from.")
-    if not services.chat.home().routes.get("actor"):
+    if _find_models(services):
+        console.print("I pick the models myself, now also from this key:")
+        _print_models(services)
+        _test_models(services)
+    elif not services.chat.home().routes.get("actor"):
         _choose_models(services, name)
 
 
@@ -1620,16 +1674,13 @@ def _already_shown(reply: ChatReply) -> bool:
 
 
 def _say(text: str, *, kind: str = "command") -> None:
-    """Sentinel's words after its name; an answer of several lines starts under it."""
+    """Sentinel's words after its name; an answer is laid out by the writer."""
     name = "[bold red]sentinel >[/]" if kind == "error" else speaker("sentinel")
     if kind == "answer":
-        if "\n" in text.strip():
-            console.print(name)
-            console.print(Markdown(text), width=look.width(console))
-        else:
-            line = Table.grid(padding=(0, 1, 0, 0))
-            line.add_row(name, Markdown(text))
-            console.print(line)
+        console.print(name, end=" ")
+        writer = AnswerWriter(console, len("sentinel > "))
+        writer.feed(text.strip())
+        writer.end()
         return
     console.print(name, end=" ")
     console.print(text, markup=False, highlight=False)
@@ -1884,21 +1935,28 @@ def _add_logins(services: Services, project: str) -> None:
 
 MODEL_JOBS = [
     ("actor", "doing the steps"),
-    ("planner", "planning"),
-    ("chat", "talking in the chat"),
+    ("planner", "demanding work: plans, documents, hard questions"),
+    ("chat", "quick replies"),
     ("backup", "spare, when the others do not answer"),
 ]
 
 
 def _change_model(services: Services) -> None:
-    """Choose the model for one job; the other jobs keep theirs."""
+    """Choose the model for one job by hand, or let Sentinel pick them all (ADR-054)."""
     keys = services.chat.home().keys
     if not keys:
         console.print("Add an API key first (1).")
         return
     console.print("Which model do you want to change?")
-    _show_picks([look.Pick(what) for _, what in MODEL_JOBS])
-    role, what = MODEL_JOBS[_pick(len(MODEL_JOBS), "Job (number)") - 1]
+    _show_picks([*(look.Pick(what) for _, what in MODEL_JOBS), look.Pick("pick them all for me")])
+    job = _pick(len(MODEL_JOBS) + 1, "Job (number)", default=len(MODEL_JOBS) + 1)
+    if job > len(MODEL_JOBS):
+        services.providers.pick_for_me()
+        services.providers.prepare()
+        console.print("[green]Done.[/] I pick the models myself.")
+        _print_models(services)
+        return
+    role, what = MODEL_JOBS[job - 1]
     provider = keys[0]
     if len(keys) > 1:
         console.print("From which provider?")
@@ -1924,6 +1982,7 @@ def _restarted(services: Services) -> Services:
     _start_log(services, "restart after settings")
     _home_screen(services)
     services = _setup(services)
+    _test_models(services)
     if demo:
         services.chat.start_demo()
     return services
@@ -1944,6 +2003,7 @@ def _chat_loop(
         services = _setup(services)
         if headed:
             services = _services(headless=False)
+        _test_models(services)
         project = _offer_unfinished(services) or project
     try:
         session = services.chat.start(project, resume=resume)
@@ -1982,7 +2042,7 @@ def _chat_loop(
             elif picks:
                 turns = [Turn(text=options[n - 1].command) for n in picks]
             else:  # plain words (ADR-037)
-                turns = [Turn(text=services.chat.words(text) or text)]
+                turns = [Turn(text=services.chat.meant(session, text) or text)]
             for n in picks:
                 console.print(f"[dim]-> {options[n - 1].label}[/]")
             if any(t.picked for t in turns):
@@ -2028,9 +2088,10 @@ def _chat_loop(
                 if reply.kind == "exit":
                     console.print(reply.text)
                     return
-                if sink.speaking and not _already_shown(reply):
-                    console.print("\n[dim](another model answered; its answer:)[/]")
-                sink.speaking = False
+                cut_off = sink.speaking and not _already_shown(reply)
+                sink.stop_speaking()
+                if cut_off:
+                    console.print("[dim](another model answered; its answer:)[/]")
                 options = _show_reply(reply)
                 if reply.login is not None:  # asked in plain words: ask it here, hidden
                     ask = reply.login
