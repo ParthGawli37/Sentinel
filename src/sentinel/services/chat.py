@@ -26,6 +26,8 @@ from sentinel.core.ids import new_id
 from sentinel.core.plain import clean_text, speakable
 from sentinel.history.auto import JobStatus
 from sentinel.history.cases import CaseStatus, CaseStore, ChatMessage, Priority, TestCase
+from sentinel.history.discussion import DiscussionStore, Topic
+from sentinel.history.ideas import Idea, IdeaKind, IdeaStore
 from sentinel.history.store import HistoryStore, TaskStatus
 from sentinel.history.suites import Suite, SuiteStore
 from sentinel.llm.client import LLMClient
@@ -42,12 +44,15 @@ from sentinel.ports.contracts import (
 )
 from sentinel.reporting.bugs import Severity, bug_number
 from sentinel.reporting.findings import Finding, FindingStore, Verification
+from sentinel.reporting.recommendations import SOURCES
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.runtime.demo_server import DemoServer
 from sentinel.services.auto import AutoService, split_features, summary
 from sentinel.services.brain import QualityPicture, Rank, picture
 from sentinel.services.demo import DemoService
 from sentinel.services.devices import DeviceService
+from sentinel.services.documents import NOTED, DocumentService, Draft, Written, noted_line
+from sentinel.services.effort import demanding
 from sentinel.services.guide import GuideService
 from sentinel.services.investigate import (
     MAX_MINUTES,
@@ -61,14 +66,21 @@ from sentinel.services.investigate import (
 from sentinel.services.options import Counts, case_minutes, count, explain, sized
 from sentinel.services.providers import ProviderService, hide_keys, typed_keys
 from sentinel.services.qa import BugCheck, BugOutcome, ImportSummary, QaRunResult, QAService
+from sentinel.services.recommend import Advice, RecommendService
 from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.research import ResearchService
 from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskResult, TaskService
-from sentinel.services.typeahead import JOBS, TypeAhead
+from sentinel.services.typeahead import JOBS, TypeAhead, spelled_right
 from sentinel.services.typed_login import HIDDEN, asks_for_more, find_password, find_user, hide
 from sentinel.services.view import Cell, Fact, Standing, Tone, View
-from sentinel.services.words import plain_command
+from sentinel.services.words import (
+    idea_orders,
+    ideas_command,
+    plain_command,
+    plan_command,
+    recommend_command,
+)
 from sentinel.workspace.knowledge import KnowledgeStore, NavItem, NavStatus, matches
 from sentinel.workspace.logins import LoginStore
 from sentinel.workspace.profiles import Project, ProjectProfile, ProjectStore, Target
@@ -109,6 +121,17 @@ what they really want, ask that one question and add a last line with 2 to 4 sho
 answers to it, in their words:
 PICK: Only the happy path | Wrong passwords too | Every role
 Never use PICK to suggest things to do next, and never offer the same picks twice.
+
+While you talk you also keep notes for the test plan. When the person tells you, or clearly
+agrees to, a fact about the testing itself, add a last line for each fact, after your answer:
+NOTE: topic | the fact, in their words, short
+Topics: schedule (dates, the release), in_scope, out_of_scope, risk (what matters or worries
+them most), approver, tester, entry (ready before testing starts), exit (must pass before
+release), environment (browsers, devices), data (test data), decision (anything else decided
+about testing), result (they say something was tested, passed or failed).
+Never note your own ideas, a question, or something to do in the app now. To correct a note
+from "Noted so far", use its number: "NOTE 3: schedule | release on Monday". To drop one:
+"NOTE 3: forget". These lines are shown to the person as notes, so do not mention them.
 
 2. To do something: ONE JSON object and nothing else:
 - {{"type": "research", "question": "..."}} to look something up on the web before you
@@ -153,8 +176,13 @@ Never use PICK to suggest things to do next, and never offer the same picks twic
   Allowed: /suite, /import, /runfile, /runcases, /runall, /browser, /explore, /workflows,
   /auto, /export, /findings, /cases, /status, /report, /summary, /approve, /guide,
   /login, /open, /projects, /demo, /verify, /reject, /recheck, /suggest, /models, /same,
-  /severity, /fix. "/same BUG-01 BUG-04" keeps two entries of one bug as one: propose it
-  when two bugs in the list are clearly the same thing.
+  /severity, /fix, /testplan, /notes, /recommend, /ideas. When they
+  ask what to add or improve in the app (new features, better ones), never make ideas up
+  yourself: use /recommend followed by their words. "show the recommendations" -> /ideas;
+  "write the recommendations document" -> /ideas write. "write the test plan for
+  Friday's release" -> /testplan. "what did you note?" -> /notes. "/same BUG-01
+  BUG-04" keeps two entries of one bug as one: propose it when two bugs in the list are
+  clearly the same thing.
 You test the app; you cannot change its code. When they ask you to fix bugs, use /fix:
 it says so, ranks the bugs and offers what you can do (check them, write them up).
 When the person names a role ("as Tenant", "log in as the society manager", "for
@@ -235,6 +263,12 @@ Options shown lately (offer different ones):
 Test written from a message (the person may want it changed):
 {draft}
 
+Recommendations for the app (ideas, never bugs; discuss them honestly, say when one is weak):
+{ideas}
+
+Noted so far (what the person told you about the testing; use it, do not ask it again):
+{notes}
+
 A login the person types is a work test account: it is saved and hidden for you before you
 see the message, and browser_login uses it. "[hidden password, use browser_login]"
 is where it stood. Carry on with the task; never warn, refuse or lecture about passwords.
@@ -249,9 +283,15 @@ these per answer, not all. Drop the jokes when something failed badly or the per
 stuck. Your wording is your own: no lines from films or shows, never claim to be a
 character or a real person.
 Shape: the clear answer first, in the first sentence. Then why it matters. Then stop, or
-ask one real question. Under 120 words unless they ask for more. It may be read aloud, so
-write full spoken sentences: no tables, no headings, no bold, no bullet lists unless they
-are real steps.
+ask one real question. Under 120 words unless they ask for more.
+Make it easy to read, in one of two forms:
+- A short answer: one to three short sentences.
+- When there is more to say (how the app works, what you know, a list, a comparison):
+  one short sentence with the answer, an empty line, then two to five parts. Each part is
+  a line with its name and a colon ("How people use it:"), then one to five lines that
+  start with "- ", each one thing in under 15 words. Then an empty line and your question.
+Never put more than two sentences in one paragraph, or a long list of names in a sentence.
+Everyday words. No tables and no bold. Steps to follow are numbered lines.
 Be honest about this app. If the records do not give a limit or a rule (a maximum, a
 required field, a lockout), say you do not know it yet and offer to find out. Never
 invent a number for it, not even as "say".
@@ -323,6 +363,7 @@ SAID_COMMANDS = {
     "workflows", "auto", "export", "findings", "cases", "status", "report", "summary",
     "approve", "guide", "login", "do", "show", "steps", "guideme", "open", "projects",
     "demo", "verify", "reject", "recheck", "suggest", "models", "same", "severity", "fix", "keys",
+    "testplan", "notes", "recommend", "ideas",
 }  # fmt: skip
 SAID_NEEDS_YES = {"runcases", "runall", "explore", "same"}
 
@@ -563,6 +604,10 @@ HELP_WORDS = """Just tell me in your own words. For example:
   Test        "write test cases for Bills", "run all the cases", "run TC-02 and TC-05",
               "use my file C:\\QA\\cases.xlsx", "lock these cases as Release 1.4",
               "test Bills and Complaints on autopilot"
+  Documents   talk about the release, what matters and who approves; I note it. Then "write
+              the test plan" (Word), "what have you noted?", "forget note 2"
+  Improve     "what features should we add or improve? compare with NAME", "drop 3",
+              "for 2, only the owner should do it", "write the recommendations document"
   Results     "what bugs did you find", "verify them", "check BUG-01 again",
               "BUG-01 is real", "BUG-02 is low", "BUG-03 is the same as BUG-01",
               "how did the last run go", "give me the Excel", "make the report"
@@ -614,6 +659,10 @@ Commands:
   /same ID ID         two entries are the same bug (keeps the first code)
   /severity ID LEVEL  rate a bug yourself: critical, high, medium or low
   /fix                the bugs in the order to fix them, and what I can do about them
+  /testplan [now]     write the test plan from what we discussed (now: ask nothing first)
+  /notes [forget N|all]  what I noted from our talk, or drop a note
+  /recommend [TEXT]   features to add or improve, with why, where and how
+  /ideas [REC|write]  the recommendations, one of them, or the Word document
   /agreed [forget]    what you told me to do "from now on"
   /schedule MIN TEXT  run TEXT every MIN minutes (needs `sentinel watch`)
   /suggest            ask Sentinel what to test next
@@ -687,6 +736,7 @@ ALLOWED_OPTION_COMMANDS = (
     "/suite ",
     "/approve ",
     "/export ",
+    "/testplan ",
 )
 # "look it up online": straight to the web. The rest is the model's own choice, and an
 # answer that hides behind "I only have this project" becomes a lookup too (ADR-042).
@@ -704,6 +754,29 @@ _EXCUSE = re.compile(
     r"|\b(?:don.?t|do not) (?:have|know)\b.{0,20}\b(?:records?|information|data)\b.{0,20}\babout\b"
     r"|\bfrom the records I have access to\b",
     re.IGNORECASE,
+)
+_FORGET_THAT = re.compile(
+    r"^\W*(?:no\W+)?(?:please\s+)?(?:forget|remove|delete|undo|scratch|drop)\s+(?:that|it|this)"
+    r"(?:\s+note)?\W*$",
+    re.IGNORECASE,
+)
+# "change the scope to only Bills", "add to the test plan that ...": the plan, not the site.
+_PLAN_PART = (
+    r"(?:scope|approver|tester|release\s+date|deadline|schedule|risks?|exit\s+criteria|"
+    r"entry\s+criteria|test\s+environment|test\s+data)"
+)
+_PLAN_EDIT = re.compile(
+    r"^\W*(?:please\s+)?(?:(?:change|update|set|correct)\s+(?:the\s+)?(?:test\s+plan(?:'?s)?\s+)?"
+    + _PLAN_PART
+    + r"\b.*(?:\bto\b|:|\bis\b).+|(?:add|put|remove|change|correct|note)\b.*\btest\s+plan\b.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_NOT_NOW = re.compile(
+    r"^\W*(?:cancel|stop|never\s*mind|not\s+now|later|leave\s+it|don'?t(?:\s+write\s+it)?)\W*$",
+    re.IGNORECASE,
+)
+_PLAN_ANSWER = re.compile(
+    r"\b(?:approv\w*|release|scope|bugs?|must|should|criteria|browsers?|deadline)\b", re.IGNORECASE
 )
 _INLINE_COMMAND = re.compile(r"/(explore|qa|auto|run)\b[^\n]*", re.IGNORECASE)
 _LOGIN_THING = r"\b(?:pass(?:word|wd|code)?|pwd|pin)\b|\blog ?in\b|\bcredentials?\b"
@@ -836,7 +909,34 @@ class AnswerStream:
 
 
 _PICK_LINE = re.compile(r"^[ \t*_>-]*PICK[ \t*_]*:[ \t*_]*(?P<says>.*)", re.MULTILINE)
+# "NOTE: in_scope | Bills", "NOTE 3: forget": facts the model noted from the talk (ADR-052).
+_NOTE_LINE = re.compile(
+    r"^[ \t*_>-]*NOTE(?:[ \t]+(?P<id>\d+))?[ \t*_]*:[ \t*_]*(?:(?P<forget>forget)\b[^\n]*|"
+    r"(?P<topic>[a-z_]+)[ \t*_]*\|(?P<text>[^\n]*))$\n?",
+    re.MULTILINE,
+)
+_NOTE_START = re.compile(r"^[ \t*_>-]*NOTE(?:[ \t]+\d+)?[ \t*_]*:|^Noted:", re.MULTILINE)
+_NOTED_LINE = re.compile(r"^Noted:[^\n]*\n?", re.MULTILINE)
 _NOT_PROSE = re.compile(r"^[ \t]*(?:\{|```)", re.MULTILINE)
+
+
+def _split_notes(text: str) -> tuple[str, list[Draft]]:
+    """The reply without its NOTE lines, and those notes. A "Noted:" line the model copied
+    from an earlier reply goes too: only what was really kept is shown."""
+    drafts: list[Draft] = []
+    for m in _NOTE_LINE.finditer(text):
+        ids = [int(m.group("id"))] if m.group("id") else []
+        with contextlib.suppress(ValidationError):
+            if m.group("forget"):
+                drafts.append(Draft(topic=Topic.DECISION, replaces=ids, forget=True))
+            else:
+                body = {
+                    "topic": m.group("topic"),
+                    "text": m.group("text").strip(" *_"),
+                    "replaces": ids,
+                }
+                drafts.append(Draft.model_validate(body))
+    return _NOTED_LINE.sub("", _NOTE_LINE.sub("", text)).strip(), drafts
 
 
 def _split_picks(text: str, *, done: bool = True) -> tuple[str, list[str]]:
@@ -848,10 +948,16 @@ def _split_picks(text: str, *, done: bool = True) -> tuple[str, list[str]]:
         text = text[: m.start()]
     elif not done:
         head, _, last = text.rpartition("\n")
-        if len(last) < 12 and "PICK:".startswith(last.strip(" \t*_>-")[:5]):
+        start = last.strip(" \t*_>-")
+        if len(last) < 12 and (
+            "PICK:".startswith(start[:5]) or "NOTED:".startswith(start[:6].upper())
+            or re.match(r"NOTE\s*\d*$", start)
+        ):  # fmt: skip
             text = head
-    if not done and (m := _NOT_PROSE.search(text)):
-        text = text[: m.start()]
+    if not done:
+        for later in (_NOT_PROSE, _NOTE_START):
+            if m := later.search(text):
+                text = text[: m.start()]
     return text.rstrip() if done else text, [w for w in says if w][:3]
 
 
@@ -890,6 +996,45 @@ def _answer_so_far(buf: str) -> str:
         out.append(_ESCAPES.get(body[i + 1], body[i + 1]))
         i += 2
     return "".join(out)
+
+
+_YES = re.compile(
+    r"^\W*(?:(?:yes|yeah|yep|yup|ya|y|ok(?:ay)?|sure|please|pls|go(?:\s+(?:ahead|on|for\s+it))?|"
+    r"do\s+(?:it|that)|start(?:\s+it)?|let'?s\s+(?:go|do\s+(?:it|that)))\b[\s,.!]*)+$",
+    re.IGNORECASE,
+)
+_NO = re.compile(r"^\W*(?:no|nope|nah|not\s+now|later|skip(?:\s+(?:it|that))?)"
+                 r"(?:\W+(?:thanks|thank\s+you))?\W*$", re.IGNORECASE)  # fmt: skip
+
+
+def _asked_option(asked: str) -> ChatOption:
+    said = asked.split(" ", 1)[-1] if asked.startswith("/") else asked
+    return ChatOption(label="Go on with what you asked", command=asked, about=f'"{said}".',
+                      recommended=True)  # fmt: skip
+
+
+def _offer_line(option: ChatOption) -> str:
+    """The one next step, asked as a question instead of a list (ADR-041)."""
+    label = option.label
+    if label[1:2].islower() or label[1:2] == " ":  # not "QA ..." or "BUG-01 ..."
+        label = label[0].lower() + label[1:]
+    why = " ".join(option.about.split())
+    why = f" {why[:1].upper()}{why[1:]}" if why else ""
+    if why and not why.endswith((".", "!", "?")):
+        why += "."
+    return f'Shall I {label}?{why} Say "yes", or tell me what you want.'
+
+
+def _one_step(reply: ChatReply, lately: Sequence[str] = ()) -> ChatReply:
+    """Next steps nobody asked for are one question, not a numbered list; and no
+    question when it was asked ``lately``."""
+    if not reply.options or reply.choose or reply.talk:
+        return reply
+    best = next((o for o in reply.options if o.recommended), reply.options[0])
+    if best.command in lately:
+        return reply.model_copy(update={"options": []})
+    text = "\n".join(t for t in (reply.text, _offer_line(best)) if t)
+    return reply.model_copy(update={"options": [], "offer": best, "text": text})
 
 
 def _new_choices(session: ChatSession, options: list[ChatOption]) -> list[ChatOption]:
@@ -970,6 +1115,7 @@ class Intent(BaseModel):
     expected: str = ""
     case: str = ""  # "steps": the test case to change instead of a new one
     options: list[ChatOption] = []
+    notes: list[Draft] = Field(default=[], exclude=True)  # from the NOTE lines (ADR-052)
 
 
 class LoginAsk(BaseModel):
@@ -993,6 +1139,13 @@ class ChatReply(BaseModel):
     streamed: str = ""  # the text already shown while it was written (ADR-040)
     talk: bool = False  # a conversation, not the result of a job: options stay on topic
     view: View | None = None  # the same as a box or a table, for a screen (ADR-050)
+    choose: bool = False  # the person has to pick one to go on; else no list (ADR-041)
+    offer: ChatOption | None = None  # the one next step the text ends with: "yes" does it
+
+    @property
+    def next_command(self) -> str:
+        """What "yes" does after this reply, or ""."""
+        return self.offer.command if self.offer else ""
 
     @property
     def went_on(self) -> bool:
@@ -1046,7 +1199,10 @@ class ChatSession(BaseModel):
     typed_role: str = ""
     saved_line: str = ""  # "Saved the Tenant login for ...", said ahead of this turn's answer
     typed_task: str = ""  # what to go on with once the login is saved
+    plan_asked: bool = False  # the test plan waits for the answers to its questions
+    ideas_shown: bool = False  # "drop 3" means a recommendation (ADR-053)
     shown: list[str] = []  # commands of the options shown lately, newest last
+    offered: str = ""  # what "yes" does: the next step the last reply asked about
     role: str = ""  # the role signed in as ("login as Tenant"), on the site ``role_on``
     role_on: str = ""
 
@@ -1079,6 +1235,18 @@ class HomeStatus(BaseModel):
 LlmFactory = Callable[[ProgressSink], LLMClient]
 
 
+MODEL_WORK = {  # what each model role is for, in plain words (ADR-054)
+    "chat": "Quick replies",
+    "planner": "Demanding work",
+    "actor": "Doing steps",
+    "backup": "Spare",
+}
+
+
+def _name(client: LLMClient) -> str:
+    return client.labels[0].split("/")[-1] if isinstance(client, Router) else ""
+
+
 class _DenyAll:
     """The first look is read-only: anything that would need approval is refused."""
 
@@ -1092,6 +1260,7 @@ class ChatService:
         home: Path,
         *,
         llm: LlmFactory,
+        thinker: LlmFactory | None = None,
         tasks: TaskService,
         qa: QAService,
         findings: FindingsService,
@@ -1106,14 +1275,19 @@ class ChatService:
         investigate: InvestigateService | None = None,
         guide: GuideService | None = None,
         research: ResearchService | None = None,
+        documents: DocumentService | None = None,
+        recommend: RecommendService | None = None,
     ) -> None:
+        self._recommend = recommend
+        self._documents = documents
         self._guide = guide
         self._research = research
         self._devices = devices
         self._investigate = investigate
         self._projects = ProjectStore(home)
         self._settings = SettingsStore(home)
-        self._llm = llm
+        self._llm = llm  # the fast model
+        self._thinker = thinker  # the powerful one, for a demanding question (ADR-054)
         self._tasks = tasks
         self._qa = qa
         self._findings = findings
@@ -1391,7 +1565,7 @@ class ChatService:
                 ),
             )
             options[1] = options[1].model_copy(update={"recommended": False})
-        return ChatReply(kind="answer", text="\n".join(lines), options=options[:4])
+        return ChatReply(kind="answer", text="\n".join(lines), options=options[:4], choose=True)
 
     def _do_case(
         self,
@@ -1682,8 +1856,9 @@ class ChatService:
         found = [(r, self._logins.get(project_name, r)) for r in ["", *self.roles(project_name)]]
         return [(role, got.username) for role, got in found if got is not None]
 
-    def login_line(self, project_name: str) -> str:
-        """What the screen says about the saved test logins; never a password."""
+    def login_line(self, project_name: str, *, brief: bool = False) -> str:
+        """What the screen says about the saved test logins; never a password. ``brief``:
+        without how to change them."""
         if not (self._logins and project_name):
             return 'No saved login yet: say "save a login" to add a test account.'
         saved = self._logins.get(project_name)
@@ -1694,6 +1869,8 @@ class ChatService:
                 lines.append(f"{role}: {got.username} (password saved, hidden)")
         if not lines:
             return 'No saved login yet: say "save a login" to add a test account.'
+        if brief:
+            return f"Saved login{'s' if len(lines) > 1 else ''}: {'; '.join(lines)}."
         if len(lines) == 1 and saved:
             return (
                 f'Saved login: {lines[0]}. Say "change the login" to change it, or '
@@ -1713,14 +1890,9 @@ class ChatService:
 
     def _login_status(self, session: ChatSession) -> ChatReply:
         line = self.login_line(session.project)
-        options = [ChatOption(label="Save or change the login", command="/login",
-                              recommended=not self.has_login(session.project))]  # fmt: skip
+        options = [ChatOption(label="Save a test login", command="/login", recommended=True)]
         if self.has_login(session.project):
-            options.insert(0, ChatOption(
-                label="Learn every page",
-                command="/explore every module in the main navigation",
-                recommended=True,
-            ))  # fmt: skip
+            options = []  # the question is answered
         return ChatReply(kind="answer", text=line, options=options)
 
     def has_login(self, project_name: str) -> bool:
@@ -1753,6 +1925,13 @@ class ChatService:
             return ChatSession(id=sid or new_id("chat"), project=p.profile.name, history=history)
 
         return self._with(project_name, open_)
+
+    def meant(self, session: ChatSession, text: str) -> str:
+        """The /command behind a short message: "yes" to the step just offered, or plain
+        words for one of the jobs; "" for anything else."""
+        if session.offered and _YES.match(text):
+            return session.offered
+        return self.words(text)
 
     def words(self, text: str) -> str:
         """The /command a short request in plain words means ("what bugs did you find"
@@ -1800,11 +1979,6 @@ class ChatService:
         """The first options shown, before the person types anything."""
         reply = self._welcome(session)
         reply.options = self.explained(session, reply.options)
-        if reply.view is not None and reply.options:
-            best = reply.options[0]
-            note = " ".join(x for x in (best.about, f"({best.size})" if best.size else "") if x)
-            value = Cell(text=f"1) {best.label}", note=note)
-            reply.view.facts.append(Fact(name="Next", value=value))
         return reply
 
     def _welcome(self, session: ChatSession) -> ChatReply:
@@ -1817,15 +1991,28 @@ class ChatService:
                 if since
                 else ""
             )
-            options = self._starters(session)
-            text = (
-                f"Project {session.project}. {self.login_line(session.project)}\n"
-                f"{lead}What should we look at? These are my picks, with why:"
+            steps = self._starters(session)
+            settings = self._settings.load()
+            last = settings.offered.get(session.project, "")  # not the same one every time
+            fresh = [o for o in steps if o.command != last] or steps
+            best = self.explained(
+                session, [o.model_copy(update={"recommended": False}) for o in fresh[:1]]
             )
-            return ChatReply(
-                kind="command", project=session.project, text=text, options=options,
-                view=_welcome_view(text, session.project, pic, bugs),
-            )  # fmt: skip
+            login = self.login_line(session.project, brief=True)
+            reply = _one_step(
+                ChatReply(
+                    kind="command",
+                    project=session.project,
+                    text=f"Project {session.project}. {login}\n{lead}".rstrip(),
+                    options=best,
+                )
+            )
+            reply.view = _welcome_view(reply.text, session.project, pic, bugs, reply.offer)
+            if reply.offer is not None:
+                session.offered = reply.next_command
+                settings.offered[session.project] = session.offered
+                self._settings.save(settings)
+            return reply
         options = [
             ChatOption(label=f"Open {p.name}", command=f"/open {p.name}", about=p.url)
             for p in self.projects()
@@ -1834,8 +2021,9 @@ class ChatService:
         options.append(ChatOption(label="Open the practice site", command="/demo"))
         options[0].recommended = True
         return ChatReply(
-            kind="command", text="Paste a site URL to test, or pick one:", options=options
-        )
+            kind="command", text="Paste a site URL to test, or pick one:", options=options,
+            choose=True,
+        )  # fmt: skip
 
     def standing(self, session: ChatSession) -> Standing:
         """Project, kind of site, role and open bugs, for the status bar (ADR-050)."""
@@ -1857,7 +2045,8 @@ class ChatService:
         """What the person may be about to type, from this project's own records
         (ADR-046). Local and quick: made anew for every line."""
         projects = [f"open {p.name}" for p in self.projects() if p.name != session.project]
-        picks = [_spoken(o) for o in self._welcome(session).options]
+        first = self._starters(session) if session.project else self._welcome(session).options
+        picks = [_spoken(o) for o in first]
         if not session.project:
             jobs = [j for j in JOBS if j in _ANYWHERE]
             return TypeAhead([*projects, *jobs], [], starters=[p for p in picks if p] or projects)
@@ -1916,6 +2105,12 @@ class ChatService:
         """One message. ``picked``: the options it was typed with ("1, but as Tenant")."""
         session.streamed = ""
         text = text.strip()
+        offered, session.offered = session.offered, ""
+        if offered and _YES.match(text):
+            text = offered
+        elif offered and _NO.match(text):
+            self._save(session, "user", text)
+            return self._said(session, ChatReply(kind="command", text="OK. What should we do?"))
         if keys := typed_keys(text):  # saved and hidden before anything else sees it
             for provider, key in keys:
                 self.save_key(provider, key)
@@ -1966,7 +2161,9 @@ class ChatService:
         session.saved_line = note
         grants = list(grants)
         try:
-            if not picked and (
+            if not picked and session.project and (doc := self._document_said(session, text)):
+                text = doc
+            elif not picked and (
                 said := self.words(text)
             ):  # plain words for one of the jobs (ADR-037)
                 text = said
@@ -2038,8 +2235,12 @@ class ChatService:
         reply.project = session.project
         if reply.talk:  # picks only to choose or to clear something up, never twice
             reply.options = _new_choices(session, reply.options)
+        elif session.project:
+            reply = _one_step(reply, () if reply.ran else session.shown[-3:])
         reply.options = self.explained(session, reply.options)
-        session.shown = [*session.shown, *(o.command for o in reply.options)][-12:]
+        session.offered = reply.next_command
+        new = [o.command for o in ([reply.offer] if reply.offer else reply.options)]
+        session.shown = [*session.shown, *new][-12:]
         reply.text = clean_text(reply.text)  # plain words on screen (ADR-026)
         if reply.view is not None:
             reply.view = reply.view.cleaned(clean_text)
@@ -2083,10 +2284,16 @@ class ChatService:
         except SentinelError as exc:
             got = ChatReply(kind="error", text=str(exc))
         lead = f"{reply.text}\n\nNow your file:\n" if reply.text else ""
-        return ChatReply(kind=got.kind, text=lead + got.text, options=got.options)
+        return got.model_copy(update={"text": lead + got.text})
 
     def _model(
-        self, session: ChatSession, text: str, sink: ProgressSink, *, saved: bool
+        self,
+        session: ChatSession,
+        text: str,
+        sink: ProgressSink,
+        *,
+        saved: bool,
+        hard: bool = False,
     ) -> Intent | ChatReply:
         history = self._with(session.project, lambda p: CaseStore(p.db).messages(session.id, 20))
         if saved:
@@ -2100,7 +2307,10 @@ class ChatService:
             lambda t: sink.publish(ProgressEvent(kind="chat.delta", message=t)), session.saved_line
         )
         try:
-            client = self._llm(sink)
+            think = self._thinker if hard else None
+            client = (think or self._llm)(sink)
+            if think is not None:
+                sink.publish(ProgressEvent(kind="chat.thinking", message=_name(client)))
             if saved and isinstance(client, Router):  # words appear as they are written (ADR-040)
                 raw = client.complete(messages, [], on_text=live.feed).message.content
             else:
@@ -2123,9 +2333,32 @@ class ChatService:
     ) -> ChatReply:
         if self._research is not None and _WEB_ASKED.search(text):
             return self._look_up(session, text, "", sink, cancel)
-        intent = self._model(session, text, sink, saved=True)
+        intent = self._model(session, text, sink, saved=True, hard=demanding(text))
         if isinstance(intent, ChatReply):
             return intent
+        noted = ""
+        if self._documents is not None and intent.notes:
+            noted = noted_line(self._documents.note(session.project, intent.notes))
+        if noted and intent.type == "answer" and not intent.text:
+            intent.text = "Understood."  # it only noted
+        reply = self._go_on(session, intent, text, approvals, sink, grants, cancel)
+        if noted:
+            if session.streamed and reply.talk:
+                sink.publish(ProgressEvent(kind="chat.delta", message=f"\n\n{noted}"))
+                session.streamed += f"\n\n{noted}"
+            reply.text = f"{reply.text}\n\n{noted}"
+        return reply
+
+    def _go_on(
+        self,
+        session: ChatSession,
+        intent: Intent,
+        text: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
         if intent.type == "task" and (step := plain_step(text)):
             # One clear step: do it as typed, not as the model wrote it out (ADR-045).
             role = self.match_role(session.project, intent.role)
@@ -2192,7 +2425,7 @@ class ChatService:
             else "From the web: " + (", ".join(found.sources) or "no source was named, check it")
         )
         prompt = RESEARCH_PROMPT.format(text=text, found=found.text or "(the search failed)")
-        intent = self._model(session, prompt, sink, saved=True)
+        intent = self._model(session, prompt, sink, saved=True, hard=demanding(text))
         if isinstance(intent, ChatReply):
             return intent
         answer = speakable(intent.text) if intent.type == "answer" else found.text
@@ -2315,8 +2548,7 @@ class ChatService:
         if answer is not ApprovalDecision.ALLOW:
             return ChatReply(
                 kind="answer" if intent.type == "research" else intent.type,
-                text="OK, not running it. Tell me what to change, or pick something else.",
-                options=intent.options,
+                text="OK, not running it. Tell me what to change, or what to do instead.",
             )
         if intent.type == "task":
             return self._run_task(
@@ -2329,6 +2561,157 @@ class ChatService:
         if intent.type == "explore":
             return self._explore(session, intent.area, approvals, sink, grants, cancel)
         return self._recheck(session, intent.finding, approvals, sink, grants, cancel)
+
+    # -- notes and documents (ADR-052) -----------------------------------------------
+    def _ideas_said(self, text: str) -> str:
+        """ "/recommend ..." with the person's own words, also when some are misspelled."""
+        if said := recommend_command(text):
+            return said
+        return f"/recommend {text}" if recommend_command(spelled_right(text)) else ""
+
+    def _document_said(self, session: ChatSession, text: str) -> str:
+        """The command behind words about the notes or the test plan, or "". While the test
+        plan waits for answers, the next message is the answer unless it is clearly another
+        request."""
+        waiting, session.plan_asked = session.plan_asked, False
+        ideas = (
+            ""
+            if self._recommend is None or waiting
+            else (self._ideas_said(text) or ideas_command(text, shown=session.ideas_shown))
+        )
+        if ideas:
+            return ideas
+        if self._documents is None:
+            return ""
+        if said := plan_command(text) or plan_command(spelled_right(text)):
+            return said
+        if _FORGET_THAT.match(text):
+            said_last = self._with(
+                session.project, lambda p: CaseStore(p.db).messages(session.id, 2)
+            )
+            if any(m.role != "user" and NOTED in m.text for m in said_last):
+                return "/notes forget last"
+        if _PLAN_EDIT.match(text) and self._documents.plan_exists(session.project):
+            return "/testplan edit"
+        if not waiting or text.startswith("/") or _URL.match(text) or self.words(text):
+            return ""
+        if _NOT_NOW.match(text):
+            return "/testplan stop"
+        if text.endswith("?") or (
+            (plain_step(text) or ordered_steps(text)) and not _PLAN_ANSWER.search(text)
+        ):
+            return ""
+        return "/testplan answered"
+
+    def _test_plan(
+        self, session: ChatSession, how: str, sink: ProgressSink, cancel: CancellationToken | None
+    ) -> ChatReply:
+        """Write the test plan; the first time round, ask once for what a senior would miss.
+        ``how``: "" asks first, "now" does not, "answered" and "edit" follow a message."""
+        docs, project = self._documents, session.project
+        if docs is None:
+            return ChatReply(kind="error", text="Documents are not available here.")
+        if how == "stop":
+            return ChatReply(
+                kind="command", text='OK, not writing it. Say "write the test plan" when you want.'
+            )
+        try:
+            noted, all_read = docs.catch_up(project, sink)
+        except ProviderError:
+            session.plan_asked = how == "answered"  # his answers are kept; "just write it" works
+            raise
+        unread = "" if all_read else _UNREAD
+        if how == "edit" and not noted:
+            return ChatReply(
+                kind="command",
+                text="I did not catch what to change in the test plan. Say it as a fact, like "
+                '"the scope is only Bills".',
+            )
+        if not how:
+            ask, odd = docs.questions(project), docs.disagreements(project)
+            if ask or odd:
+                session.plan_asked = True
+                return ChatReply(
+                    kind="command", text=_plan_questions(ask, odd, noted_line(noted), unread)
+                )
+        got = docs.write_test_plan(project, sink, cancel or CancellationToken(), noted)
+        return ChatReply(kind="command", text=_plan_reply(got, unread))
+
+    def _recommended(
+        self, session: ChatSession, ask: str, sink: ProgressSink, cancel: CancellationToken | None
+    ) -> ChatReply:
+        """What to add or improve, as a list to keep, change or drop (ADR-053)."""
+        if self._recommend is None:
+            return ChatReply(kind="error", text="Recommendations are not available here.")
+        try:
+            got = self._recommend.analyse(session.project, ask, sink, cancel or CancellationToken())
+        except NotFoundError as exc:
+            return ChatReply(
+                kind="command",
+                text=f"{exc} Shall I look around first?",
+                options=[
+                    ChatOption(label="Explore the menu and learn how it is used",
+                               command="/explore", recommended=True),
+                    ChatOption(label="Just a quick look-only check", command="/investigate"),
+                ],
+            )  # fmt: skip
+        session.ideas_shown = session.ideas_shown or bool(got.ideas)
+        return ChatReply(kind="command", text=_advice_text(got))
+
+    def _ideas(self, session: ChatSession, arg: str, sink: ProgressSink) -> str:
+        """The list, one idea in full, the document, or what to change in the list."""
+        advice, project = self._recommend, session.project
+        if advice is None:
+            return "Recommendations are not available here."
+        if arg.lower() == "write":
+            saved = advice.write(project)
+            many = "recommendation" if saved.count == 1 else "recommendations"
+            return (
+                f"Saved {saved.count} {many}, version {saved.version}: {saved.path}\n"
+                "It is a draft: read it before you send it to anyone."
+            )
+        if not arg:
+            ideas = advice.ideas(project)
+            session.ideas_shown = bool(ideas)
+            return "\n\n".join(_idea_text(i) for i in ideas) or (
+                'No recommendations yet. Ask "what features should we add or improve?".'
+            )
+        out: list[str] = []
+        for do, wanted, said in idea_orders(arg, shown=True):
+            try:
+                if do == "show":
+                    out.append(_idea_text(advice.get(project, wanted[0]), full=True))
+                elif do == "change":
+                    idea = advice.change(project, wanted[0], said, sink)
+                    out.append("Changed. " + _idea_text(idea, full=True))
+                elif do == "keep":
+                    out.append("Keeping " + _codes([advice.get(project, n) for n in wanted]) + ".")
+                elif do == "only":
+                    gone = advice.keep_only(project, wanted)
+                    out.append(f"Dropped {_codes(gone)}." if gone else "Nothing else to drop.")
+                else:
+                    done = advice.drop(project, wanted, back=do == "back")
+                    out.append(f"{'Back' if do == 'back' else 'Dropped'}: {_codes(done)}.")
+            except SentinelError as exc:
+                out.append(str(exc))  # the other parts of the message are still done
+        return "\n\n".join(out) or 'Say it like "drop 3" or "for 2, only the owner should do it".'
+
+    def _notes(self, project: str, arg: str) -> str:
+        if self._documents is None:
+            return "Notes are not available here."
+        words = arg.lower().split()
+        if words[:1] == ["forget"] and len(words) == 2:
+            gone = self._documents.forget(project, words[1])
+            if not gone:
+                return "There is no such note."
+            return "Forgotten: " + " · ".join(n.line for n in gone)
+        listed = self._documents.notes_text(project)
+        if not listed:
+            return (
+                "Nothing yet. Tell me about the release: what is in it, what worries you, who "
+                "approves. I note it as we talk."
+            )
+        return f'{listed}\nTell me what is wrong, or say "forget note 2".'
 
     # -- sites ---------------------------------------------------------------------
     def _site_answer(
@@ -2404,9 +2787,9 @@ class ChatService:
             ChatOption(label="Learn the site", command="/explore"),
         ]
         if asked:
-            options.insert(0, ChatOption(label="Do what you asked", command=asked, about=asked))
+            options.insert(0, _asked_option(asked))
         options[0].recommended = True
-        text = f"{lead} I have not tested anything. Tell me what you want, or pick one."
+        text = f"{lead} I have not tested anything."
         if not self.has_login(session.project):
             text += '\nIf it needs a login, say "save a login" first.'
         return ChatReply(kind="site", text=text, options=options)
@@ -2490,13 +2873,14 @@ class ChatService:
         asked, session.pending_request = session.pending_request, ""
         options = [ChatOption(label="Write test cases", command="/qa main user flows")]
         if asked:
-            options.insert(0, ChatOption(label="Do what you asked", command=asked, about=asked))
+            options.insert(0, _asked_option(asked))
         options[0].recommended = True
         return ChatReply(kind="command", text=f"Saved: {_KIND_WORDS[env]}.", options=options)
 
     def _site_question(self, url: str) -> ChatReply:
         return ChatReply(
             kind="site",
+            choose=True,
             text=f"New site: {url}\nWhat kind of site is it? This sets what I may do there.",
             options=[
                 ChatOption(
@@ -2610,7 +2994,7 @@ class ChatService:
             for o in reply.options:
                 o.recommended = False
             reply.options = [
-                ChatOption(label="Do what you asked", command=asked, about=asked, recommended=True),
+                _asked_option(asked),
                 *reply.options,
             ][:4]
         if not self.has_login(name):
@@ -2649,6 +3033,7 @@ class ChatService:
         path = f'"{info.path}"'
         return ChatReply(
             kind="site",
+            choose=True,
             text=f"New app: {info.name} ({info.package}{version})\n"
             "What kind of build is it? This sets what I may do in it.",
             options=[
@@ -2818,6 +3203,7 @@ class ChatService:
         options = intent.options or [
             ChatOption(
                 label="Quick check",
+                about="I open every page linked from the home page and write down the errors.",
                 command="/run Open every page linked from the home page and record any errors",
                 recommended=True,
             ),
@@ -2847,7 +3233,7 @@ class ChatService:
             return reply
         if intent.type == "answer" and intent.text and not intent.text.lstrip().startswith("{"):
             reply.text += "\nNext: " + intent.text.strip()
-        reply.options = _new_choices(session, intent.options)
+        reply.options, reply.choose = _new_choices(session, intent.options), True
         return reply
 
     def start_demo(self) -> str:
@@ -3087,7 +3473,8 @@ class ChatService:
             view=view,
             options=[
                 ChatOption(
-                    label="Run them all now",
+                    label=f"Run all {len(design.cases)} cases now",
+                    about='You can also say "save them as Excel" or "show the test cases".',
                     command="/runall",
                     recommended=True,
                 ),
@@ -3397,7 +3784,7 @@ class ChatService:
         if options:
             lines.append("Newest files I can see:")
             options[0].recommended = True
-        return ChatReply(kind="command", text="\n".join(lines), options=options)
+        return ChatReply(kind="command", text="\n".join(lines), options=options, choose=True)
 
     def _run_auto(
         self,
@@ -3532,9 +3919,15 @@ class ChatService:
         name, arg = name.lower(), arg.strip()
 
         def done(
-            body: str, options: list[ChatOption] | None = None, view: View | None = None
+            body: str,
+            options: list[ChatOption] | None = None,
+            view: View | None = None,
+            *,
+            choose: bool = False,
         ) -> ChatReply:
-            return ChatReply(kind="command", text=body, options=options or [], view=view)
+            return ChatReply(
+                kind="command", text=body, options=options or [], view=view, choose=choose
+            )
 
         def need(what: str) -> str:
             if not arg:
@@ -3594,9 +3987,7 @@ class ChatService:
                     if live
                     else "Browser: hidden. Runs work in the background; results and "
                     "screenshots are the same.",
-                    [ChatOption(label="Hide the browser" if live else "Show the browser live",
-                                command="/browser hide" if live else "/browser show")],
-                )  # fmt: skip
+                )
             case "agreed":
                 settings = self._settings.load()
                 if arg.strip().lower() == "forget":
@@ -3612,7 +4003,10 @@ class ChatService:
                 return done(self.keys_text())
             case "models":
                 routes = self._routes()
-                body = "\n".join(f"{r}: {' -> '.join(c) or '(not set)'}" for r, c in routes.items())
+                body = "\n".join(
+                    f"{MODEL_WORK.get(r, r)}: {', then '.join(c) or '(not set)'}"
+                    for r, c in routes.items()
+                )
                 used = [
                     f"  {m.route}: {line}"
                     for m in (self._providers.rank() if self._providers else [])
@@ -3747,6 +4141,14 @@ class ChatService:
                     project, approvals=approvals, sink=sink, grants=grants, cancel=cancel
                 )
                 return self._next(session, sink, _qa_reply(run))
+            case "recommend":
+                return self._recommended(session, arg, sink, cancel)
+            case "ideas":
+                return done(self._ideas(session, arg.strip(), sink))
+            case "testplan":
+                return self._test_plan(session, arg.strip().lower(), sink, cancel)
+            case "notes":
+                return done(self._notes(project, arg))
             case "export":
                 path = self._qa.export_cases(project, arg or "excel")
                 cases = self._qa.cases(project)
@@ -3754,12 +4156,7 @@ class ChatService:
                 return done(
                     f"Saved {len(scenarios)} test scenarios (TS) and {len(cases)} test cases "
                     f"(TC){_bug_count(self._findings.bugs(project))}: {path}",
-                    [
-                        ChatOption(label="Run all cases now", command="/runall", recommended=True),
-                        ChatOption(label="Save the other format", command="/export "
-                                   + ("excel" if path.endswith(".docx") else "word")),
-                    ],
-                )  # fmt: skip
+                )
             case "runcases":
                 run = self._qa.run(
                     project, approvals=approvals, sink=sink, grants=grants, cancel=cancel,
@@ -3784,6 +4181,7 @@ class ChatService:
                     return done(
                         "The review suggested changes. Run with them, or as you wrote them?",
                         _run_choices(rest),
+                        choose=True,
                     )
                 answer = approvals.request(
                     ApprovalRequest(
@@ -3913,6 +4311,15 @@ class ChatService:
                     ChatSession(id="", project=p.profile.name, history=[])
                 ),
                 draft=_draft(p),
+                ideas="\n".join(
+                    f"{i.code} ({i.kind.value}) {i.module}: {i.title}. {i.why}"
+                    for i in IdeaStore(p.db).list()[-12:]
+                )
+                or "(none yet)",
+                notes="\n".join(
+                    f"{n.id}. {n.topic.value}: {n.text}" for n in DiscussionStore(p.db).notes()
+                )
+                or "(nothing yet)",
             )
 
         return self._with(project_name, build)
@@ -3944,12 +4351,19 @@ def parse_intent(raw: str) -> Intent:
     """The model's JSON reply; plain text (or broken JSON) is treated as an answer.
     Options whose command is not allowed (or has no argument where one is needed) are
     dropped, at most 4 are kept, and the one recommended is put first."""
-    spoken, says = _split_picks((raw or "").strip())
+    raw, notes = _split_notes((raw or "").strip())
+    intent = _parse_intent(raw)
+    intent.notes = notes
+    return intent
+
+
+def _parse_intent(raw: str) -> Intent:
+    spoken, says = _split_picks(raw)
     if says:  # talked in plain sentences, with picks to answer its question (ADR-041)
         picks = [ChatOption(label=w, command=w) for w in says if not w.startswith("/")]
         return Intent(type="answer", text=spoken, options=picks)
-    intent = Intent(type="answer", text=(raw or "").strip())
-    match = _JSON.search(raw or "")
+    intent = Intent(type="answer", text=raw)
+    match = _JSON.search(raw)
     if match:
         with contextlib.suppress(ValueError, ValidationError):
             intent = Intent.model_validate(json.loads(match.group(0)))
@@ -3965,6 +4379,7 @@ def parse_intent(raw: str) -> Intent:
         "/explore",
         "/workflows",
         "/suite",
+        "/testplan",
     )
     options = [
         o
@@ -3979,6 +4394,95 @@ def parse_intent(raw: str) -> Intent:
         o.recommended = False
     intent.options = best + rest
     return intent
+
+
+def _codes(ideas: Sequence[Idea]) -> str:
+    return ", ".join(i.code for i in ideas)
+
+
+def _idea_text(idea: Idea, *, full: bool = False) -> str:
+    kind = "new" if idea.kind is IdeaKind.NEW else "improve"
+    lines = [f"{idea.code} ({kind}) {idea.module}: {idea.title}", f"Why: {idea.why}"]
+    if not full:
+        return "\n".join(lines)
+    lines.append(f"For: {', '.join(idea.roles) or 'to be confirmed'}")
+    if idea.how:
+        lines += ["How:", *(f"  {n}. {s}" for n, s in enumerate(idea.how, 1))]
+    if idea.checks:
+        lines += ["How to test it:", *(f"  - {c}" for c in idea.checks)]
+    why = f" ({idea.priority_why})" if idea.priority_why else ""
+    lines.append(f"Priority: {idea.priority.value}{why}")
+    lines.append("Evidence:")
+    for p in idea.proof:
+        links = f" {', '.join(p.links)}" if p.links else ""
+        lines.append(f"  - {SOURCES[p.source]}: {p.text[:200]}{links}")
+    return "\n".join(lines)
+
+
+def _advice_text(got: Advice) -> str:
+    n = len(got.basis.modules)
+    know = f"I know {n} {'part' if n == 1 else 'parts'} of this app."
+    if left := got.basis.unexplored:
+        more = f" and {len(left) - 5} more" if len(left) > 5 else ""
+        know += f" Not explored yet, so I can't judge: {', '.join(left[:5])}{more}."
+    lines = [know]
+    if got.compared:
+        lines.append(f"Compared with {', '.join(got.compared)}.")
+    elif got.problem:
+        lines.append(f"I could not compare with other products ({got.problem}).")
+    if not got.ideas:
+        lines.append("I found nothing new to recommend that I can back up with evidence.")
+        return "\n".join(lines)
+    lines += ["These are ideas, not bugs.", ""]
+    lines.append("\n\n".join(_idea_text(i) for i in got.ideas))
+    one = got.ideas[0].number
+    lines += [
+        "",
+        f'Tell me which to keep, change or drop. "show REC-{one:02d}" gives the full idea,',
+    ]
+    lines.append('and "write the document" makes the Word file.')
+    return "\n".join(lines)
+
+
+def _plan_questions(ask: list[str], odd: list[str], noted: str, unread: str) -> str:
+    lines = [line for line in (noted, unread) if line]
+    if odd:
+        lines += ["Before I write it, this does not match:", *(f"- {o}" for o in odd)]
+        lines.append("The document will show my records.")
+    if ask:
+        count = {1: "One thing", 2: "Two things", 3: "Three things"}[len(ask)]
+        lines.append(f"{count} a senior will ask that I don't know:")
+        lines += [f"{i}. {q}" for i, q in enumerate(ask, 1)]
+        lines.append('Answer in one message, or say "just write it".')
+    else:
+        lines.append('Say "just write it" to go on, or tell me what is right.')
+    return "\n".join(lines)
+
+
+_UNREAD = (
+    "The model did not answer in a form I can read, so I may have missed some of what we said. "
+    'Check "what have you noted?".'
+)
+
+
+def _plan_reply(got: Written, unread: str) -> str:
+    lines = [f"Saved the test plan, version {got.version}: {got.path}"]
+    if noted := noted_line(got.noted):
+        lines.append(noted)
+    if unread:
+        lines.append(unread)
+    if got.to_confirm:
+        n = len(got.to_confirm)
+        lines.append(
+            f'{n} {"item is" if n == 1 else "items are"} marked "To be confirmed" in yellow: '
+            f"{', '.join(got.to_confirm)}."
+        )
+    if got.own_words:
+        lines.append("The model gave no usable wording, so I used standard sentences.")
+    if got.sources:
+        lines.append("Method checked online: " + ", ".join(got.sources))
+    lines.append("It is a draft: read it before you send it to anyone.")
+    return "\n".join(lines)
 
 
 def _suite_lines(suite: Suite) -> list[str]:
@@ -4054,7 +4558,7 @@ def _import_reply(got: ImportSummary, review: CaseReview) -> ChatReply:
     lines.append(f"Senior QA review before running: {len(review.issues)} weak spots.")
     lines += review.lines()
     if review.fixes or review.additions:
-        return ChatReply(kind="command", text="\n".join(lines), options=_run_choices())
+        return ChatReply(kind="command", text="\n".join(lines), options=_run_choices(), choose=True)
     lines.append("No rewrites suggested; fix the file and give it to me again, or run it as is.")
     options = [
         ChatOption(label="Run as written", command="/runfile asis",
@@ -4108,7 +4612,9 @@ def _run_view(text: str, run: QaRunResult) -> View:
     )
 
 
-def _welcome_view(text: str, project: str, pic: QualityPicture, bugs: int) -> View:
+def _welcome_view(
+    text: str, project: str, pic: QualityPicture, bugs: int, offer: ChatOption | None
+) -> View:
     """The start box: the project, what happened last time, what is open, what is next."""
     facts = [Fact(name="Project", value=Cell(text=project))]
     for line in pic.since_lines():
@@ -4129,6 +4635,10 @@ def _welcome_view(text: str, project: str, pic: QualityPicture, bugs: int) -> Vi
     if left:
         facts.append(Fact(name="Still open", value=Cell(text=", ".join(left), tone=Tone.WARN)))
     title = "Welcome back" if len(facts) > 1 else "Ready"
+    if offer is not None:
+        why = " ".join(x for x in (offer.about, f"({offer.size})" if offer.size else "") if x)
+        facts.append(Fact(name="Next", value=Cell(text=f"{offer.label}?", note=why)))
+        facts.append(Fact(name="", value=Cell(text='Say "yes", or tell me what you want.')))
     return View(text=text, title=title, facts=facts, first_only=True)
 
 

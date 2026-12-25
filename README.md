@@ -23,7 +23,7 @@ Then make `sentinel` a command you can run from any terminal (once):
 install.bat
 ```
 
-Now open a new terminal and type **`sentinel`**. It updates itself, checks your key and models (and asks for anything missing), shows the start screen and opens the chat. Paste a site URL (Sentinel opens it and waits for you), pick a numbered option ("my pick" is Sentinel's recommendation) or type your own idea. `sentinel --no-update` skips the update.
+Now open a new terminal and type **`sentinel`**. It updates itself, checks your key and models (and asks for anything missing), shows the start screen and opens the chat. Paste a site URL (Sentinel opens it and waits for you), say what you want in your own words, or say "yes" to the next step it offers. `sentinel --no-update` skips the update.
 
 Without the installer, run it from this folder with `uv run sentinel`. Later, to get the newest version by hand: `git pull` then `uv sync`. Close any window still running `sentinel` (for example `demo-site` or `watch`) first; otherwise `uv sync` fails with "os error 32" because `sentinel.exe` is in use.
 
@@ -40,16 +40,11 @@ Sentinel ships a tiny practice shop with bugs planted on purpose (a missing page
 
    (A `NVIDIA_API_KEY` environment variable also works; the keyring is checked first.)
 
-2. Choose the model (pick a Nemotron model whose card says it supports tool calling):
+2. Let Sentinel pick the models for that key (the `sentinel` start screen does this by itself):
 
    ```bat
-   uv run sentinel models list nim --contains nemotron
-   uv run sentinel models use actor nim:<model-id>
-   uv run sentinel models use planner nim:<model-id>
-   uv run sentinel models show
+   uv run sentinel models auto
    ```
-
-   The planner writes the plan; the actor runs the steps. Skip the planner line to use the actor for both.
 
 3. Start the demo site in this window and leave it running:
 
@@ -163,6 +158,8 @@ Or all at once, with one approval prompt after the cases are written: `uv run se
 - The QA report (`reports\qa_...\index.html`) shows pass rate, results by priority and each case with links to its run, plus `PROJECT-test-run.xlsx`, a professional workbook (cover, summary, modules, scenarios, cases, defects).
 - The start screen lists the main /commands ("skills") by job: Start, Learn the app, Test, Results. Type one instead of a long message; plain sentences still work. `/help` lists every command. While typing, `/` shows every skill and `/a` the ones starting with a.
 - Watch it work: `/browser show` opens a browser window you can follow live; `/browser hide` runs it in the background again. Sentinel remembers the choice.
+- **Test plan from conversation** (ADR-052): talk about the release, what matters and who approves. Sentinel notes it in one line ("Noted: ..."). "write the test plan" asks at most three missing questions, then saves a Word file in the project's `reports` folder. What nobody said is marked "To be confirmed"; numbers come only from the test records. "what have you noted?", "forget note 2", "change the scope to only Bills" (writes a new version). The layout is `test-plan.docx` in the templates folder.
+- **Feature recommendations** (ADR-053): "what features should we add or improve? compare with NAME". Sentinel lists up to six ideas (REC-01 ...) from what it learned of the app, the web and the talk. "drop 3", "for 2, only the owner should do it", "show REC-02", then "write the document" saves a Word file with what, why, where, how and how to test. They are never counted as bugs, and an idea without evidence is not shown. Explore the app first: it only judges what it has seen.
 - Your own test cases: drag your Excel, CSV or Word file into the window (or `/import`). Headings can have any names, the heading row can be anywhere, and step-by-step workflow sheets (one step per row) work too; if nothing fits, the model reads the headings. Sentinel reads them in your order, reviews them like a senior QA (weak steps, results that cannot fail, duplicates, missing negative cases), then asks once: run with its fixes or as written. Pass/Fail goes into a copy of your file.
 - Hands-off: `/auto login, PIM, leave` (or `sentinel auto "login, PIM, leave" -p PROJECT`) learns, designs, runs and saves each feature after one yes, retries trouble on its own and moves on if a stage stays blocked. Ctrl+C stops it; `/auto resume` continues. Add `--every 60` to rerun the cases every hour and see only what changed.
 - `/export excel` or `/export word` (or asking in words) saves `reports\PROJECT-test-cases.xlsx` or `.docx`. Both are filled into saved templates in `%LOCALAPPDATA%\Sentinel\templates`: restyle those once (logo, colours, wording) and only the data changes after that.
@@ -171,14 +168,14 @@ Or all at once, with one approval prompt after the cases are written: `uv run se
 ## Your own app
 
 1. Save your model key in the OS keyring: `uv run sentinel keys set nim` (also `groq`, `openrouter`; Ollama needs no key). Environment variables (`NVIDIA_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`) work too. Never put a key in a file in this repo.
-2. Pick the model chain Sentinel uses. Find an ID, then set it (later IDs are fallbacks):
+2. There is no model to set. At launch Sentinel looks up what your keys offer, tests the promising models in the background and gives each kind of work the one that fits: a fast one for quick replies, a powerful one for plans, documents and hard questions, an able and quick one for the steps of a run. `/models` shows which. To look and test again right now: `uv run sentinel models auto`. To choose one yourself: `/settings`, or
 
    ```bat
    uv run sentinel models list nim --contains nemotron
    uv run sentinel models use actor nim:<model-id> groq:<model-id>
    ```
 
-   Choose a model whose card says it supports tool calling. Switching models is quiet: if a model has not started answering within its usual time, Sentinel also asks a backup and uses the first good answer, preferring models of equal or better skill; a model that is down is skipped and rejoins by itself when it answers again. Add backups in one go with `sentinel models use backup nim:ID1 nim:ID2` (or `--add`), Sentinel ranks models itself: `sentinel models test` gives each one a short skills test (new models take it in the background at start), real runs adjust the score, and `sentinel models rank` shows tier, score and speed. `sentinel models tier nim:ID N` overrides a tier by hand; `N = 0` goes back to the measured one.
+   Switching models is quiet: if a model has not started answering within its usual time, Sentinel also asks a backup and uses the first good answer, preferring models of equal or better skill; a model that is down is skipped and rejoins by itself when it answers again. Add backups in one go with `sentinel models use backup nim:ID1 nim:ID2` (or `--add`), Sentinel ranks models itself: `sentinel models test` gives each one a short skills test (new models take it in the background at start), real runs adjust the score, and `sentinel models rank` shows tier, score and speed. `sentinel models tier nim:ID N` overrides a tier by hand; `N = 0` goes back to the measured one.
 3. Create a project for the app you want to test, then run a task:
 
    ```bat

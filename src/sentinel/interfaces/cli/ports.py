@@ -22,6 +22,7 @@ from sentinel.interfaces.cli.look import (
     speaker,
     step_line,
 )  # fmt: skip
+from sentinel.interfaces.cli.writer import AnswerWriter
 from sentinel.ports import ApprovalDecision, ApprovalRequest, ProgressEvent
 
 # Set while a question is on screen, so the Esc watcher (app.py) leaves the keys alone.
@@ -139,6 +140,7 @@ class ConsoleProgressSink:
     def __init__(self, console: Console) -> None:
         self._console = console
         self.speaking = False  # a chat answer is being written on screen (ADR-040)
+        self._writer = AnswerWriter(console)
         self._step = ("", "")  # what is being done, and where
 
     def _heading(self, what: str, message: str, colour: str = GOOD) -> None:
@@ -164,6 +166,12 @@ class ConsoleProgressSink:
             soft_wrap=True,
         )
 
+    def stop_speaking(self) -> None:
+        """The answer is complete: write what was held back and end its line."""
+        if self.speaking:
+            self.speaking = False
+            self._writer.end()
+
     def publish(self, event: ProgressEvent) -> None:
         c = self._console
         if event.kind == "chat.delta":
@@ -172,11 +180,11 @@ class ConsoleProgressSink:
                 WORKING.hide()  # the answer is written in its place
                 c.print()
                 c.print(speaker("sentinel"), end=" ")
-            c.print(event.message, end="", markup=False, highlight=False, soft_wrap=True)
+                self._writer = AnswerWriter(c, len("sentinel > "))
+            self._writer.feed(event.message)
             return
         if self.speaking:  # something else to show: end the line being written first
-            self.speaking = False
-            c.print()
+            self.stop_speaking()
             WORKING.show()
         match event.kind:
             case "task.planning":
@@ -199,6 +207,8 @@ class ConsoleProgressSink:
                     self._detail(f"{event.message[:200]}{'  ' + ev if ev else ''}")
             case "provider.fallback":
                 pass  # switching models is quiet (ADR-021); the answer line names the model
+            case "chat.thinking":
+                c.print(f"[dim]· thinking it through with {event.message or 'my best model'}[/]")
             case "provider.backup":
                 c.print(f"[{QUIET}]· model: {event.message}[/]")
             case "task.finished":
@@ -232,6 +242,10 @@ class ConsoleProgressSink:
                 self._heading("Investigating", event.message)
             case "research.step":
                 self._detail(f"Looking it up online: {event.message}")
+            case "document.step":
+                self._detail(f"{event.message}...")
+            case "document.wait":
+                self._detail(event.message)
             case "bug.check":
                 self._heading("Checking", event.message)
             case "bug.look" | "replay.step":

@@ -33,6 +33,13 @@ and the "broken always shows" rule of ADR-038 for conversations.
 
 - From the second test: a number typed with more words picks the option and uses the words
   (now ADR-043). The chat model runs at temperature 0.7, the agent stays at 0.2.
+- Update, 24 Dec (Parth: "there is always options", "it is ok for selecting site, the issue is
+  for others"): opening a project and finishing a job no longer end in a numbered list. They
+  ask about one next step with its reason ("Shall I check BUG-01 again? ... Say "yes", or tell
+  me what you want."), and "yes" does it. The same step is not offered twice in a row, also not
+  on the next start. A list stays only where a pick is needed: the site at the start, the kind
+  of a new site or app, how to run a pasted test or an imported file, and a question of the
+  model with a few answers.
 
 ## Limits
 

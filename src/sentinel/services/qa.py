@@ -194,10 +194,12 @@ class QAService:
         home: Path,
         tasks: TaskService,
         reviewer: Callable[[ProgressSink], LLMClient] | None = None,
+        reader: Callable[[ProgressSink], LLMClient] | None = None,
     ) -> None:
         """``reviewer`` is the model that reviews imported cases like a senior QA; without
-        one the review uses the fixed rules only."""
+        one the review uses the fixed rules only. ``reader``: a fast one for headings."""
         self._reviewer = reviewer
+        self._reader = reader or reviewer
         self._home = home
         self._projects = ProjectStore(home)
         self._tasks = tasks
@@ -347,14 +349,14 @@ class QAService:
         person wrote them). Importing the same file again replaces the earlier copy.
         Headings the rules do not know are read by the model (with ``sink``)."""
         mapper: Callable[[str], str] | None = None
-        if self._reviewer is not None and sink is not None:
-            reviewer, progress = self._reviewer, sink
+        if self._reader is not None and sink is not None:
+            reader, progress = self._reader, sink
 
             def read_headings(prompt: str) -> str:
                 progress.publish(
                     ProgressEvent(kind="qa.import", message="reading the headings with the model")
                 )
-                answer = reviewer(progress).complete([Message(role="user", content=prompt)], [])
+                answer = reader(progress).complete([Message(role="user", content=prompt)], [])
                 return answer.message.content or ""
 
             mapper = read_headings
@@ -942,7 +944,7 @@ class QAService:
 
         report, _cases, out = self._with(project_name, build)
         index = render_qa(report, out)
-        data = self._doc_data(project_name, batch=report.batch)
+        data = self.doc_data(project_name, batch=report.batch)
         excel_tpl, _ = templates(self._home / "templates")
         excel = fill_excel(excel_tpl, out / f"{project_name}-test-run.xlsx", data)
         return str(index), str(excel)
@@ -953,7 +955,7 @@ class QAService:
         kind = fmt.lower().strip()
         if kind not in ("excel", "xlsx", "word", "docx"):
             raise ConfigError("Export as excel or word.")
-        data = self._doc_data(project_name)
+        data = self.doc_data(project_name)
         if not data.tables["tc"] and not data.tables["bug"]:
             raise NotFoundError("No test cases yet. Design some first.")
         excel_tpl, word_tpl = templates(self._home / "templates")
@@ -962,7 +964,9 @@ class QAService:
             return str(fill_word(word_tpl, folder / f"{project_name}-test-cases.docx", data))
         return str(fill_excel(excel_tpl, folder / f"{project_name}-test-cases.xlsx", data))
 
-    def _doc_data(self, project_name: str, batch: str = "") -> QaDocData:
+    def doc_data(self, project_name: str, batch: str = "") -> QaDocData:
+        """Every number and row a QA document may show, from the records only (rule 6)."""
+
         def build(p: Project) -> QaDocData:
             store = CaseStore(p.db)
             runs = store.runs(batch=batch) if batch else store.runs()

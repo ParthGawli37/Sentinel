@@ -55,8 +55,8 @@ def test_the_bug_list_is_a_table_worst_first(tmp_path: Path) -> None:
 
     box = _view(chat.welcome(session))
     assert box.first_only and box.facts[0].name == "Project"
-    assert box.facts[-2].value.text == "2 bugs (1 not checked yet)"
-    assert box.facts[-1].value.text.startswith("1) ")
+    assert box.facts[-3].value.text == "2 bugs (1 not checked yet)"
+    assert box.facts[-2].name == "Next" and box.facts[-2].value.text.endswith("?")
 
 
 def test_cases_and_a_run_as_tables(tmp_path: Path) -> None:
