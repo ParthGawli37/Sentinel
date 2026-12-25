@@ -87,8 +87,10 @@ ROLE_LINE = """
    You are checking it as the role "{role}": `browser_login` uses that role's saved
    login (if the form has a role list, give its ID as role_element). If this role can
    open a page it should not reach (for example admin pages for a non-admin role),
-   record it as a finding. If you see a roles and permissions page, compare it with
-   what this role can see and record every difference."""
+   record it as a finding. If you see a roles and permissions page, pick each
+   role in its list in turn (this changes nothing until Save, which you never press), write
+   what each may do in `usage`, then compare it with what this role can see and record
+   every difference."""
 
 # Actions that only move around or show something; typing, uploads and dragging are
 # never safe here. Clicks are checked once more on the element's words below.
