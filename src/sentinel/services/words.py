@@ -135,6 +135,13 @@ _ROUTES: list[tuple[re.Pattern[str], str]] = [
     (_one(r"(?:show|list|what\s+are)(?:\s+me)?\s+(?:the\s+|my\s+)?(?:test\s+)?cases\??"), "/cases"),
     (
         _one(
+            r"(?:show|list)(?:\s+me)?\s+(?:(?:the|all|every|all\s+the)\s+)?steps?"
+            r"(?:\s+of\s+(?:(?:the|all|every|all\s+the)\s+)?(?:test\s+)?cases?)?\??"
+        ),
+        "/cases steps",
+    ),
+    (
+        _one(
             r"approve\s+(?:them(?:\s+all)?|all|everything|all\s+(?:the\s+)?(?:test\s+)?cases|the\s+cases)"
         ),
         "/approve all",

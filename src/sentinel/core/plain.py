@@ -82,7 +82,8 @@ _RULE_ROW = re.compile(r"^\|?[\s:|-]*-[\s:|-]*\|?$")
 
 def speakable(text: str, *, done: bool = True) -> str:
     """Chat prose that also reads well aloud (ADR-041): a table becomes one line per row
-    ("0: below the minimum, should reject"), and heading and bold marks go. With
+    ("0: below the minimum, should reject"), a heading becomes a line that ends with ":",
+    and bold marks go. With
     ``done=False`` the text is still being written: whatever could still change (the last
     word, an unfinished table row) is held back, so each result starts with the last."""
     if not done:
@@ -92,7 +93,10 @@ def speakable(text: str, *, done: bool = True) -> str:
     for i, line in enumerate(lines):
         row = line.strip()
         if not row.startswith("|"):
-            out.append(re.sub(r"^\s*#+\s+", "", line).replace("**", ""))
+            words = re.sub(r"^\s*#+\s+", "", line).replace("**", "")
+            if words != line.replace("**", "") and (done or i + 1 < len(lines)):
+                words = words.rstrip(" :") + ":"
+            out.append(words)
             continue
         ended = done or i + 1 < len(lines)  # this row is complete
         after = lines[i + 1].strip() if i + 1 < len(lines) else ""

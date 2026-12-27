@@ -167,8 +167,9 @@ def picture(
         out.append(
             Suggestion(
                 rank=Rank.BROKEN,
-                label=f"Run {case_id} again ({_short(title.get(case_id, ''), 40)})",
-                why=f"it {run.status.value} {_ago(run.created_at, now)}: {_short(run.actual, 60)}",
+                label=f"Run {case_id} again",
+                why=f"{_short(title.get(case_id, ''), 40)}. It {run.status.value} "
+                f"{_ago(run.created_at, now)}, {_short(run.actual, 60)}",
                 command=f"/runcases {case_id}",
             )
         )
@@ -177,8 +178,9 @@ def picture(
         out.append(
             Suggestion(
                 rank=Rank.BROKEN if f.severity in serious else Rank.NOT_RECHECKED,
-                label=f"Check {f.code} again: {_short(f.title, 50)}",
-                why=f"{f.severity.value} bug found {_ago(f.created_at, now)}, not re-checked yet",
+                label=f"Check {f.code} again",
+                why=f"{_short(f.title, 60)}. {f.severity.value.capitalize()} bug, "
+                "not checked again yet",
                 command=f"/recheck {f.code}",
             )
         )
@@ -204,8 +206,9 @@ def picture(
         out.append(
             Suggestion(
                 rank=Rank.NEVER_TESTED,
-                label=f"Run the {len(never_run)} approved case(s) never run",
-                why=f"{', '.join(never_run[:3])} approved but never run",
+                label="Run the new cases",
+                why=f"Approved but never run: {', '.join(never_run[:3])}"
+                + (f" and {len(never_run) - 3} more" if len(never_run) > 3 else ""),
                 command="/runcases " + " ".join(never_run[:10]),
             )
         )
@@ -213,8 +216,8 @@ def picture(
         out.append(
             Suggestion(
                 rank=Rank.NEVER_TESTED,
-                label=f"Approve and run the {pic.drafts} draft case(s)",
-                why="written but not run yet",
+                label="Run the draft cases",
+                why=f"{pic.drafts} written but not run yet; a run approves them",
                 command="/runall",
             )
         )
@@ -231,8 +234,8 @@ def picture(
         out.append(
             Suggestion(
                 rank=Rank.NEVER_TESTED,
-                label="Learn the next part of the menu",
-                why=f"{menu_left} menu item(s) not explored yet",
+                label="Learn more of the menu",
+                why=f"{menu_left} not explored yet",
                 command="/explore",
             )
         )

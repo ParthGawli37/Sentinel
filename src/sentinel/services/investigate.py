@@ -61,7 +61,8 @@ You are checking it on your own, look-only. Nobody gave you a test; find out.
 5. Learn the site as you go, to guide people later: on each module's main page call
    `save_workflow` with what it is (module), why it is there (purpose: what users do
    there), how it is used (steps, fields, buttons), whom it is for (roles: {whom}) and
-   the rules you saw (required fields, limits, messages).
+   the rules you saw (required fields, limits, messages). In `usage` write one line per
+   role: when they come here, what for, and how.
 6. Record every defect you saw with `record_finding` (steps, expected, actual, the
    evidence of the step that showed it). Only what you saw, never a guess.
 Never type into forms, submit, save, send, delete, pay or log out: those are refused.
@@ -86,8 +87,10 @@ ROLE_LINE = """
    You are checking it as the role "{role}": `browser_login` uses that role's saved
    login (if the form has a role list, give its ID as role_element). If this role can
    open a page it should not reach (for example admin pages for a non-admin role),
-   record it as a finding. If you see a roles and permissions page, compare it with
-   what this role can see and record every difference."""
+   record it as a finding. If you see a roles and permissions page, pick each
+   role in its list in turn (this changes nothing until Save, which you never press), write
+   what each may do in `usage`, then compare it with what this role can see and record
+   every difference."""
 
 # Actions that only move around or show something; typing, uploads and dragging are
 # never safe here. Clicks are checked once more on the element's words below.

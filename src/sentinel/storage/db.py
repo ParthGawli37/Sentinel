@@ -226,6 +226,8 @@ ADDED_COLUMNS = [
     ("test_cases", "role", "TEXT NOT NULL DEFAULT ''"),  # the role login it runs as
     ("workflows", "roles", "TEXT NOT NULL DEFAULT '[]'"),  # ADR-033: whom
     ("workflows", "rules", "TEXT NOT NULL DEFAULT '[]'"),  # rules and messages seen
+    ("workflows", "handoffs", "TEXT NOT NULL DEFAULT '[]'"),  # ADR-056: who acts next
+    ("workflows", "usage", "TEXT NOT NULL DEFAULT '[]'"),  # when, why and how, per role
     ("findings", "number", "INTEGER NOT NULL DEFAULT 0"),  # ADR-044: BUG-01
     ("findings", "same_as", "TEXT NOT NULL DEFAULT ''"),  # the first record of the same bug
 ]

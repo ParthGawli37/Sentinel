@@ -29,6 +29,7 @@ class Topic(StrEnum):
     ENVIRONMENT = "environment"
     DATA = "data"
     DECISION = "decision"
+    USERS = "users"  # who uses the app and what they come for (ADR-056)
     RESULT = "result"  # something said about results: compared with the records, never used
 
 
@@ -44,6 +45,7 @@ LABELS = {
     Topic.ENVIRONMENT: "test environment",
     Topic.DATA: "test data",
     Topic.DECISION: "decided",
+    Topic.USERS: "who uses the app",
     Topic.RESULT: "you said",
 }
 
@@ -131,6 +133,11 @@ class DiscussionStore:
     def _ended(self, note_id: int) -> int:
         rows = self._db.query("SELECT ended FROM talk_notes WHERE id = ?", (note_id,))
         return int(rows[0]["ended"]) if rows else 0
+
+    def people(self) -> str:
+        """Who uses the app, as the person told it, for the prompts of a run; "" if unsaid."""
+        said = [f"- {n.text}" for n in self.notes() if n.topic is Topic.USERS]
+        return "\n".join(["Who uses this app, as the tester told it:", *said]) if said else ""
 
     # -- the talk itself ----------------------------------------------------------------
     def talk(self, after: int = 0) -> list[ChatMessage]:
