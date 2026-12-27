@@ -34,6 +34,7 @@ from sentinel.llm.client import LLMClient
 from sentinel.llm.providers import get_provider
 from sentinel.llm.router import Router
 from sentinel.llm.types import Message
+from sentinel.playbooks import Playbook, Playbooks, for_chat
 from sentinel.policy.engine import EnvClass, Permission
 from sentinel.ports.contracts import (
     ApprovalDecision,
@@ -232,6 +233,8 @@ Never tell the person to type a /command: say it in words ("say: save a login fo
 Tenant"). The /commands are only for your JSON.
 Sentinel itself saves test scenarios (TS) and test cases (TC) as Excel or Word files:
 for that, offer /export excel or /export word; never make a task to export.
+
+Ways of testing you have a written method for: {methods}.
 
 When you are asked for "options", reply with {{"type": "answer", "text": "...",
 "options": [...]}}: 2 to 4 choices, best first:
@@ -634,6 +637,9 @@ HELP_WORDS = """Just tell me in your own words. For example:
   Test        "write test cases for Bills", "run all the cases", "run TC-02 and TC-05",
               "use my file C:\\QA\\cases.xlsx", "lock these cases as Release 1.4",
               "test Bills and Complaints on autopilot"
+  Know-how    "what should I test first?" with the list of changes, "write a bug report:
+              Save does nothing at 100", "what do I retest after this fix?", "which values
+              for age 18 to 60?", "write my daily status", "C:\\QA\\my-way.md is a playbook"
   Documents   talk about the release, what matters and who approves; I note it. Then "write
               the test plan" (Word), "what have you noted?", "forget note 2"
   Improve     "what features should we add or improve? compare with NAME", "drop 3",
@@ -860,6 +866,13 @@ _APK_FILE = re.compile(
 # Notes about the app ("C:\Users\me\about-the-app.md"): who uses it and how (ADR-056).
 _BRIEF_FILE = re.compile(
     r"""(?P<q>["'])?(?P<path>(?:[A-Za-z]:[\\/]|[~.]?/|\\\\)[^"'<>|\n]*?\.(?:md|txt))(?P=q)?(?=\s|$|[.,;])""",
+    re.IGNORECASE,
+)
+_PLAYBOOK = re.compile(r"\bplaybooks?\b", re.IGNORECASE)
+# An order that is done by writing the answer ("write a bug report: ..."), not by a run.
+_WRITE_IT = re.compile(
+    r"^\W*(?:(?:please|pls|can\s+you|could\s+you|now|help\s+me|i\s+(?:want|need)(?:\s+you)?\s+to)\s+)*"
+    r"(?:write|draft|prepare|make|create|give|plan|prioriti[sz]e|rate|report|log|raise|list)\b",
     re.IGNORECASE,
 )
 _SLASH_COMMAND = re.compile(r"^/[A-Za-z-]+(?:\s|$)")  # "/import X", not "/home/me/x.csv"
@@ -1321,6 +1334,7 @@ class ChatService:
         self._investigate = investigate
         self._projects = ProjectStore(home)
         self._settings = SettingsStore(home)
+        self._playbooks = Playbooks(home)
         self._llm = llm  # the fast model
         self._thinker = thinker  # the powerful one, for a demanding question (ADR-054)
         self._tasks = tasks
@@ -2246,6 +2260,8 @@ class ChatService:
                 reply = self._command(session, f"/import {path}", approvals, sink, grants, cancel)
             elif session.project and (about := _BRIEF_FILE.search(text)):
                 path = Path(about.group("path").strip()).expanduser()
+                if _PLAYBOOK.search(text):  # a way of testing, for every app (ADR-057)
+                    return self._said(session, self._learn_playbook(path))
                 said = self._with(session.project, lambda p: save_brief(p.root, path))
                 reply = ChatReply(kind="command", text=said)
             elif steps := ordered_steps(text):
@@ -2335,11 +2351,13 @@ class ChatService:
         saved: bool,
         hard: bool = False,
         live_text: bool = True,
+        books: Sequence[Playbook] = (),
     ) -> Intent | ChatReply:
         history = self._with(session.project, lambda p: CaseStore(p.db).messages(session.id, 20))
         if saved:
             history = history[:-1]  # this turn's text, added below
-        messages = [Message(role="system", content=self.context(session.project, session.shown))]
+        context = self.context(session.project, session.shown) + for_chat(books)
+        messages = [Message(role="system", content=context)]
         for m in history:
             role: Literal["user", "assistant"] = "user" if m.role == "user" else "assistant"
             messages.append(Message(role=role, content=m.text))
@@ -2380,9 +2398,14 @@ class ChatService:
             intent = Intent(type="explore")
             return self._act(session, intent, approvals, sink, grants, cancel)
         # An answer to an order is held back until it is sure that no work was asked for.
-        order = is_order(text)
+        # How to do what is asked, from the playbooks; no model is asked for it (ADR-057).
+        books = self._playbooks.pick(spelled_right(text))
+        order = is_order(text) and not (
+            books and books[0].words_only and _WRITE_IT.match(spelled_right(text))
+        )
+        hard = demanding(text) or any(b.hard for b in books[:1])
         intent = self._model(
-            session, text, sink, saved=True, hard=demanding(text), live_text=not order
+            session, text, sink, saved=True, hard=hard, live_text=not order, books=books
         )
         if isinstance(intent, ChatReply):
             return intent
@@ -2509,6 +2532,16 @@ class ChatService:
         if intent.type == "steps":
             return self._steps(session, intent, said_role)
         return self._act(session, intent, approvals, sink, grants, cancel, said=text)
+
+    def _learn_playbook(self, path: Path) -> ChatReply:
+        try:
+            book = self._playbooks.add(path)
+        except (SentinelError, OSError) as exc:
+            return ChatReply(kind="error", text=str(exc))
+        return ChatReply(
+            kind="command",
+            text=f'I learned "{book.title}". I follow it when you mention: {", ".join(book.when)}.',
+        )
 
     def _look_up(
         self,
@@ -3505,6 +3538,13 @@ class ChatService:
             cancel=cancel,
             max_steps=self.TASK_STEPS,
             role=role,
+            playbooks=[
+                b.name
+                for b in self._playbooks.pick(spelled_right(f"{said}\n{instruction}"), 3)
+                if not b.words_only
+            ][:2]
+            if said
+            else (),
         )
         verdict = {True: "passed", False: "failed", None: r.status.value}[r.passed]
         found = self._findings.list(session.project, r.task_id)
@@ -4479,6 +4519,7 @@ class ChatService:
             steps = history.steps(recent[0].id)[-15:] if recent else []
             return SYSTEM_PROMPT.format(
                 terms=QA_TERMS,
+                methods=self._playbooks.titles(),
                 people="\n\n".join(
                     t for t in (DiscussionStore(p.db).people(), read_brief(p.root)) if t
                 )

@@ -196,7 +196,11 @@ class Agent:
         targets: list[str],
         cancel: CancellationToken,
         knowledge: str = "",
+        method: str = "",
     ) -> AgentResult:
+        """``method``: how to do this kind of work, from the playbooks (ADR-057)."""
+        if method:
+            instruction = f"{instruction}\n\n{method}"
         try:
             return self._run(task_id, instruction, project, targets, cancel, knowledge)
         except ProviderError as exc:

@@ -72,6 +72,7 @@ strict = [
     "src/sentinel/runtime",
     "src/sentinel/reporting",
     "src/sentinel/storage",
+    "src/sentinel/playbooks",
 ]
 
 [tool.pytest.ini_options]
