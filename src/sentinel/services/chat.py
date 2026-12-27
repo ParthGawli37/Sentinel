@@ -34,6 +34,7 @@ from sentinel.llm.client import LLMClient
 from sentinel.llm.providers import get_provider
 from sentinel.llm.router import Router
 from sentinel.llm.types import Message
+from sentinel.playbooks import Playbook, Playbooks, for_chat
 from sentinel.policy.engine import EnvClass, Permission
 from sentinel.ports.contracts import (
     ApprovalDecision,
@@ -73,6 +74,13 @@ from sentinel.services.schedules import ScheduleService
 from sentinel.services.tasks import TaskResult, TaskService
 from sentinel.services.typeahead import JOBS, TypeAhead, spelled_right
 from sentinel.services.typed_login import HIDDEN, asks_for_more, find_password, find_user, hide
+from sentinel.services.understand import (
+    QA_TERMS,
+    READ_PROMPT,
+    is_order,
+    learn_all,
+    people_said,
+)
 from sentinel.services.view import Cell, Fact, Standing, Tone, View
 from sentinel.services.words import (
     idea_orders,
@@ -81,7 +89,15 @@ from sentinel.services.words import (
     plan_command,
     recommend_command,
 )
-from sentinel.workspace.knowledge import KnowledgeStore, NavItem, NavStatus, matches
+from sentinel.workspace.brief import read_brief, save_brief
+from sentinel.workspace.knowledge import (
+    ENDS_SESSION,
+    KnowledgeStore,
+    NavItem,
+    NavStatus,
+    Workflow,
+    matches,
+)
 from sentinel.workspace.logins import LoginStore
 from sentinel.workspace.profiles import Project, ProjectProfile, ProjectStore, Target
 from sentinel.workspace.settings import SettingsStore
@@ -99,6 +115,10 @@ in one short line ("boundary values: test 0, 1 and the maximum"; "negative test:
 password must show an error") so they learn it. Ask them a question back when that
 teaches more than the answer. Be kind and specific, never preachy. A challenge is
 advice only: steps they type are still done exactly as typed.
+You speak for the people who use the app too: they are who it has to please. Know each kind
+of user, what they come to get done and what would stop or annoy them. When you judge a
+page, a bug or a test idea, say what it means for them, not only for QA.
+{people}
 About this app (what it does, its limits, its bugs, how good it is), answer only from the
 records below and the conversation, and build the answer on real findings and cases from
 them. If they do not say, say you do not know and offer to find out on the site.
@@ -128,7 +148,8 @@ NOTE: topic | the fact, in their words, short
 Topics: schedule (dates, the release), in_scope, out_of_scope, risk (what matters or worries
 them most), approver, tester, entry (ready before testing starts), exit (must pass before
 release), environment (browsers, devices), data (test data), decision (anything else decided
-about testing), result (they say something was tested, passed or failed).
+about testing), users (who uses the app and what they need), result (they say something was
+tested, passed or failed).
 Never note your own ideas, a question, or something to do in the app now. To correct a note
 from "Noted so far", use its number: "NOTE 3: schedule | release on Monday". To drop one:
 "NOTE 3: forget". These lines are shown to the person as notes, so do not mention them.
@@ -183,6 +204,10 @@ from "Noted so far", use its number: "NOTE 3: schedule | release on Monday". To 
   Friday's release" -> /testplan. "what did you note?" -> /notes. "/same BUG-01
   BUG-04" keeps two entries of one bug as one: propose it when two bugs in the list are
   clearly the same thing.
+What the person means, in a tester's words:
+{terms}
+An order is work, also when the records below already say something about it: "learn this
+site" means go and look now, not repeat what you know. Reply with its JSON object.
 You test the app; you cannot change its code. When they ask you to fix bugs, use /fix:
 it says so, ranks the bugs and offers what you can do (check them, write them up).
 When the person names a role ("as Tenant", "log in as the society manager", "for
@@ -208,6 +233,8 @@ Never tell the person to type a /command: say it in words ("say: save a login fo
 Tenant"). The /commands are only for your JSON.
 Sentinel itself saves test scenarios (TS) and test cases (TC) as Excel or Word files:
 for that, offer /export excel or /export word; never make a task to export.
+
+Ways of testing you have a written method for: {methods}.
 
 When you are asked for "options", reply with {{"type": "answer", "text": "...",
 "options": [...]}}: 2 to 4 choices, best first:
@@ -309,8 +336,8 @@ You: It is checking that yesterday's work still works after today's change. Code
 an old house: you fix the kitchen tap and the bathroom light goes out. So after every fix
 you run a small set of old tests again, starting with whatever sits closest to the change.
 What changed last in this app?
-Person: test the orders page
-You: Happily. "Orders" is a big word, though. What worries you about it?
+Person: not sure what matters on the orders page
+You: Start with what would hurt most if it broke quietly. What worries you about it?
 PICK: Creating an order | Totals and discounts | Who can see whose orders | All of it"""
 
 EXPLORE_PROMPT = """Map how people use this app: {area}.
@@ -341,11 +368,16 @@ ITEM_PROMPT = """Explore one item of the navigation map: {path} (item {position}
 {where}1. Open it by clicking it in the navigation{via}. Look at its main page, then open
    each of its tabs once. Do not save, submit or delete anything.
 2. Call `save_workflow` with module = "{path}": its page, what users do there every
-   day, the workflow steps, tabs, fields and buttons.
+   day, the workflow steps, tabs, fields and buttons. In `purpose` say which kind of user
+   comes here and what they want to get done; in `roles`, who uses it. The page's own
+   intro line, column headings and status names (Submitted, Approved, Reversed) tell you
+   what it is for and who acts next: put that in `handoffs`. In `usage` write one line for
+   each kind of user: when they come here, what for, and how they do it.
 3. Call `finish` (passed = true). Stop there: the other items are explored next, in
    order, one at a time.
-If it cannot be opened, or it only logs out or leaves the app, call `skip_menu_item`
-with the reason instead of `save_workflow`, then `finish`.
+If it cannot be opened, says you have no access, or only logs out or leaves the app, call
+`skip_menu_item` with the reason instead of `save_workflow`, then `finish`. For no access,
+name the role you are signed in as.
 The browser keeps the login from earlier runs; log in only if a login form is shown."""
 
 SCOPE = """
@@ -537,6 +569,7 @@ _EXPLORE_ALL = {
     "all", "every", "each", "everything", "module", "modules", "menu", "menus", "page",
     "pages", "the", "app", "site", "and", "main", "navigation", "whole", "full", "entire",
     "sub", "submenu", "submenus", "items", "item", "explore", "from", "start", "next",
+    "website", "application", "software", "how", "works", "this",
 }  # fmt: skip
 
 SCOUT_PROMPT = """First look at {url} (read-only).
@@ -599,11 +632,14 @@ HELP_WORDS = """Just tell me in your own words. For example:
   Do things   type the steps in order: "open the site, log in, pick Smoke Society, then
               search Demo". Or paste a message from a colleague: "pls check bill
               generation as society manager", then "do it", "show me" or "guide me"
-  Learn       "learn the menu", "explore Bills", "what workflows have you learned",
-              "how do I raise a complaint?", "who can approve bills?"
+  Learn       "learn everything about this site", "explore Bills", "what workflows have
+              you learned", "how do I raise a complaint?", "who can approve bills?"
   Test        "write test cases for Bills", "run all the cases", "run TC-02 and TC-05",
               "use my file C:\\QA\\cases.xlsx", "lock these cases as Release 1.4",
               "test Bills and Complaints on autopilot"
+  Know-how    "what should I test first?" with the list of changes, "write a bug report:
+              Save does nothing at 100", "what do I retest after this fix?", "which values
+              for age 18 to 60?", "write my daily status", "C:\\QA\\my-way.md is a playbook"
   Documents   talk about the release, what matters and who approves; I note it. Then "write
               the test plan" (Word), "what have you noted?", "forget note 2"
   Improve     "what features should we add or improve? compare with NAME", "drop 3",
@@ -825,6 +861,18 @@ _CASE_FILE = re.compile(
 # An Android app file, typed or dragged into the window ("C:\Users\me\Downloads\a.apk")
 _APK_FILE = re.compile(
     r"""(?P<q>["'])?(?P<path>(?:[A-Za-z]:[\\/]|[~.]?/|\\\\)[^"'<>|\n]*?\.apk)(?P=q)?(?=\s|$|[.,;])""",
+    re.IGNORECASE,
+)
+# Notes about the app ("C:\Users\me\about-the-app.md"): who uses it and how (ADR-056).
+_BRIEF_FILE = re.compile(
+    r"""(?P<q>["'])?(?P<path>(?:[A-Za-z]:[\\/]|[~.]?/|\\\\)[^"'<>|\n]*?\.(?:md|txt))(?P=q)?(?=\s|$|[.,;])""",
+    re.IGNORECASE,
+)
+_PLAYBOOK = re.compile(r"\bplaybooks?\b", re.IGNORECASE)
+# An order that is done by writing the answer ("write a bug report: ..."), not by a run.
+_WRITE_IT = re.compile(
+    r"^\W*(?:(?:please|pls|can\s+you|could\s+you|now|help\s+me|i\s+(?:want|need)(?:\s+you)?\s+to)\s+)*"
+    r"(?:write|draft|prepare|make|create|give|plan|prioriti[sz]e|rate|report|log|raise|list)\b",
     re.IGNORECASE,
 )
 _SLASH_COMMAND = re.compile(r"^/[A-Za-z-]+(?:\s|$)")  # "/import X", not "/home/me/x.csv"
@@ -1286,6 +1334,7 @@ class ChatService:
         self._investigate = investigate
         self._projects = ProjectStore(home)
         self._settings = SettingsStore(home)
+        self._playbooks = Playbooks(home)
         self._llm = llm  # the fast model
         self._thinker = thinker  # the powerful one, for a demanding question (ADR-054)
         self._tasks = tasks
@@ -2200,7 +2249,8 @@ class ChatService:
             elif apk:
                 reply = self._apk(session, apk.group("path").strip(), approvals, sink, cancel)
             elif text.startswith("/") and (
-                _SLASH_COMMAND.match(text) or not _CASE_FILE.match(text)
+                _SLASH_COMMAND.match(text)
+                or not (_CASE_FILE.match(text) or _BRIEF_FILE.match(text))
             ):
                 reply = self._command(session, text, approvals, sink, grants, cancel)
             elif file := _CASE_FILE.search(text):
@@ -2208,6 +2258,12 @@ class ChatService:
                 # runs only after the person picks how.
                 path = file.group("path").strip()
                 reply = self._command(session, f"/import {path}", approvals, sink, grants, cancel)
+            elif session.project and (about := _BRIEF_FILE.search(text)):
+                path = Path(about.group("path").strip()).expanduser()
+                if _PLAYBOOK.search(text):  # a way of testing, for every app (ADR-057)
+                    return self._said(session, self._learn_playbook(path))
+                said = self._with(session.project, lambda p: save_brief(p.root, path))
+                reply = ChatReply(kind="command", text=said)
             elif steps := ordered_steps(text):
                 reply = self._do_steps(session, text, steps, approvals, sink, grants, cancel)
             elif not session.project:
@@ -2294,11 +2350,14 @@ class ChatService:
         *,
         saved: bool,
         hard: bool = False,
+        live_text: bool = True,
+        books: Sequence[Playbook] = (),
     ) -> Intent | ChatReply:
         history = self._with(session.project, lambda p: CaseStore(p.db).messages(session.id, 20))
         if saved:
             history = history[:-1]  # this turn's text, added below
-        messages = [Message(role="system", content=self.context(session.project, session.shown))]
+        context = self.context(session.project, session.shown) + for_chat(books)
+        messages = [Message(role="system", content=context)]
         for m in history:
             role: Literal["user", "assistant"] = "user" if m.role == "user" else "assistant"
             messages.append(Message(role=role, content=m.text))
@@ -2311,7 +2370,9 @@ class ChatService:
             client = (think or self._llm)(sink)
             if think is not None:
                 sink.publish(ProgressEvent(kind="chat.thinking", message=_name(client)))
-            if saved and isinstance(client, Router):  # words appear as they are written (ADR-040)
+            if (
+                saved and live_text and isinstance(client, Router)
+            ):  # words appear as they are written (ADR-040)
                 raw = client.complete(messages, [], on_text=live.feed).message.content
             else:
                 raw = client.complete(messages, []).message.content
@@ -2333,10 +2394,28 @@ class ChatService:
     ) -> ChatReply:
         if self._research is not None and _WEB_ASKED.search(text):
             return self._look_up(session, text, "", sink, cancel)
-        intent = self._model(session, text, sink, saved=True, hard=demanding(text))
+        if learn_all(text):  # no model needed to know what this asks (ADR-056)
+            intent = Intent(type="explore")
+            return self._act(session, intent, approvals, sink, grants, cancel)
+        # An answer to an order is held back until it is sure that no work was asked for.
+        # How to do what is asked, from the playbooks; no model is asked for it (ADR-057).
+        books = self._playbooks.pick(spelled_right(text))
+        order = is_order(text) and not (
+            books and books[0].words_only and _WRITE_IT.match(spelled_right(text))
+        )
+        hard = demanding(text) or any(b.hard for b in books[:1])
+        intent = self._model(
+            session, text, sink, saved=True, hard=hard, live_text=not order, books=books
+        )
         if isinstance(intent, ChatReply):
             return intent
+        talked = intent.type == "answer" and not _EXCUSE.search(intent.text)
+        if order and talked and (meant := self._read(session, text, sink)):
+            meant.notes, intent = intent.notes, meant
         noted = ""
+        if people := people_said(text):  # kept as told, whatever the model noted (ADR-056)
+            others = [n for n in intent.notes if n.topic is not Topic.USERS]
+            intent.notes = [*others, Draft(topic=Topic.USERS, text=people)]
         if self._documents is not None and intent.notes:
             noted = noted_line(self._documents.note(session.project, intent.notes))
         if noted and intent.type == "answer" and not intent.text:
@@ -2348,6 +2427,51 @@ class ChatService:
                 session.streamed += f"\n\n{noted}"
             reply.text = f"{reply.text}\n\n{noted}"
         return reply
+
+    def _read(self, session: ChatSession, text: str, sink: ProgressSink) -> Intent | None:
+        """The fast model only talked about an order: ask the powerful one what work the
+        person wants done (ADR-056). None: words were right after all, or nobody answered."""
+
+        def ask(p: Project) -> str:
+            store = KnowledgeStore(p.db)
+            said = CaseStore(p.db).messages(session.id, 5)[:-1]
+            bugs = [b for b in FindingStore(p.db).bugs() if b.status is not Verification.REJECTED]
+            return READ_PROMPT.format(
+                terms=QA_TERMS,
+                project=p.profile.name,
+                roles=", ".join(p.profile.roles) or "(none)",
+                people=DiscussionStore(p.db).people() or "(not told yet)",
+                menu=", ".join(i.path for i in store.navigation()[:60]) or "(not learned yet)",
+                cases=len(CaseStore(p.db).list()),
+                bugs=", ".join(b.code for b in bugs[:30]) or "(none)",
+                before="\n".join(f"{m.role}: {' '.join(m.text.split())[:300]}" for m in said)
+                or "(nothing)",
+                text=text,
+            )
+
+        client = (self._thinker or self._llm)(sink)
+        prompt = self._with(session.project, ask)
+        try:
+            raw = client.complete([Message(role="user", content=prompt)], []).message.content
+        except ProviderError:
+            return None
+        match = _JSON.search(raw or "")
+        if match is None:
+            return None
+        try:
+            meant = Intent.model_validate(json.loads(match.group(0)))
+        except (ValueError, ValidationError):  # {"type": "talk"} ends here too
+            return None
+        verb = (meant.command.strip().split() or [""])[0].lstrip("/").lower()
+        needs = {
+            "task": meant.instruction.strip(),
+            "qa": meant.area.strip(),
+            "recheck": meant.finding.strip(),
+            "command": verb in SAID_COMMANDS,
+            "explore": True,
+            "investigate": True,
+        }
+        return meant if needs.get(meant.type) else None
 
     def _go_on(
         self,
@@ -2397,9 +2521,27 @@ class ChatService:
             return self._said_command(session, intent, approvals, sink, grants, cancel)
         said_role = intent.role
         intent.role = self.match_role(session.project, intent.role)
+        if (
+            intent.type in ("explore", "investigate")
+            and said_role
+            and not intent.role
+            and said_role.lower() in text.lower()
+            and not _NO_ROLE.search(said_role)
+        ):
+            return self._no_login(session, said_role, text)
         if intent.type == "steps":
             return self._steps(session, intent, said_role)
         return self._act(session, intent, approvals, sink, grants, cancel, said=text)
+
+    def _learn_playbook(self, path: Path) -> ChatReply:
+        try:
+            book = self._playbooks.add(path)
+        except (SentinelError, OSError) as exc:
+            return ChatReply(kind="error", text=str(exc))
+        return ChatReply(
+            kind="command",
+            text=f'I learned "{book.title}". I follow it when you mention: {", ".join(book.when)}.',
+        )
 
     def _look_up(
         self,
@@ -2486,8 +2628,13 @@ class ChatService:
     ) -> ChatReply:
         """Propose what the model understood; it starts only after a yes. ``said``: the
         person's own words, which are the limit of what a task may do (ADR-045)."""
-        if intent.type in ("task", "investigate"):
+        if intent.type in ("task", "investigate", "explore"):
             intent.role = intent.role or session.acting
+        learn, learn_what, learn_size = (
+            self._learn_plan(session.project, intent.area, intent.role)
+            if intent.type == "explore"
+            else (False, "", "")
+        )
         who = f" as {intent.role}" if intent.role else ""
         what = {
             "task": (
@@ -2505,11 +2652,11 @@ class ChatService:
                 f"up to {self.QA_CASES} cases",
             ),
             "explore": (
-                "explore and write down the workflows of",
-                intent.area,
-                "learn this part",
-                "goes through the menu and writes down how each page is used",
-                "",
+                f"learn how people use the app{who}",
+                learn_what,
+                "learn how people use it",
+                "opens the pages and writes down who uses them, for what and how",
+                learn_size,
             ),
             "recheck": (
                 "check this bug again",
@@ -2532,7 +2679,8 @@ class ChatService:
             return self._recheck(session, intent.finding, approvals, sink, grants, cancel)
         if intent.type in ("task", "qa", "explore") and not self._kind_known(session.project):
             verb = {"task": "/run", "qa": "/qa", "explore": "/explore"}[intent.type]
-            return self._kind_question(session, f"{verb} {what[1]}")
+            asked = intent.area if intent.type == "explore" else what[1]
+            return self._kind_question(session, f"{verb} {asked}".strip())
         answer = approvals.request(
             ApprovalRequest(
                 action=what[0],
@@ -2559,7 +2707,9 @@ class ChatService:
         if intent.type == "qa":
             return self._run_qa(session, intent.area, approvals, sink, grants, cancel)
         if intent.type == "explore":
-            return self._explore(session, intent.area, approvals, sink, grants, cancel)
+            return self._learn(
+                session, intent.area, approvals, sink, grants, cancel, role=intent.role, again=learn
+            )
         return self._recheck(session, intent.finding, approvals, sink, grants, cancel)
 
     # -- notes and documents (ADR-052) -----------------------------------------------
@@ -3388,6 +3538,13 @@ class ChatService:
             cancel=cancel,
             max_steps=self.TASK_STEPS,
             role=role,
+            playbooks=[
+                b.name
+                for b in self._playbooks.pick(spelled_right(f"{said}\n{instruction}"), 3)
+                if not b.words_only
+            ][:2]
+            if said
+            else (),
         )
         verdict = {True: "passed", False: "failed", None: r.status.value}[r.passed]
         found = self._findings.list(session.project, r.task_id)
@@ -3492,6 +3649,78 @@ class ChatService:
     EXPLORE_ITEMS = 60  # menu items per /explore; it resumes at the next one
     ITEM_TRIES = 2  # an item not written down after this many runs is skipped
 
+    def _learn_plan(self, project: str, area: str, role: str) -> tuple[bool, str, str]:
+        """What learning ``area`` ("" = everything) means now, for the one yes: whether
+        its pages were all learned before (then they are read again), what in words, and
+        how many pages."""
+        nav = self._with(project, lambda p: KnowledgeStore(p.db).navigation())
+        words = _area_words(area, nav)
+        items = [i for i in nav if i.note != ENDS_SESSION and matches(i, words)]
+        left = [i for i in items if i.status == NavStatus.PENDING]
+        again = bool(items) and not left
+        if not nav:
+            what = area or "every page: I read the menu first, then go through it in order"
+        elif words:
+            what = ", ".join(i.path for i in items[:8]) + (" and more" if len(items) > 8 else "")
+            if lost := [w for w in words if not any(matches(i, [w]) for i in items)]:
+                what += f". Not in the menu I know: {', '.join(lost)}"
+        else:
+            what = f"all {len(items)} pages of the menu, in order"
+            if again:
+                what += ", again from the top (I learned them before)"
+            elif len(left) < len(items):
+                what = f"the {len(left)} of {len(items)} menu pages I have not learned yet"
+            if _narrow(area):
+                what = f'"{area}" is not in the menu I know, so {what}'
+        what += ". I read the pages, I do not change data. Esc stops; next time I carry on."
+        if not words and self._learns_roles(project, role):
+            what += (
+                f" Then I look through it as each saved role ({', '.join(self.roles(project))}), "
+                f"up to {MAX_MINUTES:g} minutes in all, to see who can open what."
+            )
+        size = f"{len(left) or len(items)} pages" if items else ""
+        return again, what, size
+
+    def _learns_roles(self, project: str, role: str) -> bool:
+        return not role and self._investigate is not None and len(self.roles(project)) > 1
+
+    def _learn(
+        self,
+        session: ChatSession,
+        area: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+        *,
+        role: str = "",
+        again: bool = False,
+    ) -> ChatReply:
+        """Learn the app because the person said so: go and look, also at pages learned
+        before, then at what each saved role can open (ADR-056)."""
+        project = session.project
+        nav = self._with(project, lambda p: KnowledgeStore(p.db).navigation())
+        words = _area_words(area, nav)
+        if again:
+            self._with(project, lambda p: KnowledgeStore(p.db).restart_navigation(words))
+        roles = self.roles(project)
+        login = role
+        if roles and not role and not (self._logins and self._logins.get(project)):
+            login = roles[0]  # every login belongs to a role: the pages need one of them
+        reply = self._explore(session, area, approvals, sink, grants, cancel, login)
+        if words or (cancel is not None and cancel.cancelled):
+            return reply
+        if self._learns_roles(project, role) and self._investigate is not None:
+            seen = self._investigate.run(project, sink=sink, cancel=cancel)
+            reply.text += f"\n\nAs each role:\n{describe(seen)}"
+        elif self.has_login(project):
+            who = f"as {login}" if login else "with your one saved login"
+            reply.text += (
+                f"\nI learned it {who} only. Other roles may see other pages: save a login "
+                "for each and I can learn those too."
+            )
+        return reply
+
     def _explore(
         self,
         session: ChatSession,
@@ -3500,6 +3729,7 @@ class ChatService:
         sink: ProgressSink,
         grants: list[Permission],
         cancel: CancellationToken | None,
+        role: str = "",
     ) -> ChatReply:
         """Explore in the app's own order (ADR-016): read the whole navigation into a
         map first, then open one item per run, top to bottom with each module's
@@ -3520,6 +3750,7 @@ class ChatService:
                 cancel=cancel,
                 max_steps=steps,
                 report=False,
+                role=role,
             )
 
         if word == "restart":
@@ -3531,8 +3762,7 @@ class ChatService:
             nav = self._with(session.project, lambda p: KnowledgeStore(p.db).navigation())
             if not nav:  # no menu to read (or the model would not save it)
                 return self._explore_free(session, area, run)
-        words = [w for w in re.findall(r"\w{3,}", word) if w not in _EXPLORE_ALL]
-        words = words if any(m for m in nav if matches(m, words)) else []
+        words = _area_words(word, nav)
 
         tries: dict[int, int] = {}
         explored, finished, last = 0, False, None
@@ -3593,8 +3823,14 @@ class ChatService:
             f"{len(flows)} workflow(s) written down. In the app's order:",
             *nav,
         ]
+        if explored and flows:
+            lines += ["What people do there:", *(_flow_line(f) for f in flows[:20])]
+            if len(flows) > 20:
+                lines.append(f"- and {len(flows) - 20} more (in the workflows file)")
         if flows:
             lines.append(f"Workflows file: {path}")
+        if explored and flows and self._guide is not None:
+            lines.append(f"Site guide (what, why, how, whom): {self._guide.build(project)}")
         if last is not None and not finished:
             lines.append(f"Last run: {last.summary}")
         return ChatReply(
@@ -4282,6 +4518,12 @@ class ChatService:
             recent = history.list(1)
             steps = history.steps(recent[0].id)[-15:] if recent else []
             return SYSTEM_PROMPT.format(
+                terms=QA_TERMS,
+                methods=self._playbooks.titles(),
+                people="\n\n".join(
+                    t for t in (DiscussionStore(p.db).people(), read_brief(p.root)) if t
+                )
+                or "Nobody told you yet who the users are; ask once when it matters.",
                 project=p.profile.name,
                 login=(
                     "yes (the agent logs in with browser_login)"
@@ -4394,6 +4636,30 @@ def _parse_intent(raw: str) -> Intent:
         o.recommended = False
     intent.options = best + rest
     return intent
+
+
+def _narrow(area: str) -> list[str]:
+    """The words of ``area`` that name a part of the app ("the Bills module" -> bills)."""
+    return [w for w in re.findall(r"\w{3,}", area.lower()) if w not in _EXPLORE_ALL]
+
+
+def _area_words(area: str, nav: Sequence[NavItem]) -> list[str]:
+    """The words that pick menu items; none when no item has any of them."""
+    words = _narrow(area)
+    return words if any(matches(i, words) for i in nav) else []
+
+
+def _flow_line(flow: Workflow) -> str:
+    """One module in one line, from its saved workflow."""
+    line = f"- {flow.module}: {(flow.purpose or 'no purpose noted').rstrip('.')}."
+    if flow.steps:
+        line += f" Steps: {', then '.join(s.rstrip('.') for s in flow.steps[:5])}."
+    if flow.roles:
+        line += f" Used by: {', '.join(flow.roles)}."
+    if flow.handoffs:
+        line += f" Next: {'; '.join(h.rstrip('.') for h in flow.handoffs[:3])}."
+    line += "".join(f"\n  - {u}" for u in flow.usage)
+    return line
 
 
 def _codes(ideas: Sequence[Idea]) -> str:

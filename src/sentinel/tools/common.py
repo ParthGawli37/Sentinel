@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from sentinel.core.errors import NotFoundError
 from sentinel.policy.engine import Permission
@@ -57,7 +57,9 @@ class NoteArgs(BaseModel):
 class WorkflowArgs(BaseModel):
     module: str = Field(description="Module or page name as the navigation shows it.")
     url: str = Field(default="", description="URL of the module's main page.")
-    purpose: str = Field(default="", description="What users do here in their daily work.")
+    purpose: str = Field(
+        default="", description="Which users come here and what they want to get done."
+    )
     steps: list[str] = Field(
         default_factory=list[str],
         description="The everyday workflow, step by step (open X, fill Y, click Z, see W).",
@@ -77,9 +79,32 @@ class WorkflowArgs(BaseModel):
         description="Rules you saw: required fields, limits, formats and the messages shown.",
     )
 
-    @field_validator("steps", "tabs", "fields", "actions", "roles", "rules", mode="before")
+    handoffs: list[str] = Field(
+        default_factory=list[str],
+        description="Whose work this becomes next and where they see it, only if the page "
+        "shows it (e.g. 'a submitted payment waits for the manager in Reconciliation').",
+    )
+
+    usage: list[str] = Field(
+        default_factory=list[str],
+        description="One line for each kind of user, starting with the role: when they come "
+        "here, what for, and how (e.g. 'Tenant: when the monthly bill arrives, to pay it; "
+        "opens the bill and presses Pay').",
+    )
+
+    @field_validator(
+        "steps",
+        "tabs",
+        "fields",
+        "actions",
+        "roles",
+        "rules",
+        "handoffs",
+        "usage",
+        mode="before",
+    )
     @classmethod
-    def _lists(cls, value: object) -> object:
+    def _lists(cls, value: object, info: ValidationInfo) -> object:
         """A list sent as one string: split it into lines (or commas when one line)."""
         if isinstance(value, str):
             text = value.strip()
@@ -88,7 +113,9 @@ class WorkflowArgs(BaseModel):
                     return json.loads(text)
                 except ValueError:
                     pass
-            parts = text.splitlines() if "\n" in text else text.split(",")
+            parts = (
+                text.splitlines() if "\n" in text or info.field_name == "usage" else text.split(",")
+            )
             return [re.sub(r"^\s*(\d+[.)]|[-*•])\s*", "", p).strip() for p in parts if p.strip()]
         return value
 
