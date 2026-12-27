@@ -886,6 +886,12 @@ _SITE_WORDS = (
     (EnvClass.PRODUCTION, re.compile(r"\b(live|prod(uction)?|real users)\b", re.I)),
     (EnvClass.STAGING, re.compile(r"\b(test|testing|staging|stage|qa|dev|uat)\b", re.I)),
 )
+# In an order, "test" is the work ("test the login page"), not the kind of site.
+_NAMES_TEST_SITE = re.compile(
+    r"\b(?:staging|stage|qa|dev|uat)\b|^\W*test(?:ing)?\W*$|"
+    r"\btest(?:ing)?\s+(?:site|server|env(?:ironment)?|build|version|one)\b",
+    re.IGNORECASE,
+)
 _EXPORT_FILE = re.compile(r"\b(excel|xlsx|xls|spreadsheet|sheet|csv|word|docx|doc)\b", re.I)
 _EXPORT_VERB = re.compile(r"\b(export|save|download|file|give|need|want|send|make|create)\b", re.I)
 
@@ -3174,6 +3180,8 @@ class ChatService:
         """The person answered "what kind of site is it?" in words, not with a number."""
         url = session.pending_site
         env = next((e for e, words in _SITE_WORDS if words.search(text)), None)
+        if env is EnvClass.STAGING and is_order(text) and not _NAMES_TEST_SITE.search(text):
+            env = None  # never take a live site for a test site by the word "test" alone
         note = ""
         app = url.lower().endswith(".apk")
         if env is EnvClass.LOCAL and not app and not _is_local(url):
@@ -3184,13 +3192,20 @@ class ChatService:
         command = _INLINE_COMMAND.search(text)
         if command:  # "log me in and /explore ALL": the login is kept apart
             session.pending_request = command.group(0).strip()
-        elif env is None and (HIDDEN not in text or asks_for_more(text, find_user(text), "")):
+        elif (
+            env is None
+            and (HIDDEN not in text or asks_for_more(text, find_user(text), ""))
+            and not (_YES.match(text) or _NO.match(text))
+            # What they asked for is kept until they ask for something else.
+            and (not session.pending_request or is_order(text))
+        ):
             session.pending_request = text
         if env is None:
             reply = self._app_question(read_apk(Path(url))) if app else self._site_question(url)
             lead = f"Which kind of {'build' if app else 'site'} is it? Pick 1, 2 or 3."
             if session.pending_request:
-                lead += f" Then I'll offer to do what you asked: {session.pending_request}"
+                said = _asked_option(session.pending_request).about
+                lead += f" Then I'll offer to do what you asked: {said}"
             reply.text = lead + "\n" + reply.text
             return reply
         session.pending_site = ""

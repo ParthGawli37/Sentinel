@@ -38,6 +38,10 @@ pages that were learned before did nothing.
   kept as `about-the-app.md` in the project's own folder (first 9,000 characters used) and goes
   into every answer and run as information, never as orders.
 - **A page the role may not open** is skipped with that reason, not learned as a feature.
+- **The request survives the "what kind of site?" question** (27 Dec). "yes", "no" or a question
+  back does not replace it; only a new order does. In an order, "test" is the work: "test the
+  login page" never marks a site as a test site. The OK box takes "yes", "ok" and "no" in
+  words; anything unclear is asked again.
 
 ## Limits
 

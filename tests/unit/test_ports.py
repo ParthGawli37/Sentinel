@@ -81,6 +81,32 @@ def test_console_approval_yes_no_and_all(monkeypatch: pytest.MonkeyPatch) -> Non
     assert no.request(req("https://b.test/")) is ApprovalDecision.DENY
 
 
+@pytest.mark.parametrize(
+    ("typed", "allowed"),
+    [("yes", True), ("Yes.", True), ("ok", True), ("go ahead", True), ("always", True),
+     ("no", False), ("", False), ("nope", False)],
+)  # fmt: skip
+def test_the_ok_box_understands_words(
+    monkeypatch: pytest.MonkeyPatch, typed: str, allowed: bool
+) -> None:
+    from rich.console import Console
+
+    from sentinel.interfaces.cli.ports import ConsoleApprovalPort
+    from sentinel.ports import ApprovalDecision, ApprovalRequest
+
+    out = io.StringIO()
+    console = Console(file=out)
+    # Something that is no answer is asked again, never taken as a yes.
+    answers = iter(["yes but only the cart", typed])
+    monkeypatch.setattr(console, "input", lambda *_a, **_k: next(answers))  # type: ignore[misc]
+    ask = ApprovalRequest(
+        action="browser_click", target="https://a.test/x", permission="execute", reason="r"
+    )
+    got = ConsoleApprovalPort(console).request(ask)
+    assert got is (ApprovalDecision.ALLOW if allowed else ApprovalDecision.DENY)
+    assert "Please answer yes or no" in out.getvalue()
+
+
 def test_step_marks() -> None:
     from datetime import UTC, datetime
 
