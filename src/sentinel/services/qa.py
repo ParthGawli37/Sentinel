@@ -37,6 +37,7 @@ from sentinel.history.store import HistoryStore, TaskStatus
 from sentinel.history.suites import Suite, SuiteStore, ordered
 from sentinel.llm.client import LLMClient
 from sentinel.llm.types import Message
+from sentinel.playbooks import Playbooks, written
 from sentinel.policy.engine import EnvClass, Permission
 from sentinel.ports.contracts import (
     ApprovalDecision,
@@ -68,7 +69,9 @@ DESIGN_PROMPT = """QA design for this area: {area}
    `scenario`. Cover every module or page in the area: for each one at least one
    positive case (the happy path) and one negative case (validation, wrong or missing
    input, no permission), then edge cases. Write each step so a person could follow
-   it: page, field label, exact value. Give `steps` as a list.
+   it: page, field label, exact value. Give `steps` as a list. When the work of one person
+   goes on to another (sent for approval, paid, raised, assigned), add a case that checks
+   the other person sees it and can act on it, signed in as them.
 4. Do not execute the cases now. If you see an obvious bug, record it.
 5. Call `finish` with the scenarios you planned, one per line."""
 
@@ -202,6 +205,7 @@ class QAService:
         self._reader = reader or reviewer
         self._home = home
         self._projects = ProjectStore(home)
+        self._playbooks = Playbooks(home)
         self._tasks = tasks
 
     # -- Stage 1 + 2: assess and design ------------------------------------------
@@ -233,11 +237,18 @@ class QAService:
             max_steps=max_steps,
             extra_tools=extra,
             report=False,
+            playbooks=self._methods(area),
         )
         new = [c for c in self.cases(project_name) if c.id not in before]
         return DesignResult(
             task_id=result.task_id, status=result.status, cases=new, plan=result.summary
         )
+
+    def _methods(self, area: str) -> list[str]:
+        """The playbooks for writing cases, and the one this area calls for (ADR-057)."""
+        names = ["test-cases", "test-design"]
+        more = [b.name for b in self._playbooks.pick(area) if not b.words_only]
+        return names + [n for n in more if n not in names][:1]
 
     def full(
         self,
@@ -415,7 +426,15 @@ class QAService:
         if self._reviewer is not None:
             try:
                 raw = self._reviewer(sink).complete(
-                    [Message(role="user", content=review_prompt(cases, issues))], []
+                    [
+                        Message(
+                            role="user",
+                            content=review_prompt(
+                                cases, issues, written(self._playbooks.named("test-cases"))
+                            ),
+                        )
+                    ],
+                    [],
                 )
                 model = parse_review(raw.message.content or "", cases)
                 review.issues += model.issues

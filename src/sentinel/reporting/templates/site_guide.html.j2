@@ -38,6 +38,8 @@ The full map is in <a href="locators.xlsx">locators.xlsx</a>.</p>
 {% if e.purpose %}<dt>Why</dt><dd>{{ e.purpose }}</dd>{% endif %}
 {% if e.steps %}<dt>How</dt><dd><ol>{% for s in e.steps %}<li>{{ s }}</li>{% endfor %}</ol></dd>{% endif %}
 <dt>Whom</dt><dd>{{ e.roles | join(', ') if e.roles else 'Not known yet: save a login for each role and Sentinel checks it as each one.' }}</dd>
+{% if e.usage %}<dt>When, why and how, for each role</dt><dd><ul>{% for u in e.usage %}<li>{{ u }}</li>{% endfor %}</ul></dd>{% endif %}
+{% if e.handoffs %}<dt>What happens next, and for whom</dt><dd><ul>{% for h in e.handoffs %}<li>{{ h }}</li>{% endfor %}</ul></dd>{% endif %}
 {% if e.tabs %}<dt>Tabs and sub-pages</dt><dd>{{ e.tabs | join(', ') }}</dd>{% endif %}
 {% if e.fields %}<dt>Fields and filters</dt><dd>{{ e.fields | join(', ') }}</dd>{% endif %}
 {% if e.actions %}<dt>Buttons</dt><dd>{{ e.actions | join(', ') }}</dd>{% endif %}

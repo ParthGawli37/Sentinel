@@ -193,6 +193,8 @@ class ConsoleProgressSink:
                 self._heading("Plan", "")
                 self._detail((event.message or "(no plan)").replace("\n", "\n  "))
                 c.print()
+            case "task.playbook":
+                self._detail(f"Following my playbook: {event.message}")
             case "step.started":
                 plain = str(event.data.get("plain") or event.message.replace("_", " "))
                 self._step = (plain, str(event.data.get("where") or ""))

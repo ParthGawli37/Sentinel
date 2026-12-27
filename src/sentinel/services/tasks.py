@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -16,10 +16,12 @@ from sentinel.core.ids import new_id
 from sentinel.core.logs import add_secrets as add_log_secrets
 from sentinel.core.redact import Redactor
 from sentinel.evidence.store import EvidenceItem, EvidenceStore
+from sentinel.history.discussion import DiscussionStore
 from sentinel.history.store import HistoryStore, StepRecord, TaskRecord, TaskStatus
 from sentinel.llm.client import LLMClient
 from sentinel.orchestrator.agent import Agent
 from sentinel.orchestrator.replay import Replayer
+from sentinel.playbooks import Playbooks, for_run
 from sentinel.policy.audit import AuditLog
 from sentinel.policy.engine import EnvClass, Permission, PolicyEngine
 from sentinel.ports.contracts import ApprovalPort, ProgressEvent, ProgressSink
@@ -28,6 +30,7 @@ from sentinel.runtime.cancellation import CancellationToken
 from sentinel.tools.contract import Toolkit, ToolSpec
 from sentinel.tools.pipeline import ToolPipeline
 from sentinel.tools.registry import ToolRegistry
+from sentinel.workspace.brief import read_brief
 from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.profiles import Project, ProjectStore, same_app
 
@@ -95,6 +98,7 @@ class TaskService:
         """``project_secrets`` gives extra values to mask for one project, such as its
         saved test-login password; it is read again at the start of every run."""
         self._projects = ProjectStore(home)
+        self._playbooks = Playbooks(home)
         self._llm = llm
         self._planner = planner
         self._tools = tools
@@ -122,11 +126,13 @@ class TaskService:
         report: bool = True,
         role: str = "",
         paced: bool = False,
+        playbooks: Sequence[str] = (),
     ) -> TaskResult:
         """Run one task with the agent. ``extra_tools`` adds tools for this task only
         (the QA workflow uses it for ``save_test_case`` and ``case_result``). ``role``
         signs in with that role's saved login and session (ADR-033); the task's
-        instruction starts with "[as ROLE]" so a re-check replays as the same role."""
+        instruction starts with "[as ROLE]" so a re-check replays as the same role.
+        ``playbooks``: names of the methods this run follows (ADR-057)."""
         project = self._projects.open(project_name)
         project.role = role.strip()
         project.paced = paced
@@ -155,13 +161,28 @@ class TaskService:
                 sink=tee,
                 max_steps=max_steps,
             )
+            books = self._playbooks.named(*playbooks)
+            if books:
+                names = ", ".join(b.title for b in books)
+                tee.publish(
+                    ProgressEvent(kind="task.playbook", message=names, data={"task_id": task_id})
+                )
             result = agent.run(
+                method=for_run(books),
                 task_id=task_id,
                 instruction=instruction,
                 project=project.profile.name,
                 targets=[f"{t.name}: {t.url} ({t.env.value})" for t in project.profile.targets],
                 cancel=cancel or CancellationToken(),
-                knowledge=KnowledgeStore(project.db).prompt_context() + known_bugs(project),
+                knowledge="\n\n".join(
+                    t
+                    for t in (
+                        DiscussionStore(project.db).people(),
+                        read_brief(project.root),
+                        KnowledgeStore(project.db).prompt_context() + known_bugs(project),
+                    )
+                    if t
+                ),
             )
             toolkit.close()
             toolkit = None
