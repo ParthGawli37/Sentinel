@@ -630,8 +630,10 @@ def default_channel() -> str:
     return "msedge" if sys.platform == "win32" else "chromium"
 
 
-def _closed(exc: Exception) -> bool:
-    return "has been closed" in str(exc)
+def _closed_by_click(exc: Exception) -> bool:
+    """The click was carried out and the window closed because of it."""
+    text = str(exc)
+    return "has been closed" in text and "performing click action" in text
 
 
 def _navigating(exc: Exception) -> bool:
@@ -671,6 +673,7 @@ class BrowserSession:
         self.channel = channel or default_channel()
         self._downloads_dir = downloads
         self._downloads: list[str] = []
+        self._saving = 0  # downloads that have started and are not on disk yet
         self.headless = headless
         self._cookies = cookies
         self._context: BrowserContext | None = None
@@ -775,15 +778,28 @@ class BrowserSession:
         """Keep a file the site downloads, and say its name and size, as a tester checks."""
         folder = self._downloads_dir or Path(tempfile.gettempdir()) / "sentinel-downloads"
         name = Path(download.suggested_filename).name or "download"
+        self._saving += 1
         try:
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / name
             download.save_as(path)
-            size = path.stat().st_size
+            said = f"'{name}' ({_size(path.stat().st_size)}) saved to {path}"
         except (PlaywrightError, OSError) as exc:
-            self._downloads.append(f"'{name}' did not download ({exc.__class__.__name__})")
-            return
-        self._downloads.append(f"'{name}' ({_size(size)}) saved to {path}")
+            said = f"'{name}' did not download ({exc.__class__.__name__})"
+        finally:
+            self._saving -= 1
+        self._downloads.append(said)
+
+    def _wait_for_download(self, page: Page, *, expected: bool, seconds: float = 10.0) -> None:
+        """A file arrives a moment after the click that asked for it, later on a slow PC.
+        Wait for one that has started, and for one the link says will come."""
+        waited = 0.0
+        while waited < seconds and not page.is_closed():
+            if not self._saving and (self._downloads or not expected):
+                return
+            with contextlib.suppress(PlaywrightError):
+                page.wait_for_timeout(100)
+            waited += 0.1
 
     def _wait_for_window(self, page: Page, seconds: float = 10.0) -> None:
         """The click opened a window (window.open, a target=_blank link). The browser only
@@ -811,21 +827,6 @@ class BrowserSession:
             "A new browser window opened and Sentinel moved to it (like a person would). "
             "When it closes, Sentinel goes back to the window it came from."
         )
-
-    def _closed_itself(self, page: Page, exc: Exception) -> bool:
-        """The click closed its own window (an approval popup) before the browser had
-        answered it: that is what the click was for, not an error. False when nothing
-        else is open to go back to, or the whole browser is gone."""
-        if not _closed(exc) or self._browser is None or not self._browser.is_connected():
-            return False
-        return any(p is not page for p in self.window_list())
-
-    def _wait_for_download(self, page: Page, seconds: float = 5.0) -> None:
-        """The click asked for a file: the browser reports it once the site answers."""
-        waited = 0.0
-        while not self._downloads and waited < seconds and not page.is_closed():
-            page.wait_for_timeout(100)
-            waited += 0.1
 
     def _back_to_window(self) -> bool:
         """The window on screen closed (it closed itself after a confirm, or was closed
@@ -1159,12 +1160,12 @@ class BrowserSession:
         page, loc, desc = self._target(element_id)
         before = page.url
         opens = _opens(page)
-        new_tab = file = False
+        new_tab = saves = False
         with contextlib.suppress(PlaywrightError):
+            saves = bool(loc.evaluate("e => !!e.closest('a[download]')", timeout=2_000))
             new_tab = bool(
                 loc.evaluate("e => (e.closest('a,form') || {}).target === '_blank'", timeout=2_000)
             )
-            file = bool(loc.evaluate("e => !!e.closest('a[download]')", timeout=2_000))
         note = ""
         why = self._why_blocked(loc)
         if why.get("disabled"):
@@ -1176,10 +1177,10 @@ class BrowserSession:
         try:
             loc.click(timeout=10_000)
         except PlaywrightError as exc:
-            # The click went through and the page moved on (a login, a link) or closed its
-            # window: that is success, not an error. Anything else is a real failure.
-            if self._closed_itself(page, exc):
-                pass
+            # The click went through and the page moved on (a login, a link): that is
+            # success, not an error. Anything else is a real failure.
+            if _closed_by_click(exc):
+                pass  # a window whose button closes it was gone before the click was confirmed
             elif page.url == before and not _navigating(exc) and self._click_at_place(page, loc):
                 note = " (clicked at its place on screen: it kept moving or ignored the first try)"
             elif (
@@ -1211,10 +1212,9 @@ class BrowserSession:
                     ) from exc
                 raise
         self._settle(page)
+        self._wait_for_download(page, expected=saves)
         if new_tab or _opens(page) > opens:
             self._wait_for_window(page)
-        if file:
-            self._wait_for_download(page)
         if page.url != before and not page.is_closed():
             with contextlib.suppress(PlaywrightError):
                 page.wait_for_load_state("load", timeout=5_000)
@@ -1312,11 +1312,7 @@ class BrowserSession:
 
     def double_click(self, element_id: str) -> PageState:
         page, loc, desc = self._target(element_id)
-        try:
-            loc.dblclick(timeout=10_000)
-        except PlaywrightError as exc:
-            if not self._closed_itself(page, exc):
-                raise
+        loc.dblclick(timeout=10_000)
         self._settle(page)
         return self._state(action=f"double-clicked {desc}")
 

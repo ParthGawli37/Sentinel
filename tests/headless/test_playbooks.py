@@ -36,7 +36,7 @@ def _system(llm: FakeLLM, at: int = 0) -> str:
 
 def test_the_library_is_complete_and_short() -> None:
     books = Playbooks().all()
-    assert len(books) == 17
+    assert len(books) == 27
     for book in books:
         assert book.title and len(book.when) >= 5, book.name
         assert len(book.body) < MAX_CHARS and len(book.body.split()) <= 320, book.name
@@ -64,6 +64,16 @@ def test_the_library_is_complete_and_short() -> None:
         ("this bug sometimes fails, i cannot reproduce it", "find-cause"),
         ("which of these should we automate", "automation"),
         ("what does status code 422 mean", "api"),
+        ("i dont understand equivalence, explain in simple words", "explain"),
+        ("explain what this code does", "read-code"),
+        ("write a selenium test for the login page", "write-code"),
+        ("i am getting error: stack trace NoSuchElementException", "debug-code"),
+        ("review this code please", "review-code"),
+        ("how do i undo my last commit in git", "git"),
+        ("python is not recognized in cmd", "commands"),
+        ("write a query to find duplicate orders in the database", "sql-data"),
+        ("write a message to the developer about BUG-02", "messages"),
+        ("should we use selenium or playwright, which is better", "decide"),
     ],
 )
 def test_the_right_playbook_is_picked(text: str, name: str) -> None:
@@ -156,4 +166,4 @@ def test_an_own_file_replaces_the_built_in_one_and_a_bad_one_is_skipped(tmp_path
     (folder / "empty.md").write_text("---\ntitle: Nothing\n---\n", "utf-8")
     books = Playbooks(tmp_path)
     assert [b.title for b in books.pick("smoke test")] == ["Mine"]
-    assert len(books.all()) == 17
+    assert len(books.all()) == 27

@@ -206,6 +206,9 @@ class ConsoleProgressSink:
                 self._heading("Plan", "")
                 self._detail((event.message or "(no plan)").replace("\n", "\n  "))
                 c.print()
+            case "plan.part":
+                n, total = event.data.get("n"), event.data.get("total")
+                self._heading(f"Part {n} of {total}", event.message)
             case "task.playbook":
                 self._detail(f"Following my playbook: {event.message}")
             case "step.started":
@@ -255,6 +258,9 @@ class ConsoleProgressSink:
                 c.print(f"{mark} {escape(event.message)}", soft_wrap=True)
             case "investigate.step":
                 self._heading("Investigating", event.message)
+            case "reading.step":
+                n, total = event.data.get("n"), event.data.get("total")
+                self._detail(f"Reading {event.message}, part {n} of {total}")
             case "research.step":
                 self._detail(f"Looking it up online: {event.message}")
             case "document.step":

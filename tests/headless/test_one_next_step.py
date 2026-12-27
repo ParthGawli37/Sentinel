@@ -90,10 +90,10 @@ def test_the_request_is_kept_when_the_site_question_gets_no_kind(
     session = chat.start()
     asked = "test the login page with a wrong password"
     session.pending_site = "https://app.example.test/login"
-    session.pending_request = asked
+    session.pending_request = f"/run {asked}"
     again = _say(chat, session, unclear)
     assert again.kind == "site" and asked in again.text
-    assert session.pending_request == asked
+    assert "/run" not in again.text and session.pending_request == f"/run {asked}"
     _say(chat, session, "test the cart instead")  # a new order does replace it
     assert session.pending_request == "test the cart instead"
 
