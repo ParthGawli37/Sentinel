@@ -64,6 +64,11 @@ practice sites) "so it can interact with every component". A live pass found and
 - **Late windows**: a popup that the browser reports only after its first page loads is
   waited for (window.open calls are counted), and opening an address forgets windows left
   over from earlier steps.
+- **Windows that close during the click** (27 Dec): the browser may report "closed" instead of
+  answering the click. When another window is left to go back to, that is a click that
+  worked. If the whole browser is gone, it is still an error.
+- **Slow downloads** (27 Dec): after a click on a download link, Sentinel waits up to 5 s for
+  the file to start.
 - **Text in iframes and shadow DOM** is added to the page text, so results inside them
   (e.g. "Button Clicked" in a nested iframe) can be checked.
 

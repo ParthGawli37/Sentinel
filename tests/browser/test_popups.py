@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import functools
 import threading
+import time
 from collections.abc import Iterator
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from playwright.sync_api import Locator
 
 from sentinel.adapters.browser import BrowserSession, Element
 from sentinel.adapters.browser.playwright_adapter import ClickBlockedError
@@ -72,6 +74,31 @@ def page_url(tmp_path: Path) -> str:
     return f.as_uri()
 
 
+@pytest.fixture
+def slow_file_url() -> Iterator[str]:
+    """A site whose file takes a second to start downloading."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            file = self.path == "/report.txt"
+            if file:
+                time.sleep(1)
+            body = b"hello report" if file else b'<a href="report.txt" download>Download report</a>'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain" if file else "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}/"
+    server.shutdown()
+
+
 def test_picker_in_a_plain_floating_panel(session: BrowserSession, page_url: str) -> None:
     s = session.goto(page_url)
     s = session.click(_by(s.elements, "Platform Admin").id)
@@ -97,6 +124,34 @@ def test_new_window_is_followed_and_left_when_it_closes(
     assert s.title == "Console", s.summary()
     assert "approved" in s.text
     assert "closed" in s.action
+
+
+@pytest.mark.parametrize("double", [False, True])
+def test_a_window_that_closes_during_the_click(
+    session: BrowserSession, page_url: str, monkeypatch: pytest.MonkeyPatch, double: bool
+) -> None:
+    """The window is sometimes gone before the browser has answered the click: still a
+    click that worked, not an error. The second try on the closed window raises here what
+    the browser raises then."""
+    s = session.goto(page_url)
+    s = session.click(_by(s.elements, "Open approval window").id)
+    ok = _by(s.elements, "Approve request").id
+    click = Locator.click
+
+    def gone(self: Locator, **_kw: object) -> None:
+        for _ in range(2):
+            click(self, timeout=5_000)
+
+    monkeypatch.setattr(Locator, "dblclick" if double else "click", gone)
+    s = session.double_click(ok) if double else session.click(ok)
+    assert s.title == "Console" and "approved" in s.text
+    assert "closed" in s.action
+
+
+def test_a_slow_download_is_waited_for(session: BrowserSession, slow_file_url: str) -> None:
+    s = session.goto(slow_file_url)
+    s = session.click(_by(s.elements, "Download report").id)
+    assert s.downloads and "'report.txt' (12 bytes)" in s.downloads[0]
 
 
 def test_buttons_inside_an_iframe(session: BrowserSession, page_url: str) -> None:

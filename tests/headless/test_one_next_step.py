@@ -80,3 +80,29 @@ def test_the_same_question_is_not_asked_twice_in_a_row(tmp_path: Path) -> None:
     session = chat.start("shop")
     assert _say(chat, session, "fix the bugs").next_command == "/recheck all"
     assert "Shall I" not in _say(chat, session, "fix the bugs").text
+
+
+@pytest.mark.parametrize("unclear", ["yes", "ok", "no", "what do you mean?"])
+def test_the_request_is_kept_when_the_site_question_gets_no_kind(
+    tmp_path: Path, unclear: str
+) -> None:
+    chat = _build(tmp_path, FakeLLM([]), MemoryKeyStore(), [])
+    session = chat.start()
+    asked = "test the login page with a wrong password"
+    session.pending_site = "https://app.example.test/login"
+    session.pending_request = asked
+    again = _say(chat, session, unclear)
+    assert again.kind == "site" and asked in again.text
+    assert session.pending_request == asked
+    _say(chat, session, "test the cart instead")  # a new order does replace it
+    assert session.pending_request == "test the cart instead"
+
+
+@pytest.mark.parametrize("kind", ["test", "a test site", "test site", "it is staging"])
+def test_the_kind_of_site_in_words_still_works(tmp_path: Path, kind: str) -> None:
+    chat = _build(tmp_path, FakeLLM([]), MemoryKeyStore(), [])
+    session = chat.start()
+    session.pending_site = "https://app.example.test/login"
+    session.pending_request = "test the login page"
+    reply = _say(chat, session, kind)
+    assert session.pending_site == "" and "test the login page" in reply.text

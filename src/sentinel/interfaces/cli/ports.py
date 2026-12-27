@@ -31,8 +31,21 @@ ASKING = threading.Event()
 DETAILS = threading.Event()
 
 
+# Words people type in the box instead of its number. Anything else is asked again.
+_WORDS = {
+    **dict.fromkeys(("yes", "yeah", "yep", "ok", "okay", "sure", "go", "go ahead"), "y"),
+    **dict.fromkeys(("no", "nope", "cancel", "stop"), "n"),
+    **dict.fromkeys(("always", "yes always", "yes, always"), "a"),
+}
+
+
 class _Answer(Prompt):
     prompt_suffix = " "
+    illegal_choice_message = f"[{BAD}]Please answer yes or no[/] (or type its number)."
+
+    def process_response(self, value: str) -> str:
+        said = value.strip().lower().rstrip(".!")
+        return super().process_response(_WORDS.get(said, said))
 
 
 class ConsoleApprovalPort:
