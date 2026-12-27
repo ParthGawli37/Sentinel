@@ -58,6 +58,7 @@ def sized(*parts: str) -> str:
 
 _ABOUT = {
     "/run": "I do this on the site step by step and write down what I find.",
+    "/plan": "I do the parts of the plan one after another and report at the end.",
     "/investigate": "I open the pages and only look. You get a verdict and the problems.",
     "/qa": "I go through this part and write test cases. I do not run them yet.",
     "/explore": "I go through the menu and write down how each page is used.",

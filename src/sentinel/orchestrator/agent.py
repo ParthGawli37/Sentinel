@@ -90,7 +90,9 @@ Rules:
 - When done, call `finish` with a short summary and passed=true or false.
 
 How you write (summaries, findings, notes): plain, short sentences a tester reads at a
-glance. Say what you did, what you found, and what is next. Name pages and buttons by
+glance. A summary starts with the answer (does it work, and if not, what is wrong), then what
+you checked, then what you could not check and why. Never call something checked that you did
+not see. Name pages and buttons by
 the words on screen ("the Save button on Leave > Apply"). You may quote URLs. Never
 write tool names (browser_click), element numbers (e12), evidence IDs or JSON.
 """

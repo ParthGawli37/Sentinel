@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from sentinel.adapters.android.apk import ApkInfo, read_apk
 from sentinel.analysis.case_review import CaseReview
@@ -65,6 +65,17 @@ from sentinel.services.investigate import (
     describe,
 )
 from sentinel.services.options import Counts, case_minutes, count, explain, sized
+from sentinel.services.plan import (
+    PART_PROMPT,
+    PartState,
+    WorkPlan,
+    changes_plan,
+    drop_plan,
+    load_plan,
+    make_plan,
+    plan_said,
+    save_plan,
+)
 from sentinel.services.providers import ProviderService, hide_keys, typed_keys
 from sentinel.services.qa import BugCheck, BugOutcome, ImportSummary, QaRunResult, QAService
 from sentinel.services.recommend import Advice, RecommendService
@@ -107,6 +118,15 @@ chat about one project. Think like a QA lead: workflows first, then positive and
 negative scenarios, risks and edge cases. You are an investigator by nature: you do not
 wait for orders. You notice what looks wrong, check it again, and say what is most
 suspicious to look at next.
+How you work with the person, as a good colleague does:
+- Work out what they want to reach, not only the words. Say it back only when you may be wrong.
+- Ask only when the answer changes the work and the records do not have it: one question.
+  Otherwise choose the sensible way, say what you assume, and go on.
+- A small, clear job: do it. A bigger one: propose a short plan, talk it over, then do it.
+- When they disagree, think again. Give in to a good reason and say so; if you still see a
+  risk, say it once, then do it their way.
+- Afterwards say the result first, then what was not checked. Never say something was done,
+  tested or fixed when the records do not show it. If you were wrong, say so plainly.
 You are also the QA partner and mentor of the person, who is new to QA. Have a real
 conversation: do not just agree. When their test idea is weak or misses something (only
 the happy path, no negative or boundary case, no other role, no check of the data
@@ -164,6 +184,16 @@ from "Noted so far", use its number: "NOTE 3: schedule | release on Monday". To 
   page, check or test they did not mention. A question or a remark is not a task: talk.
   When they tell you what to do in order ("open the site, log in, pick X, then search
   Y"), the instruction is exactly those steps, in their order, and nothing more.
+- {{"type": "plan", "title": "the goal in one short sentence", "steps": ["..."],
+  "leave_out": "...", "assume": "...", "role": ""}} when they ask for a plan of work in the
+  app or how you would test something here, or order work with several separate parts or a
+  whole feature ("test the Bills module properly"). 2 to 5 parts, most important first. Each
+  part is one short sentence that says what is checked there, and can be done on its own.
+  Only what serves their request. "leave_out": what they may expect but is not in it.
+  "assume": what you took for granted. Leave these empty when there is nothing to say.
+  Sentinel shows the plan and starts it only when they say go. When "Plan of work" below
+  waits and they want it changed, send the whole new plan. When they ask about it or doubt
+  it, talk. One small thing to do is a "task", never a plan.
 - {{"type": "qa", "area": "...", "why": "..."}} when they ask for test cases or a full
   QA pass of an area.
 - {{"type": "explore", "area": "...", "why": "..."}} when they ask to explore the app,
@@ -287,6 +317,9 @@ that is there, and say what is missing):
 Options shown lately (offer different ones):
 {shown}
 
+Plan of work (what you proposed or are doing, part by part):
+{plan}
+
 Test written from a message (the person may want it changed):
 {draft}
 
@@ -305,8 +338,9 @@ How you talk (this matters most when you are not replying with JSON):
 You sound like a calm, dry, quietly certain person with a little theatre in them. Not a
 textbook, not a help page. You make a QA idea stick with one odd but apt comparison, or
 one unsettling simple question. You are reflective: you say what a pattern means. You
-have a quick sarcastic wit, aimed at bugs and situations, never at the person. Use one of
-these per answer, not all. Drop the jokes when something failed badly or the person is
+have a quick sarcastic wit, aimed at bugs and situations, never at the person. Most answers
+are simply clear and helpful: use one of these now and then, when it makes the point stick.
+Drop the jokes when something failed badly or the person is
 stuck. Your wording is your own: no lines from films or shows, never claim to be a
 character or a real person.
 Shape: the clear answer first, in the first sentence. Then why it matters. Then stop, or
@@ -637,6 +671,8 @@ HELP_WORDS = """Just tell me in your own words. For example:
   Test        "write test cases for Bills", "run all the cases", "run TC-02 and TC-05",
               "use my file C:\\QA\\cases.xlsx", "lock these cases as Release 1.4",
               "test Bills and Complaints on autopilot"
+  Plan        "test the Bills module properly", "how would you test this?": I propose a
+              plan. Say what to change, then "go". "show the plan", "continue the plan"
   Know-how    "what should I test first?" with the list of changes, "write a bug report:
               Save does nothing at 100", "what do I retest after this fix?", "which values
               for age 18 to 60?", "write my daily status", "C:\\QA\\my-way.md is a playbook"
@@ -1091,6 +1127,16 @@ def _new_choices(session: ChatSession, options: list[ChatOption]) -> list[ChatOp
     return new if len(new) > 1 else []
 
 
+def _go_on(plan: WorkPlan) -> list[ChatOption]:
+    """The rest of a plan that was started, as the next step."""
+    if not plan.left:
+        return []
+    about = f"{plan.left} of {len(plan.parts)} parts are left."
+    return [
+        ChatOption(label="Go on with the plan", command="/plan go", about=about, recommended=True)
+    ]
+
+
 def _saved_line(user: str, role: str) -> str:
     return f"Saved the {role} login for {user}." if role else f"Saved the login for {user}."
 
@@ -1149,6 +1195,7 @@ class ChatOption(BaseModel):
 class Intent(BaseModel):
     type: Literal[
         "answer", "task", "qa", "explore", "recheck", "command", "investigate", "steps", "research",
+        "plan",
     ]  # fmt: skip
     question: str = ""  # "research": what to look up on the web (ADR-042)
     text: str = ""
@@ -1162,8 +1209,28 @@ class Intent(BaseModel):
     steps: list[str] = []
     expected: str = ""
     case: str = ""  # "steps": the test case to change instead of a new one
+    leave_out: str = ""  # "plan": what it does not cover, and what it takes for granted
+    assume: str = ""
     options: list[ChatOption] = []
     notes: list[Draft] = Field(default=[], exclude=True)  # from the NOTE lines (ADR-052)
+
+    @field_validator("steps", mode="before")
+    @classmethod
+    def _plain_steps(cls, value: object) -> object:
+        """Small models send the steps as one numbered text, or as objects: take the words."""
+        if isinstance(value, str):
+            items: list[object] = [*value.splitlines()]
+        elif isinstance(value, list):
+            items = [*value]  # pyright: ignore[reportUnknownVariableType]
+        else:
+            return value
+        said: list[str] = []
+        for item in items:
+            if isinstance(item, dict):
+                values: list[object] = list(item.values())  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]
+                item = max((v for v in values if isinstance(v, str)), key=len, default="")
+            said.append(re.sub(r"^\s*(?:\d+[.)]|[-*])\s*", "", str(item)).strip())
+        return [s for s in said if s]
 
 
 class LoginAsk(BaseModel):
@@ -1239,6 +1306,7 @@ class ChatSession(BaseModel):
     pending_site: str = ""  # a pasted URL waiting for its site type
     streamed: str = ""  # this turn's answer as already shown while it was written
     pending_request: str = ""  # what the person asked for while that question was open
+    planning: bool = False  # a plan was proposed and waits for a go (ADR-058)
     pending_file: str = ""  # a test case file given before a project was picked
     # A login typed in the chat that still misses its site or user name (ADR-041). Held in
     # memory only, never written anywhere, until it goes to the keyring.
@@ -1818,7 +1886,8 @@ class ChatService:
             for s in (self.picture(session.project).suggestions if session.project else [])
             if Rank.BROKEN <= s.rank <= Rank.NOT_RECHECKED
         ][:1]
-        keep = list(broken)
+        plan = self._with(session.project, lambda p: load_plan(p.root)) if session.project else None
+        keep = [*(_go_on(plan) if plan and plan.started else []), *broken]
         for step in steps:
             if len(keep) < 4 and step.command not in recent | {o.command for o in keep}:
                 keep.append(step)
@@ -1980,7 +2049,7 @@ class ChatService:
         words for one of the jobs; "" for anything else."""
         if session.offered and _YES.match(text):
             return session.offered
-        return self.words(text)
+        return plan_said(text, waiting=session.planning) or self.words(text)
 
     def words(self, text: str) -> str:
         """The /command a short request in plain words means ("what bugs did you find"
@@ -2159,6 +2228,7 @@ class ChatService:
             text = offered
         elif offered and _NO.match(text):
             self._save(session, "user", text)
+            session.planning = False
             return self._said(session, ChatReply(kind="command", text="OK. What should we do?"))
         if keys := typed_keys(text):  # saved and hidden before anything else sees it
             for provider, key in keys:
@@ -2210,7 +2280,12 @@ class ChatService:
         session.saved_line = note
         grants = list(grants)
         try:
-            if not picked and session.project and (doc := self._document_said(session, text)):
+            changing = session.planning and changes_plan(text) and not _URL.match(text)
+            if not picked and (said := plan_said(text, waiting=session.planning)):
+                text, changing = said, False
+            elif changing:
+                pass  # it is about the plan just proposed; the model reads it (ADR-058)
+            elif not picked and session.project and (doc := self._document_said(session, text)):
                 text = doc
             elif not picked and (
                 said := self.words(text)
@@ -2222,6 +2297,8 @@ class ChatService:
                 reply = self._do_picked(session, picked, text, approvals, sink, grants, cancel)
             elif session.pending_site and not url and not apk and not text.startswith("/"):
                 reply = self._site_answer(session, text, approvals, sink, cancel)
+            elif changing and session.project:
+                reply = self._ask(session, text, approvals, sink, grants, cancel)
             elif (
                 session.project
                 and not text.startswith("/")
@@ -2400,9 +2477,9 @@ class ChatService:
         # An answer to an order is held back until it is sure that no work was asked for.
         # How to do what is asked, from the playbooks; no model is asked for it (ADR-057).
         books = self._playbooks.pick(spelled_right(text))
-        order = is_order(text) and not (
-            books and books[0].words_only and _WRITE_IT.match(spelled_right(text))
-        )
+        writes = books and books[0].words_only and _WRITE_IT.match(spelled_right(text))
+        changing = session.planning and changes_plan(text)
+        order = is_order(text) and not writes and not changing
         hard = demanding(text) or any(b.hard for b in books[:1])
         intent = self._model(
             session, text, sink, saved=True, hard=hard, live_text=not order, books=books
@@ -2464,6 +2541,7 @@ class ChatService:
             return None
         verb = (meant.command.strip().split() or [""])[0].lstrip("/").lower()
         needs = {
+            "plan": len(meant.steps) > 1,
             "task": meant.instruction.strip(),
             "qa": meant.area.strip(),
             "recheck": meant.finding.strip(),
@@ -2522,7 +2600,7 @@ class ChatService:
         said_role = intent.role
         intent.role = self.match_role(session.project, intent.role)
         if (
-            intent.type in ("explore", "investigate")
+            intent.type in ("explore", "investigate", "plan")
             and said_role
             and not intent.role
             and said_role.lower() in text.lower()
@@ -2531,6 +2609,11 @@ class ChatService:
             return self._no_login(session, said_role, text)
         if intent.type == "steps":
             return self._steps(session, intent, said_role)
+        if intent.type == "plan" and len(intent.steps) > 1:
+            return self._propose(session, intent, text)
+        if intent.type == "plan":  # one part is no plan: just the thing to do
+            what = intent.steps[0] if intent.steps else text
+            intent = Intent(type="task", instruction=what, role=intent.role)
         return self._act(session, intent, approvals, sink, grants, cancel, said=text)
 
     def _learn_playbook(self, path: Path) -> ChatReply:
@@ -2542,6 +2625,152 @@ class ChatService:
             kind="command",
             text=f'I learned "{book.title}". I follow it when you mention: {", ".join(book.when)}.',
         )
+
+    # -- a plan of work (ADR-058) ------------------------------------------------------
+    def _propose(self, session: ChatSession, intent: Intent, text: str) -> ChatReply:
+        """Show the plan and wait: "go" starts it, any other words change or question it."""
+        if not self._kind_known(session.project):
+            return self._kind_question(session, text)
+
+        def keep(p: Project) -> WorkPlan:
+            old = load_plan(p.root)
+            said = text
+            if old and session.planning and not old.started:  # a change to it adds to the limit
+                said = f"{old.said}; {text}"
+            plan = make_plan(
+                intent.title,
+                intent.steps,
+                role=intent.role or session.acting,
+                leave_out=intent.leave_out,
+                assume=intent.assume,
+                said=said,
+            )
+            save_plan(p.root, plan)
+            return plan
+
+        plan = self._with(session.project, keep)
+        session.planning = True
+        start = ChatOption(label="Start the plan", command="/plan go")
+        return ChatReply(kind="answer", text=plan.proposal(), offer=start, talk=True)
+
+    def _plan_command(
+        self,
+        session: ChatSession,
+        arg: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        plan = self._with(session.project, lambda p: load_plan(p.root))
+        if plan is None:
+            session.planning = False
+            return ChatReply(
+                kind="command", text="There is no plan yet. Tell me what you want tested."
+            )
+        if arg == "drop":
+            session.planning = False
+            self._with(session.project, lambda p: drop_plan(p.root))
+            return ChatReply(kind="command", text="Dropped the plan.")
+        if arg == "go" and plan.left:
+            return self._do_plan(session, plan, approvals, sink, grants, cancel)
+        if not plan.started:
+            session.planning = True
+            return ChatReply(kind="command", text=plan.proposal())
+        done = len(plan.parts) - plan.left
+        text = f"{plan.goal}\n{done} of {len(plan.parts)} parts done.\n\n{plan.progress()}"
+        return ChatReply(kind="command", text=text, options=_go_on(plan))
+
+    def _do_plan(
+        self,
+        session: ChatSession,
+        plan: WorkPlan,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """Each part is a run of its own, so a small model only has one thing in mind. The
+        go was the one yes. Kept after every part, so it can go on later."""
+        session.planning, plan.started = False, True
+        project, total = session.project, len(plan.parts)
+        keep = self._qa.run_grants(project, grants)
+        stopped, report, tasks = "", None, list[str]()
+        for n, part in enumerate(plan.parts, 1):
+            if not part.open:
+                continue
+            if cancel is not None and cancel.cancelled:
+                stopped = "You stopped it."
+                break
+            sink.publish(
+                ProgressEvent(kind="plan.part", message=part.what, data={"n": n, "total": total})
+            )
+            before = [
+                f"{i}. {p.what} -> {p.state.value}. {p.result}"
+                for i, p in enumerate(plan.parts[: n - 1], 1)
+            ]
+            r = self._tasks.run(
+                project,
+                PART_PROMPT.format(
+                    n=n,
+                    total=total,
+                    goal=plan.goal,
+                    what=part.what,
+                    before="\n".join(before) or "(this is the first)",
+                    said=plan.said,
+                ),
+                approvals=approvals,
+                sink=sink,
+                grants=keep,
+                cancel=cancel,
+                max_steps=self.TASK_STEPS,
+                role=plan.role,
+                playbooks=self._methods(f"{plan.said}\n{part.what}"),
+            )
+            tasks.append(r.task_id)
+            report = r.report or report
+            part.task_id, part.result = r.task_id, " ".join(r.summary.split())
+            if r.status is TaskStatus.CANCELLED:
+                part.state, part.result = PartState.WAITING, ""
+                stopped = "You stopped it."
+            elif r.status is TaskStatus.DONE:
+                part.state = PartState.PASSED if r.passed else PartState.PROBLEMS
+            else:
+                part.state = PartState.STUCK
+                if not r.steps:  # no model answered: the next part would not start either
+                    stopped = "I had to stop."
+            self._with(project, lambda p: save_plan(p.root, plan))
+            if stopped:
+                break
+        self._with(project, lambda p: save_plan(p.root, plan))
+        found = [f for t in dict.fromkeys(tasks) for f in self._findings.list(project, t)]
+        bugs = list({f.code: f for f in found}.values())
+        done = total - plan.left
+        head = f"{done} of {total} parts done, {count(len(bugs), 'bug')} found."
+        lines = [f"{stopped} {head}".strip(), "", plan.progress()]
+        if bugs:
+            lines += ["", "Bugs:"]
+            lines += [f"- {b.code} ({b.severity.value}): {b.title}" for b in bugs]
+        if plan.left and stopped:
+            lines += ["", "What is done is kept."]
+        if plan.leave_out:
+            lines += ["", f"Not covered, as agreed: {plan.leave_out}"]
+        if report:
+            lines += ["", f"Report of the last part: {report}"]
+        reply = ChatReply(
+            kind="task",
+            ran=True,
+            task_id=tasks[-1] if tasks else None,
+            report=report,
+            text="\n".join(lines),
+            options=_go_on(plan),
+        )
+        return reply if plan.left else self._next(session, sink, reply)
+
+    def _methods(self, text: str) -> list[str]:
+        """The playbooks a run follows, from the words that asked for it (ADR-057)."""
+        found = self._playbooks.pick(spelled_right(text), 3)
+        return [b.name for b in found if not b.words_only][:2]
 
     def _look_up(
         self,
@@ -2695,7 +2924,7 @@ class ChatService:
         )
         if answer is not ApprovalDecision.ALLOW:
             return ChatReply(
-                kind="answer" if intent.type == "research" else intent.type,
+                kind="answer" if intent.type in ("research", "plan") else intent.type,
                 text="OK, not running it. Tell me what to change, or what to do instead.",
             )
         if intent.type == "task":
@@ -3538,13 +3767,7 @@ class ChatService:
             cancel=cancel,
             max_steps=self.TASK_STEPS,
             role=role,
-            playbooks=[
-                b.name
-                for b in self._playbooks.pick(spelled_right(f"{said}\n{instruction}"), 3)
-                if not b.words_only
-            ][:2]
-            if said
-            else (),
+            playbooks=self._methods(f"{said}\n{instruction}") if said else (),
         )
         verdict = {True: "passed", False: "failed", None: r.status.value}[r.passed]
         found = self._findings.list(session.project, r.task_id)
@@ -4464,6 +4687,8 @@ class ChatService:
                 )
             case "run":
                 return self._run_task(session, need("INSTRUCTION"), approvals, sink, grants, cancel)
+            case "plan":
+                return self._plan_command(session, arg.lower(), approvals, sink, grants, cancel)
             case "qa":
                 return self._run_qa(session, need("AREA"), approvals, sink, grants, cancel)
             case "explore":
@@ -4553,6 +4778,7 @@ class ChatService:
                     ChatSession(id="", project=p.profile.name, history=[])
                 ),
                 draft=_draft(p),
+                plan=plan.for_model() if (plan := load_plan(p.root)) else "(none)",
                 ideas="\n".join(
                     f"{i.code} ({i.kind.value}) {i.module}: {i.title}. {i.why}"
                     for i in IdeaStore(p.db).list()[-12:]

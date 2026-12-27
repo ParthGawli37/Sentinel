@@ -20,7 +20,11 @@ WHERE = '/cart · button "Empty cart" (#empty-cart)'
 
 def _screen(width: int = 80) -> tuple[Console, io.StringIO]:
     out = io.StringIO()
-    return Console(file=out, width=width, force_terminal=True, color_system=None), out
+    # legacy_windows is guessed from the machine: a build server on Windows has no real console.
+    console = Console(
+        file=out, width=width, force_terminal=True, color_system=None, legacy_windows=False
+    )
+    return console, out
 
 
 def _started(plain: str, where: str = "") -> ProgressEvent:
