@@ -245,6 +245,9 @@ class ConsoleProgressSink:
                 c.print(f"{mark} {escape(event.message)}", soft_wrap=True)
             case "investigate.step":
                 self._heading("Investigating", event.message)
+            case "reading.step":
+                n, total = event.data.get("n"), event.data.get("total")
+                self._detail(f"Reading {event.message}, part {n} of {total}")
             case "research.step":
                 self._detail(f"Looking it up online: {event.message}")
             case "document.step":

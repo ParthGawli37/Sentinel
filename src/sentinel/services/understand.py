@@ -31,7 +31,8 @@ QA_TERMS = """- learn, study, understand, explore, get to know the app or a modu
 - role or access testing ("what can a tenant open"): "investigate" with that "role".
 - write a bug report from what they tell, how severe a bug is, what to test first from a list
   of changes, what to retest or leave out, questions on a requirement, a daily status, values
-  to try: these are words, so talk. Give the finished text at once, never a job."""
+  to try, code or a script, a query, a command, an error to explain, a message: these are
+  words, so talk. Give the finished text at once, never a job."""
 
 READ_PROMPT = """You read one message that a software tester typed to Sentinel, a QA agent that
 works in a real browser. Decide what they want DONE. Reply with ONE JSON object only.

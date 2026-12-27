@@ -78,6 +78,7 @@ from sentinel.services.plan import (
 )
 from sentinel.services.providers import ProviderService, hide_keys, typed_keys
 from sentinel.services.qa import BugCheck, BugOutcome, ImportSummary, QaRunResult, QAService
+from sentinel.services.reading import ReadingService, asks_again, to_read
 from sentinel.services.recommend import Advice, RecommendService
 from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.research import ResearchService
@@ -238,6 +239,11 @@ What the person means, in a tester's words:
 {terms}
 An order is work, also when the records below already say something about it: "learn this
 site" means go and look now, not repeat what you know. Reply with its JSON object.
+You also help with the work around testing: understand and review code, find the reason for
+an error, write a test script, a query, a command or a message. That is talk: write it out,
+with code between lines of three backticks. You do not edit files or run commands on their
+PC, so never say you did or that code was tried. Before you send something longer, check it
+once against what they asked: every part answered, nothing made up.
 You test the app; you cannot change its code. When they ask you to fix bugs, use /fix:
 it says so, ranks the bugs and offers what you can do (check them, write them up).
 When the person names a role ("as Tenant", "log in as the society manager", "for
@@ -673,6 +679,10 @@ HELP_WORDS = """Just tell me in your own words. For example:
               "test Bills and Complaints on autopilot"
   Plan        "test the Bills module properly", "how would you test this?": I propose a
               plan. Say what to change, then "go". "show the plan", "continue the plan"
+  Code, team  "explain this error: ...", "write a selenium test for the login", "review this
+              code", "how do I undo my last commit?", "write a message to the developer"
+  Read        "C:\\logs\\app.log why did the save fail?", "read C:\\docs\\spec.docx, what is
+              unclear?", "C:\\code\\tests where is the login checked?" (a whole folder)
   Know-how    "what should I test first?" with the list of changes, "write a bug report:
               Save does nothing at 100", "what do I retest after this fix?", "which values
               for age 18 to 60?", "write my daily status", "C:\\QA\\my-way.md is a playbook"
@@ -1001,7 +1011,23 @@ _NOTE_LINE = re.compile(
 )
 _NOTE_START = re.compile(r"^[ \t*_>-]*NOTE(?:[ \t]+\d+)?[ \t*_]*:|^Noted:", re.MULTILINE)
 _NOTED_LINE = re.compile(r"^Noted:[^\n]*\n?", re.MULTILINE)
-_NOT_PROSE = re.compile(r"^[ \t]*(?:\{|```)", re.MULTILINE)
+
+
+def _prose_end(text: str) -> int:
+    """Where a JSON object starts, or may be about to start, in an answer that is still
+    being written; its end when there is none. Code to copy is part of the answer."""
+    at, code = 0, False
+    for line in text.splitlines(keepends=True):
+        row = line.strip()
+        if row.startswith("```"):
+            after = text[at + len(line) :].lstrip()
+            if not code and "json".startswith(row[3:].strip()) and after[:1] in ("", "{"):
+                return at
+            code = not code
+        elif row.startswith("{") and not code:
+            return at
+        at += len(line)
+    return len(text)
 
 
 def _split_notes(text: str) -> tuple[str, list[Draft]]:
@@ -1039,9 +1065,9 @@ def _split_picks(text: str, *, done: bool = True) -> tuple[str, list[str]]:
         ):  # fmt: skip
             text = head
     if not done:
-        for later in (_NOT_PROSE, _NOTE_START):
-            if m := later.search(text):
-                text = text[: m.start()]
+        text = text[: _prose_end(text)]
+        if m := _NOTE_START.search(text):
+            text = text[: m.start()]
     return text.rstrip() if done else text, [w for w in says if w][:3]
 
 
@@ -1307,6 +1333,7 @@ class ChatSession(BaseModel):
     streamed: str = ""  # this turn's answer as already shown while it was written
     pending_request: str = ""  # what the person asked for while that question was open
     planning: bool = False  # a plan was proposed and waits for a go (ADR-058)
+    reading: str = ""  # the file or folder read last (ADR-059)
     pending_file: str = ""  # a test case file given before a project was picked
     # A login typed in the chat that still misses its site or user name (ADR-041). Held in
     # memory only, never written anywhere, until it goes to the keyring.
@@ -2293,6 +2320,9 @@ class ChatService:
                 text = said
             url = _URL.match(text)
             apk = None if _SLASH_COMMAND.match(text) else _APK_FILE.search(text)
+            to_look = None if _SLASH_COMMAND.match(text) or picked else to_read(text)
+            if to_look is None and session.reading and asks_again(text):
+                to_look = Path(session.reading)
             if picked and session.project:
                 reply = self._do_picked(session, picked, text, approvals, sink, grants, cancel)
             elif session.pending_site and not url and not apk and not text.startswith("/"):
@@ -2325,6 +2355,8 @@ class ChatService:
                 reply = self._url(session, url.group(1), sink, cancel)
             elif apk:
                 reply = self._apk(session, apk.group("path").strip(), approvals, sink, cancel)
+            elif to_look and session.project:
+                reply = self._read_through(session, text, to_look, sink, cancel)
             elif text.startswith("/") and (
                 _SLASH_COMMAND.match(text)
                 or not (_CASE_FILE.match(text) or _BRIEF_FILE.match(text))
@@ -2624,6 +2656,44 @@ class ChatService:
         return ChatReply(
             kind="command",
             text=f'I learned "{book.title}". I follow it when you mention: {", ".join(book.when)}.',
+        )
+
+    def _read_through(
+        self,
+        session: ChatSession,
+        text: str,
+        path: Path,
+        sink: ProgressSink,
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """Read a log, a spec or a folder in pieces, then answer from it (ADR-059)."""
+        project = session.project
+        hidden = self._logins.passwords(project, self.roles(project)) if self._logins else []
+        client = self._llm(sink)
+
+        def ask(prompt: str) -> str:
+            return client.complete([Message(role="user", content=prompt)], []).message.content
+
+        def step(n: int, total: int) -> None:
+            data: dict[str, object] = {"n": n, "total": total}
+            sink.publish(ProgressEvent(kind="reading.step", message=path.name, data=data))
+
+        got = ReadingService(hidden).read(
+            path, text, ask, cancel=cancel or CancellationToken(), step=step
+        )
+        session.reading = str(path)
+        books = self._playbooks.pick(spelled_right(text))
+        intent = self._model(session, got.prompt(text), sink, saved=True, hard=True, books=books)
+        if isinstance(intent, ChatReply):
+            return intent
+        answer = speakable(intent.text) if intent.type == "answer" else ""
+        if not answer:  # it wanted to start something: the notes are the answer
+            answer = "\n".join(got.notes[:12]) or "I read it. Ask me what you want to know."
+        if session.streamed:
+            sink.publish(ProgressEvent(kind="chat.delta", message=f"\n\n{got.covered}"))
+            session.streamed += f"\n\n{got.covered}"
+        return ChatReply(
+            kind="answer", text=f"{answer}\n\n{got.covered}", options=intent.options, talk=True
         )
 
     # -- a plan of work (ADR-058) ------------------------------------------------------
