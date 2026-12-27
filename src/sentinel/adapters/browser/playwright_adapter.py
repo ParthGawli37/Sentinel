@@ -630,6 +630,12 @@ def default_channel() -> str:
     return "msedge" if sys.platform == "win32" else "chromium"
 
 
+def _closed_by_click(exc: Exception) -> bool:
+    """The click was carried out and the window closed because of it."""
+    text = str(exc)
+    return "has been closed" in text and "performing click action" in text
+
+
 def _navigating(exc: Exception) -> bool:
     msg = str(exc).lower()
     return "context was destroyed" in msg or "navigat" in msg or "target closed" in msg
@@ -667,6 +673,7 @@ class BrowserSession:
         self.channel = channel or default_channel()
         self._downloads_dir = downloads
         self._downloads: list[str] = []
+        self._saving = 0  # downloads that have started and are not on disk yet
         self.headless = headless
         self._cookies = cookies
         self._context: BrowserContext | None = None
@@ -771,15 +778,28 @@ class BrowserSession:
         """Keep a file the site downloads, and say its name and size, as a tester checks."""
         folder = self._downloads_dir or Path(tempfile.gettempdir()) / "sentinel-downloads"
         name = Path(download.suggested_filename).name or "download"
+        self._saving += 1
         try:
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / name
             download.save_as(path)
-            size = path.stat().st_size
+            said = f"'{name}' ({_size(path.stat().st_size)}) saved to {path}"
         except (PlaywrightError, OSError) as exc:
-            self._downloads.append(f"'{name}' did not download ({exc.__class__.__name__})")
-            return
-        self._downloads.append(f"'{name}' ({_size(size)}) saved to {path}")
+            said = f"'{name}' did not download ({exc.__class__.__name__})"
+        finally:
+            self._saving -= 1
+        self._downloads.append(said)
+
+    def _wait_for_download(self, page: Page, *, expected: bool, seconds: float = 10.0) -> None:
+        """A file arrives a moment after the click that asked for it, later on a slow PC.
+        Wait for one that has started, and for one the link says will come."""
+        waited = 0.0
+        while waited < seconds and not page.is_closed():
+            if not self._saving and (self._downloads or not expected):
+                return
+            with contextlib.suppress(PlaywrightError):
+                page.wait_for_timeout(100)
+            waited += 0.1
 
     def _wait_for_window(self, page: Page, seconds: float = 10.0) -> None:
         """The click opened a window (window.open, a target=_blank link). The browser only
@@ -1140,8 +1160,9 @@ class BrowserSession:
         page, loc, desc = self._target(element_id)
         before = page.url
         opens = _opens(page)
-        new_tab = False
+        new_tab = saves = False
         with contextlib.suppress(PlaywrightError):
+            saves = bool(loc.evaluate("e => !!e.closest('a[download]')", timeout=2_000))
             new_tab = bool(
                 loc.evaluate("e => (e.closest('a,form') || {}).target === '_blank'", timeout=2_000)
             )
@@ -1158,7 +1179,9 @@ class BrowserSession:
         except PlaywrightError as exc:
             # The click went through and the page moved on (a login, a link): that is
             # success, not an error. Anything else is a real failure.
-            if page.url == before and not _navigating(exc) and self._click_at_place(page, loc):
+            if _closed_by_click(exc):
+                pass  # a window whose button closes it was gone before the click was confirmed
+            elif page.url == before and not _navigating(exc) and self._click_at_place(page, loc):
                 note = " (clicked at its place on screen: it kept moving or ignored the first try)"
             elif (
                 page.url == before
@@ -1189,6 +1212,7 @@ class BrowserSession:
                     ) from exc
                 raise
         self._settle(page)
+        self._wait_for_download(page, expected=saves)
         if new_tab or _opens(page) > opens:
             self._wait_for_window(page)
         if page.url != before and not page.is_closed():

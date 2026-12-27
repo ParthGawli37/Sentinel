@@ -11,6 +11,9 @@ from __future__ import annotations
 import re
 
 _FENCED_JSON = re.compile(r"```(?:json)?\s*\{.*?\}\s*```", re.DOTALL)
+_CODE = re.compile(
+    r"(^[ \t]*```(?!(?:json)?\s*\{)[^\n]*\n.*?^[ \t]*```[ \t]*$)", re.DOTALL | re.MULTILINE
+)
 _TOOL_JSON_LINE = re.compile(
     r"^\s*\{\s*\"(?:tool|name|function|arguments|args)\".*\}\s*,?\s*$", re.MULTILINE
 )
@@ -64,6 +67,12 @@ def clean_text(text: str) -> str:
     evidence IDs. Leaves URLs and the IDs people type alone."""
     if not text:
         return text
+    # Code to copy stays exactly as it was written (ADR-060).
+    parts = _CODE.split(text)
+    if len(parts) > 1:
+        return "\n".join(
+            p.strip("\n") if n % 2 else clean_text(p) for n, p in enumerate(parts) if p.strip()
+        )
     out = _FENCED_JSON.sub("", text)
     out = _TOOL_JSON_LINE.sub("", out)
     out = _EVIDENCE_LIST.sub("", out)
@@ -90,8 +99,13 @@ def speakable(text: str, *, done: bool = True) -> str:
         text = text[: max(text.rfind(" "), text.rfind("\n")) + 1]
     lines = text.split("\n")
     out: list[str] = []
+    code = False
     for i, line in enumerate(lines):
         row = line.strip()
+        if row.startswith("```") or code:  # code to copy: not a sign is changed
+            code = code != row.startswith("```")
+            out.append(line)
+            continue
         if not row.startswith("|"):
             words = re.sub(r"^\s*#+\s+", "", line).replace("**", "")
             if words != line.replace("**", "") and (done or i + 1 < len(lines)):

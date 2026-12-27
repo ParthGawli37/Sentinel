@@ -19,6 +19,8 @@ QA_TERMS = """- learn, study, understand, explore, get to know the app or a modu
 - test, check, try or validate a page, feature or flow now: "task". The instruction says
   what to do and what must be true: the main flow first, then wrong, empty and limit
   values when they ask for negative, boundary or full testing.
+- test a whole module properly, work with several separate parts, "make a plan to test X",
+  "how would you test X here": "plan". It is talked over before anything runs.
 - smoke test, "is the build OK", "does it work": "investigate" (look-only, main pages).
 - sanity test: "task" on just the area they name, after a change.
 - regression, "run everything again": "command" /runall when there are test cases;
@@ -29,7 +31,8 @@ QA_TERMS = """- learn, study, understand, explore, get to know the app or a modu
 - role or access testing ("what can a tenant open"): "investigate" with that "role".
 - write a bug report from what they tell, how severe a bug is, what to test first from a list
   of changes, what to retest or leave out, questions on a requirement, a daily status, values
-  to try: these are words, so talk. Give the finished text at once, never a job."""
+  to try, code or a script, a query, a command, an error to explain, a message: these are
+  words, so talk. Give the finished text at once, never a job."""
 
 READ_PROMPT = """You read one message that a software tester typed to Sentinel, a QA agent that
 works in a real browser. Decide what they want DONE. Reply with ONE JSON object only.
@@ -40,6 +43,8 @@ The objects:
 {{"type": "explore", "area": "module names, or empty for the whole app", "role": ""}}
 {{"type": "qa", "area": "what to write test cases for"}}
 {{"type": "task", "instruction": "the steps and what must be true", "role": ""}}
+{{"type": "plan", "title": "the goal", "steps": ["2 to 5 parts, each checked on its own"],
+  "leave_out": "", "assume": "", "role": ""}}
 {{"type": "investigate", "role": ""}}
 {{"type": "recheck", "finding": "BUG-01 or all"}}
 {{"type": "command", "command": "/runall"}} (or /runcases TC-.., /findings, /cases,

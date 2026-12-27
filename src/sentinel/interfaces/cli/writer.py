@@ -22,6 +22,7 @@ _ENDS = re.compile(r"[.!?][\"')\]]*$")
 _SHORT_FORMS = re.compile(r"(?:^|\()(?:e\.g|i\.e|etc|vs|no|approx|mr|mrs|dr)\.$", re.IGNORECASE)
 _ASKS = re.compile(r"^(?:What|Which|Who|Where|When|How|Shall|Should|Do|Does|Would|Want|Is|Are)$")
 _PIECES = re.compile(r"\n|[^\s]+")
+_FENCE = re.compile(r"(?:(?<=\n)|\A)[ \t]*```[^\n]*(?P<end>\n)?")
 INDENT = "  "
 
 
@@ -42,14 +43,42 @@ class AnswerWriter:
         self._opening = True  # the first paragraph: the answer itself, kept short
         self._labelled = False  # this paragraph starts with a label
         self._bold = False
+        self._code = False  # between two lines of three backticks
         self._title = False  # inside "## a heading"
 
     def feed(self, text: str) -> None:
-        text = self._rest + text
-        cut = max(text.rfind(" "), text.rfind("\n")) + 1
-        self._rest = text[cut:]
-        for piece in _PIECES.findall(text[:cut]):
+        self._rest += text
+        while self._rest:
+            if self._code:  # whole lines, exactly as written, so that they can be copied
+                line, ended, rest = self._rest.partition("\n")
+                if not ended:
+                    return
+                self._rest = rest
+                self._code_line(line)
+                continue
+            fence = _FENCE.search(self._rest)
+            cut = max(self._rest.rfind(" "), self._rest.rfind("\n")) + 1
+            before = self._rest[: fence.start() if fence else cut]
+            self._words(before)
+            if fence is None or not fence.group("end"):  # the rest of its line is to come
+                self._rest = self._rest[len(before) :]
+                return
+            self._rest = self._rest[fence.end() :]
+            self._line_end()
+            self._code = True
+
+    def _words(self, text: str) -> None:
+        for piece in _PIECES.findall(text):
             self._line_end() if piece == "\n" else self._word(piece)
+
+    def _code_line(self, line: str) -> None:
+        if line.strip().startswith("```"):
+            self._code, self._new_line, self._new_sentence = False, True, True
+            self._after, self._length, self._blank = "text", LONG, True
+            return
+        self._console.print("\n", end="")
+        self._console.print(Text(line), end="", highlight=False, soft_wrap=True)
+        self._fresh = False
 
     def end(self) -> None:
         self.feed("\n")
