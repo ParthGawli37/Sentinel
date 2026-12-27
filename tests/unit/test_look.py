@@ -18,9 +18,17 @@ from sentinel.services.view import Cell, Fact, Standing, Tone, View
 WHERE = '/cart · button "Empty cart" (#empty-cart)'
 
 
-def _screen(width: int = 80) -> tuple[Console, io.StringIO]:
+def _screen(width: int = 80, old_windows: bool = False) -> tuple[Console, io.StringIO]:
+    # The kind of window is said here: Rich asks Windows for it, and a build server has none.
     out = io.StringIO()
-    return Console(file=out, width=width, force_terminal=True, color_system=None), out
+    console = Console(
+        file=out,
+        width=width,
+        force_terminal=True,
+        color_system=None,
+        legacy_windows=old_windows,
+    )
+    return console, out
 
 
 def _started(plain: str, where: str = "") -> ProgressEvent:
@@ -72,6 +80,12 @@ def test_the_running_step_moves_only_in_a_real_terminal() -> None:
     with WORKING.on(Console(file=plain)):
         assert not WORKING.shown
     assert plain.getvalue() == ""
+
+
+def test_nothing_moves_in_an_old_windows_console() -> None:
+    console, _ = _screen(old_windows=True)
+    with WORKING.on(console):
+        assert not WORKING.shown
 
 
 def test_the_question_takes_the_moving_line_away(monkeypatch: pytest.MonkeyPatch) -> None:
