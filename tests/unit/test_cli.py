@@ -320,7 +320,7 @@ def test_bare_sentinel_start_screen_setup_and_numbers(
     # provider 1, empty key (skipped), then pick option 1 (open demo), then /status
     out = runner.invoke(cli.app, [], input="1\n\n1\n/status\n9\n/exit\n")
     assert out.exit_code == 0, out.output
-    assert "███" in out.output and "No model key is saved" in out.output
+    assert "▀▀▀▀" in out.output and "No model key is saved" in out.output
     assert "Skipped" in out.output and "Add a key first" in out.output
     assert "-> Open demo" in out.output
     assert "Ready" in out.output and "Project" in out.output  # the start box (ADR-050)
@@ -395,7 +395,7 @@ def test_settings_mode_changes_then_restarts_into_the_same_chat(
     out = runner.invoke(cli.app, [], input="\n".join(typed) + "\n")
     assert out.exit_code == 0, out.output
     assert "Settings mode" in out.output and "That is work for the chat" in out.output
-    assert "Restarting Sentinel" in out.output and out.output.count("███") >= 2
+    assert "Restarting Sentinel" in out.output and out.output.count("▀▀▀▀") >= 2
     before, after = out.output.split("Restarting Sentinel")
     assert "Browser window" in before and "Browser window" not in after
     home_now = starts[-1].chat.home()
@@ -451,17 +451,20 @@ def test_leaving_settings_with_nothing_changed_goes_straight_back(
     assert "Restarting" not in out.output and "Bye." in out.output
 
 
-def test_logo_face_beside_the_word_or_above_it() -> None:
+def test_logo_face_only_when_there_is_room() -> None:
     from rich.console import Console
 
     from sentinel.interfaces.cli import logo
 
-    for width, beside in ((120, True), (80, False)):
-        out = Console(width=width, record=True, file=io.StringIO())
-        logo.show(out)
-        lines = out.export_text().splitlines()
-        assert len(lines) == (10 if beside else 15)
-        assert "▄▄▄▄▀▀▀▄▄▄▄" in lines[4] and (("██████" in lines[2]) is beside)
+    for art in (logo.FACE, logo.WORDMARK):  # a crooked row would bend the drawing
+        assert len({len(row) for row in art.strip("\n").splitlines()}) == 1
+    for width, rows in ((120, 13), (80, 5), (40, 1)):
+        out = io.StringIO()
+        logo.show(Console(file=out, width=width))
+        lines = out.getvalue().rstrip("\n").splitlines()
+        assert len(lines) == rows and max(map(len, lines)) <= width
+        # only signs the usual Windows cmd fonts have
+        assert set("".join(lines)) <= set(" █▀▄SENTIL")
 
 
 def test_several_picks_in_one_line() -> None:

@@ -1,4 +1,5 @@
-"""How the terminal looks (ADR-050): every colour, sign, box and table in one place.
+"""How the terminal looks (ADR-050): every colour, sign, box and table in one place
+(the logo's own colours are in ``logo``).
 
 Each colour has one meaning: green is fine, amber wants a look, red failed, blue is the
 person and what can be typed, grey is extra detail. A sign or a word always goes with it.
@@ -27,11 +28,9 @@ from rich.theme import Theme
 
 from sentinel.services.view import Cell, Fact, Standing, Tone, View
 
-GOOD, WARN, BAD = "#00c853", "#ffc247", "#ff6b5e"
+GOOD, WARN, BAD = "#12b85f", "#ffc247", "#ff6b5e"
 YOU, QUIET, LINE = "#4fc3f7", "#8a8f8a", "#2f6b45"
 BAR, BAR_BACK = "#d8f5df", "#12351f"
-LOGO_FACE, LOGO_EYE = "#00c853", "#e6ffb3"
-LOGO_WORD = ("#87ff5f", "#5fff5f", "#00e676", "#00c853", "#00a844")  # top line first
 WIDEST = 100  # longer lines are hard to read, also in a wide window
 
 _MEANS = {
