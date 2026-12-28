@@ -83,6 +83,7 @@ from sentinel.services.reading import ReadingService, asks_again, to_read
 from sentinel.services.recommend import Advice, RecommendService
 from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.research import ResearchService
+from sentinel.services.resume import stopped_job
 from sentinel.services.schedules import ScheduleService
 from sentinel.services.steer import (
     RESUME_PROMPT,
@@ -93,8 +94,10 @@ from sentinel.services.steer import (
     change_list,
     goes_on,
     load_work,
+    other_work,
     save_work,
     says_stop,
+    set_aside,
     yes_or_no,
 )
 from sentinel.services.tasks import TaskResult, TaskService
@@ -465,6 +468,7 @@ should go differently, or to go on with it, reply with {{"type": "resume"}} and 
 else: it goes on from where it stopped, with their words. For something else, do that.
 """
 STOPPED = "Stopped."
+AUTO_ON = "/auto resume"  # goes on with the last hands-off run
 SAY_CONTINUE = 'Say "continue" to go on from here, or tell me what to do differently.'
 PICKS_FIRST = (
     "test data is fine, and when a page needs something picked first (a company, a branch, "
@@ -1201,6 +1205,10 @@ def _one_step(reply: ChatReply, lately: Sequence[str] = ()) -> ChatReply:
     return reply.model_copy(update={"options": [], "offer": best, "text": text})
 
 
+def _left_alone(p: Project) -> Callable[[str], bool]:
+    return set_aside([m.text for m in CaseStore(p.db).said(200)])
+
+
 def _new_choices(session: ChatSession, options: list[ChatOption]) -> list[ChatOption]:
     """The options not offered lately; a list of one is no choice, so then none."""
     new = [o for o in options if o.command not in session.shown]
@@ -1386,6 +1394,7 @@ class ChatSession(BaseModel):
     pending_site: str = ""  # a pasted URL waiting for its site type
     streamed: str = ""  # this turn's answer as already shown while it was written
     pending_request: str = ""  # what the person asked for while that question was open
+    unanswered: str = ""  # asked last, but the window closed before it was done
     joined: str = ""  # the project whose chat this is; another project has its own
     reopened: bool = False  # the chat from before the window was closed goes on
     work: Work | None = None  # under way, or stopped and waiting for "continue" (ADR-061)
@@ -2002,10 +2011,15 @@ class ChatService:
         """Sentinel's own picture of the project's quality, from its records (ADR-038)."""
         roles = self.roles(project_name)
         login = self.has_login(project_name)
-        return self._with(project_name, lambda p: picture(p, roles, has_login=login))
+        return self._with(
+            project_name, lambda p: picture(p, roles, has_login=login, aside=_left_alone(p))
+        )
 
     def _picture_text(self, p: Project) -> str:
-        pic = picture(p, self.roles(p.profile.name), has_login=self.has_login(p.profile.name))
+        pic = picture(
+            p, self.roles(p.profile.name), has_login=self.has_login(p.profile.name),
+            aside=_left_alone(p),
+        )  # fmt: skip
         lines = [f"- {s.text}" for s in pic.suggestions[:6]]
         return "\n".join([*pic.since_lines(), *lines]) or "(nothing yet)"
 
@@ -2173,6 +2187,16 @@ class ChatService:
             session.id = last or new_id("chat")
             session.history = store.messages(last) if last else []
             session.work = load_work(p.root)
+            job = stopped_job(p.db) if session.work is None else None
+            if job and (not session.history or session.history[-1].created_at < job.updated_at):
+                # A hands-off run that a crash or a closed window cut off (ADR-025).
+                session.work = Work(command=AUTO_ON, said=job.said or ", ".join(job.features))
+            asked = session.history[-1] if session.history else None
+            session.unanswered = ""
+            if asked and asked.role == "user" and not asked.text.startswith(("/", "(")):
+                known = session.work.said if session.work else ""
+                if HIDDEN not in asked.text and asked.text != known and len(asked.text) > 15:
+                    session.unanswered = asked.text
             session.reopened = bool(last)
 
         session.joined = session.project
@@ -2185,6 +2209,7 @@ class ChatService:
     def _new_chat(self, session: ChatSession) -> ChatReply:
         session.id, session.history, session.reopened = new_id("chat"), [], False
         session.work, session.planning, session.shown = None, False, []
+        session.unanswered = ""
         self._keep_work(session)
         return ChatReply(
             kind="command",
@@ -2194,6 +2219,7 @@ class ChatService:
     def _begin(self, session: ChatSession, work: Work) -> Work:
         """Work starts: kept at once, so "continue" works even after a closed window."""
         self._sid(session)
+        self._cancel.talk = self._talked(session, whole=True)
         session.work = work
         self._keep_work(session)
         return work
@@ -2276,6 +2302,11 @@ class ChatService:
                 go_on = ChatOption(label="Go on with the work that was stopped",
                                    command="/continue", about=about)  # fmt: skip
                 steps = [go_on]
+            if session.unanswered:  # the window closed before it was done
+                first = " ".join(session.unanswered.split())
+                about = f'"{first[:100]}{"..." if len(first) > 100 else ""}"'
+                steps = [ChatOption(label="Do what you asked for last",
+                                    command=session.unanswered, about=about)]  # fmt: skip
             settings = self._settings.load()
             last = settings.offered.get(session.project, "")  # not the same one every time
             fresh = [o for o in steps if o.command != last] or steps
@@ -2299,6 +2330,9 @@ class ChatService:
                     Fact(name="This chat", value=talk),
                     Fact(name="Other site", value=other),
                 ]
+            if session.unanswered and session.work is not None:
+                talk = Cell(text=session.work.said[:90] or "a run", note='To go on: "continue"')
+                reply.view.facts.append(Fact(name="Stopped", value=talk))
             if reply.offer is not None:
                 session.offered = reply.next_command
                 settings.offered[session.project] = session.offered
@@ -2396,6 +2430,7 @@ class ChatService:
         """One message. ``picked``: the options it was typed with ("1, but as Tenant")."""
         cancel = cancel or CancellationToken()
         self._cancel = cancel
+        session.unanswered = ""
         gate = Gate(sink)
         before = session.work
 
@@ -2628,6 +2663,10 @@ class ChatService:
             return "I did not take that along: press Esc first, then type the login or key."
         if text.startswith("/"):
             return "Settings wait until I am done. Press Esc to stop me first."
+        if other := other_work(text):
+            cancel.instead = other
+            cancel.cancel("stopped to do something else")
+            return 'Stopping this. I do that next; "continue" brings this back.'
         if session.work is not None:  # with no work under way it is the next message
             self._save(session, "user", text)
         cancel.say(text)
@@ -2641,12 +2680,13 @@ class ChatService:
             gate.closed = True
             raise
 
-    def _talked(self, session: ChatSession) -> str:
-        """What was said lately, for a run: it has no other way to know (ADR-061)."""
+    def _talked(self, session: ChatSession, *, whole: bool = False) -> str:
+        """What was said lately, for a run: it has no other way to know (ADR-061).
+        ``whole``: with the newest message, for work made of parts."""
         said = self._with(
             session.project, lambda p: CaseStore(p.db).messages(self._sid(session), 13)
         )
-        return "\n".join(_brief(m, 400) for m in said[:-1])
+        return "\n".join(_brief(m, 400) for m in (said if whole else said[:-1]))
 
     def _remembered(self, session: ChatSession) -> str:
         """The older part of this chat and the chats before it, for the model."""
@@ -4696,37 +4736,45 @@ class ChatService:
         features = [] if resume else split_features(arg)
         if not resume and not features:
             raise NotFoundError("Usage: /auto login, PIM, leave [--every 60]  or  /auto resume")
-        what = (
-            "continue the last autonomous run"
-            if resume
-            else ("test these features hands-off (learn, design, run, re-check, save)")
-        )
-        repeat = f", then repeat every {every} min until stopped" if every else ""
-        answer = approvals.request(
-            ApprovalRequest(
-                action=what + repeat,
-                target=", ".join(features) or project,
-                permission="review",
-                site=self._site_word(project),
-                plain="go on with the last hands-off run"
-                if resume
-                else "test these on my own: learn, write cases, run, check again, save",
-                effect="clicks, types and saves test data on test and local sites; a live site "
-                "is only looked at; no more questions until it ends",
-                detail=", ".join(features),
-                size=sized(count(len(features), "part"), f"again every {every} min" * bool(every)),
-                reason="one yes for the whole job: clicking, typing and test data on test "
-                "and local sites; live sites stay look-only. Esc stops it after the current step.",
+        if resume:  # agreed to when it started; the person now says go on (ADR-061)
+            asked = session.work.said if session.work else ""
+        else:
+            repeat = f", then repeat every {every} min until stopped" if every else ""
+            answer = approvals.request(
+                ApprovalRequest(
+                    action="test these features hands-off (learn, design, run, re-check, save)"
+                    + repeat,
+                    target=", ".join(features),
+                    permission="review",
+                    site=self._site_word(project),
+                    plain="test these on my own: learn, write cases, run, check again, save",
+                    effect="clicks, types and saves test data on test and local sites; a live "
+                    "site is only looked at; no more questions until it ends",
+                    detail=", ".join(features),
+                    size=sized(
+                        count(len(features), "part"), f"again every {every} min" * bool(every)
+                    ),
+                    reason="one yes for the whole job: clicking, typing and test data on test "
+                    "and local sites; live sites stay look-only. Esc stops it.",
+                )
             )
-        )
-        if answer is not ApprovalDecision.ALLOW:
-            return ChatReply(kind="command", text="OK, not starting it.")
-        self._begin(session, Work(command="/auto resume"))
+            if answer is not ApprovalDecision.ALLOW:
+                return ChatReply(kind="command", text="OK, not starting it.")
+            said = self._with(project, lambda p: CaseStore(p.db).said(1))
+            words = said[-1].text if said else ""
+            asked = "" if words.startswith("/") or len(words) < 15 else words
+        self._begin(session, Work(command=AUTO_ON, said=asked or ", ".join(features)))
         if resume:
             job = self._auto.resume(project, sink=sink, cancel=cancel, grants=grants)
         else:
             job = self._auto.start(
-                project, features, sink=sink, cancel=cancel, grants=grants, every_minutes=every
+                project,
+                features,
+                sink=sink,
+                cancel=cancel,
+                grants=grants,
+                every_minutes=every,
+                said=asked,
             )
         options = [ChatOption(label="Show the bugs", command="/findings")]
         if job.status is not JobStatus.DONE:

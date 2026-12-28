@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
 from difflib import SequenceMatcher
@@ -34,7 +35,7 @@ from rich.markup import escape as escape_markup
 
 from sentinel import __version__
 from sentinel.core.errors import SentinelError
-from sentinel.history.cases import CaseStatus, TestCase
+from sentinel.history.cases import CaseStatus, ChatMessage, TestCase
 from sentinel.history.suites import Suite
 from sentinel.interfaces.cli import logo, look
 from sentinel.interfaces.cli.look import WORKING, speaker
@@ -70,7 +71,6 @@ from sentinel.services.chat import (
 )
 from sentinel.services.providers import hide_keys, provider_name, typed_keys
 from sentinel.services.qa import QaRunResult
-from sentinel.services.resume import Unfinished
 from sentinel.services.settings_mode import Switch
 from sentinel.services.typeahead import TypeAhead
 from sentinel.services.typed_login import mask_typed_password
@@ -148,12 +148,21 @@ def _keys_during_run() -> str:
     got = ""
     while msvcrt.kbhit():
         key = msvcrt.getwch()
-        if key in "\r\n" and msvcrt.kbhit():  # a line inside pasted text, not its end
-            key = " "
+        if key in "\r\n" and _more_keys(msvcrt.kbhit):  # inside pasted text, not its end
+            TYPED_AHEAD.append("\n")
+            got = "typed"
+            continue
         got = _take_key(key) or got
         if got in ("esc", "said"):
             break
     return got
+
+
+def _more_keys(waiting: Callable[[], bool]) -> bool:
+    """Whether more keys follow at once: pasted text comes in one go, a person does not."""
+    if not waiting():
+        time.sleep(0.03)
+    return bool(waiting())
 
 
 def _take_key(key: str) -> str:
@@ -206,14 +215,23 @@ def _background[T](
         except BaseException:  # the browser went away in the middle of a step
             log.exception("A run broke off")
 
-    worker = threading.Thread(target=target, daemon=True)
+    done = threading.Event()
+
+    def until_done() -> None:
+        try:
+            target()
+        finally:
+            done.set()
+
+    # Not worker.join(): on Python 3.12, Ctrl+C during a join marks the thread as ended while
+    # it goes on, so the run kept writing over the prompt of the next message (28 Dec).
+    worker = threading.Thread(target=until_done, daemon=True)
     with WORKING.on(console, STEER_HINT if overhear else STOP_HINT):
         worker.start()
         if sys.platform == "win32" and not WORKING.shown:
             console.print("[dim]Esc: stop after this step.[/]")
         try:
-            while worker.is_alive():
-                worker.join(0.1)
+            while not done.wait(0.1):
                 key = "" if cancel.cancelled else _keys_during_run()
                 if key == "esc":
                     console.print("[yellow]Stopping...[/]")
@@ -227,13 +245,14 @@ def _background[T](
                         console.print(f"[yellow]{escape_markup(note)}[/]")
                     WORKING.stopping = cancel.cancelled
                 if overhear is not None:
-                    WORKING.typing = _masked("".join(TYPED_AHEAD))
+                    WORKING.typing = _masked(" ".join("".join(TYPED_AHEAD).split("\n")))
         except KeyboardInterrupt:
             if not ASKING.is_set():  # at a question Ctrl+C is the answer no
                 console.print("[yellow]Stopping... (Ctrl+C again to quit)[/]")
             WORKING.stopping = True
             cancel.cancel("stopped by a person (Ctrl+C)")
-            worker.join()
+            while not done.wait(0.1):  # short waits: Windows hears Ctrl+C only between them
+                pass
     if not outcome:
         raise typer.Exit(code=2)
     result = outcome[0]
@@ -1485,40 +1504,14 @@ def _logs_command(services: Services, text: str) -> bool:
     return True
 
 
-def _offer_unfinished(services: Services) -> str:
-    """At start-up: offer each unfinished autonomous run. Returns the project of a run
-    that was continued (the chat then opens on it), else ""."""
-    opened = ""
-    for item in services.resume.unfinished():
-        console.print(f"\n[bold yellow]Unfinished:[/] {item.title}")
-        go_on = look.Pick("Continue", "I go on with what is left and skip what is done.")
-        leave = look.Pick("Leave it", "Nothing runs. You can continue it later.")
-        _show_picks([go_on, look.Pick("Show what was done", "You read it, then decide."), leave])
-        choice = _pick(3, "  Pick", default=1)
-        if choice == 2:
-            console.print(item.details)
-            _show_picks([go_on, leave])
-            choice = 1 if _pick(2, "  Pick", default=1) == 1 else 3
-        if choice == 3:
-            services.resume.leave(item.project, item.job_id)
-            console.print(
-                '[dim]Left as it is. Say "continue the autopilot run" to pick it up later.[/]'
-            )
-            continue
-        _continue(services, item)
-        opened = item.project
-    return opened
-
-
-def _continue(services: Services, item: Unfinished) -> None:
-    sink = ConsoleProgressSink(console)
-    try:
-        job = _background(lambda cancel: services.auto.resume(item.project, sink=sink,
-                                                              cancel=cancel))  # fmt: skip
-    except typer.Exit:
-        console.print("[yellow]That stopped early. It is still offered next time.[/]")
-        return
-    console.print(auto_summary(job))
+def _said_before(history: Sequence[ChatMessage]) -> None:
+    """The last things said, each on one line, so the chat is easy to pick up again."""
+    for m in [m for m in history if not m.text.startswith("/")][-4:]:
+        text = " ".join(m.text.split())
+        if len(text) > 160:
+            text = text[:160].rsplit(" ", 1)[0] + " ..."
+        who = speaker("you" if m.role == "user" else "sentinel")
+        console.print(f"{who} [dim]{escape_markup(text)}[/]")
 
 
 def _print_models(services: Services) -> None:
@@ -2021,16 +2014,16 @@ def _chat_loop(
         if headed:
             services = _services(headless=False)
         _test_models(services)
-        project = _offer_unfinished(services) or project
     try:
         session = services.chat.reopen(project)  # closing the window ends nothing (ADR-061)
+        if start and not session.project:  # no last site, but a run that was cut off
+            cut_off = next((u.project for u in services.resume.unfinished()), "")
+            session = services.chat.reopen(cut_off) if cut_off else session
     except SentinelError as exc:
         raise _fail(exc) from exc
     if not start:
         console.print(f"[dim]{GUIDE}[/]")
-    for m in session.history[-6:]:
-        who = speaker("you" if m.role == "user" else "sentinel")
-        console.print(f"{who} [dim]{escape_markup(m.text[:200])}[/]")
+    _said_before(session.history)
     approvals = ConsoleApprovalPort(console)
     sink = ConsoleProgressSink(console)
     options = _show_reply(services.chat.welcome(session))
@@ -2116,9 +2109,9 @@ def _chat_loop(
                             else ".[/]"
                         )
                     )
-                    waiting += token.unheard()
+                    waiting += [token.instead] if token.instead else token.unheard()
                     break
-                waiting += token.unheard()
+                waiting += [token.instead] if token.instead else token.unheard()
                 if reply.kind == "exit":
                     console.print(reply.text)
                     return

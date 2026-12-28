@@ -9,7 +9,7 @@ never decides what is shown first here.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from enum import IntEnum
 
@@ -105,8 +105,10 @@ def picture(
     *,
     has_login: bool = True,
     now: datetime | None = None,
+    aside: Callable[[str], bool] = lambda _title: False,
 ) -> QualityPicture:
-    """The quality picture of one project, from its records."""
+    """The quality picture of one project, from its records. ``aside``: titles the person
+    asked to leave alone; they are counted, never suggested."""
     now = now or datetime.now(UTC)
     tasks = HistoryStore(project.db, project.log_dir).list(200)
     findings = [f for f in FindingStore(project.db).bugs() if f.status is Verification.UNVERIFIED]
@@ -162,7 +164,7 @@ def picture(
         )
     title = {c.id: c.title for c in cases}
     last = {c: rs[-1] for c, rs in by_case.items()}
-    for case_id in failing[:2]:
+    for case_id in [c for c in failing if not aside(title.get(c, ""))][:2]:
         run = last[case_id]
         out.append(
             Suggestion(
@@ -174,7 +176,8 @@ def picture(
             )
         )
     serious = (Severity.CRITICAL, Severity.HIGH)
-    for f in sorted(findings, key=lambda f: (f.severity not in serious, f.created_at)):
+    wanted = [f for f in findings if not aside(f.title)]
+    for f in sorted(wanted, key=lambda f: (f.severity not in serious, f.created_at)):
         out.append(
             Suggestion(
                 rank=Rank.BROKEN if f.severity in serious else Rank.NOT_RECHECKED,
@@ -184,7 +187,7 @@ def picture(
                 command=f"/recheck {f.code}",
             )
         )
-    for case_id in flaky[:1]:
+    for case_id in [c for c in flaky if not aside(title.get(c, ""))][:1]:
         out.append(
             Suggestion(
                 rank=Rank.FLAKY,

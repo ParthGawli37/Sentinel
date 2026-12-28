@@ -105,3 +105,19 @@ def test_a_run_stops_scrolling_at_the_end_and_its_replay_skips_what_missed(
         "demo-site", run.task_id, approvals=HeadlessApprovalPort(), sink=RecordingProgressSink()
     )
     assert again.completed, again.summary
+
+
+PICKER = """<title>R</title><header><button>{0}</button></header>
+<main><h1>Reports</h1></main><script>fetch('/api/report')</script>"""
+
+
+def test_a_refused_request_points_at_the_picker_nobody_used(
+    session: BrowserSession, pages: tuple[Path, str]
+) -> None:
+    root, url = pages
+    for label, told in (("Admin Select company", True), ("Admin Company B", False)):
+        (root / "index.html").write_text(PICKER.format(label), encoding="utf-8")
+        seen = session.goto(url + "/index.html").summary()
+        time.sleep(0.3)
+        seen += session.read().summary()  # wherever the answer came in
+        assert "404" in seen and (f"nothing is chosen yet in '{label}'" in seen) is told

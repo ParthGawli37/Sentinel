@@ -26,6 +26,21 @@ reading and remembering the on going chat memory", "closing and reopening starts
 - **A list of finished changes** ("Done: 1. ... 7. ...") becomes a plan with one check for
   each point, made by code, so no point is dropped.
 
+## Added on 28 Dec, after Parth tried it ("I couldn't coordinate")
+
+- A hands-off run cut off earlier was offered and run at start-up, outside the chat: nothing
+  typed reached it. Now the chat opens first and the run is part of it. This replaces the
+  three start-up choices of ADR-025; "continue" goes on, "new chat" leaves it.
+- After Ctrl+C the prompt came back while the run went on (Python 3.12 takes an interrupted
+  `Thread.join` for the end of the thread). It now waits for the step it is in.
+- "stop this and check Taxes", "that is not what I asked" or a pasted list of changes ends the
+  running work and is done next. Pasted lines stay lines.
+- A hands-off job keeps the person's own words, and every part of it reads them and the chat.
+- A request that was never answered because the window closed is offered first.
+- What the person asked to leave alone ("pay little attention to ...") is not suggested.
+- When the server refuses a request while a picker in the top bar still says "Select ...",
+  the page reading says so: choose first, it is no bug yet.
+
 ## Reading a page
 
 The same chat had 16 scrolls in a row that never reached the table. The mouse wheel was over

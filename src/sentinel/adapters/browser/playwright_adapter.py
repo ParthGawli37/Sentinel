@@ -703,6 +703,22 @@ class PageState(BaseModel):
     def element(self, element_id: str) -> Element | None:
         return next((e for e in self.elements if e.id == element_id), None)
 
+    def _not_chosen(self) -> str:
+        """The picker in the top bar or menu that still says "Select company", when the
+        server refused a request (400, 404 ...)."""
+        problems = " ".join([*self.failed_requests, *self.console_errors, *self.api_calls])
+        if not re.search(r"\b(?:400|403|404|409|422)\b", problems):
+            return ""
+        return next(
+            (
+                e.label for e in self.elements
+                if e.menu and e.tag != "a"
+                and re.search(r"\b(?:select|choose|pick)\s+(?:an?\s+|the\s+|your\s+)?[a-z]{3,}",
+                              e.label, re.I)
+            ),
+            "",
+        )  # fmt: skip
+
     def summary(self, max_text: int = 2500) -> str:
         """What the model reads. The page's own text comes before the list of elements, and
         the site's menu comes last: a long menu must never push the content out."""
@@ -716,6 +732,12 @@ class PageState(BaseModel):
             lines.append("Console errors: " + " | ".join(self.console_errors[:5]))
         if self.failed_requests:
             lines.append("Failed requests: " + " | ".join(self.failed_requests[:5]))
+        if picker := self._not_chosen():
+            lines.append(
+                f"Note: the server refused a request, and nothing is chosen yet in '{picker}'. "
+                "Choose one there first and try again. It is no bug unless it also happens with "
+                "one chosen."
+            )
         if self.api_calls:
             lines.append(
                 "API calls the page made (the network log; this is what DevTools would "

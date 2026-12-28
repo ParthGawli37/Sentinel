@@ -21,6 +21,8 @@ class CancellationToken:
         self._event = threading.Event()
         self._lock = threading.Lock()
         self.reason = ""
+        self.instead = ""  # what the person wants done in place of this work
+        self.talk = ""  # what was said in the chat before, for every part of the work
         self._said: list[str] = []
         self._heard = 0
 
