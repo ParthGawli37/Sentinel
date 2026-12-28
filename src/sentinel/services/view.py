@@ -37,6 +37,15 @@ class Fact(BaseModel):
     whole: bool = False  # a file path: never broken over two lines
 
 
+class Part(BaseModel):
+    """Rows of a table under a heading of their own, such as one page of a module."""
+
+    module: str
+    page: str
+    counts: list[Cell] = []
+    rows: list[list[Cell]] = []
+
+
 class View(BaseModel):
     text: str  # the part of the reply's text this stands for
     title: str = ""  # a box with this title, holding ``counts`` and ``facts``
@@ -45,6 +54,7 @@ class View(BaseModel):
     lead: str = ""  # said above the table
     columns: list[str] = []
     rows: list[list[Cell]] = []
+    parts: list[Part] = []  # the same columns, in parts instead of ``rows``
     wide: int = 0  # the column that takes the room that is left
     after: str = ""  # said under the table
     first_only: bool = False  # the box already names the first option: leave out the list
@@ -67,6 +77,15 @@ class View(BaseModel):
                 "counts": [cell(c) for c in self.counts],
                 "facts": [f.model_copy(update={"value": cell(f.value)}) for f in self.facts],
                 "rows": [[cell(c) for c in row] for row in self.rows],
+                "parts": [
+                    Part(
+                        module=clean(p.module),
+                        page=clean(p.page),
+                        counts=p.counts,
+                        rows=[[cell(c) for c in row] for row in p.rows],
+                    )
+                    for p in self.parts
+                ],
             }
         )
 

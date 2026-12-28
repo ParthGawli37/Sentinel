@@ -79,5 +79,54 @@ def test_cases_and_a_run_as_tables(tmp_path: Path) -> None:
 
     run = _view(say("run TC-01"))
     assert run.title == "Test run finished" and run.counts[0].text == "1 failed"
-    assert "The total is empty" in run.rows[0][2].note
+    assert "The total is empty" in run.parts[0].rows[0][2].note
     assert [f.name for f in run.facts] == ["Report", "Excel"]
+
+
+def test_a_run_is_shown_by_module_and_page() -> None:
+    """28 Dec: every page and module in a part of its own, in the text and in the box."""
+    from io import StringIO
+
+    from rich.console import Console
+
+    from sentinel.history.cases import CaseRun, RunStatus, TestCase
+    from sentinel.interfaces.cli import look
+    from sentinel.reporting.places import Place
+    from sentinel.services.chat import _qa_reply  # pyright: ignore[reportPrivateUsage]
+    from sentinel.services.qa import CaseRunView, QaRunResult
+
+    def view(n: int, status: RunStatus, place: Place) -> CaseRunView:
+        case = TestCase.model_construct(id=f"TC-0{n}", title=f"Title {n}")
+        run = CaseRun.model_construct(status=status, actual="Shows [0]", recheck=Recheck.NONE)
+        return CaseRunView.model_construct(case=case, run=run, place=place)
+
+    from sentinel.history.cases import Recheck
+
+    reports, taxes = Place("Expenses", "Reports"), Place("Bank & Cash", "Taxes")
+    run = QaRunResult.model_construct(
+        batch="b", report="r.html", excel="r.xlsx",
+        runs=[
+            view(1, RunStatus.PASSED, reports),
+            view(2, RunStatus.FAILED, taxes),
+            view(3, RunStatus.FAILED, reports),
+        ],
+    )  # fmt: skip
+    reply = _qa_reply(run)
+    assert reply.text.startswith(
+        "1 of 3 passed.\nExpenses\n  Reports\n    TC-01 passed: Title 1\n"
+        "    TC-03 failed: Title 3\nBank & Cash\n  Taxes\n    TC-02 failed: Title 2\n"
+    )
+    assert reply.view is not None and reply.view.around(reply.text) is not None
+    assert [(p.module, p.page, len(p.rows)) for p in reply.view.cleaned(str).parts] == [
+        ("Expenses", "Reports", 2),
+        ("Bank & Cash", "Taxes", 1),
+    ]
+    out = StringIO()
+    console = Console(file=out, width=80, theme=look.THEME)
+    for part in look.view_parts(console, reply.view):
+        console.print(part)
+    shown = out.getvalue()
+    order = [
+        shown.index(x) for x in ("Expenses", "Reports", "TC-01", "TC-03", "Bank & Cash", "TC-02")
+    ]
+    assert order == sorted(order)

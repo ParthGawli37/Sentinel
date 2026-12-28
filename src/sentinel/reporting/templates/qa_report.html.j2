@@ -11,6 +11,8 @@
   .rc-not-reproduced { background:#e3f6e6; color:var(--ok-text); }
   .rc-could-not-replay { background:#fff4d6; color:var(--warn-text); }
   .grid3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:14px; }
+  .page { margin:18px 0 6px; padding-left:10px; border-left:4px solid #2370cd; font-size:15px; }
+  .module table { table-layout:fixed; } .module td:first-child { white-space:nowrap; }
   .failshot { width:260px; max-width:100%; border:2px solid #dc3c3d; border-radius:6px; display:block; }
   .steps { margin:0; padding-left:18px; }
   @media (max-width:900px) { .grid3 { grid-template-columns:1fr; } }
@@ -75,13 +77,36 @@
   </section>
 
   <section class="card">
-    <h2>Test cases <span class="count">({{ q.rows | length }})</span></h2>
+    <h2>Modules and pages</h2>
     <table>
+      <thead><tr><th>Module</th><th>Page</th><th>Cases</th><th>Passed</th><th>Failed</th><th>Blocked or errored</th></tr></thead>
+      <tbody>
+      {% for m in q.modules %}{% set mi = loop.index %}{% for p in m.pages %}
+      <tr>
+        <td>{% if loop.first %}<a href="#m{{ mi }}"><b>{{ m.name }}</b></a>{% endif %}</td>
+        <td><a href="#m{{ mi }}-p{{ loop.index }}">{{ p.place.name }}</a></td>
+        {% set st = p.items | map(attribute='run.status.value') | list %}
+        <td class="num">{{ st | length }}</td><td class="num">{{ st.count('passed') }}</td>
+        <td class="num {{ 'res-problem' if st.count('failed') else '' }}">{{ st.count('failed') }}</td>
+        <td class="num">{{ st.count('blocked') + st.count('error') }}</td>
+      </tr>
+      {% endfor %}{% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  {% for m in q.modules %}{% set mi = loop.index %}
+  <section class="card module" id="m{{ mi }}">
+    <h2>{{ m.name }} <span class="count">{{ m.count('passed') }} passed{% if m.count('failed') %} · <span class="res-problem">{{ m.count('failed') }} failed</span>{% endif %}{% if m.count('blocked', 'error') %} · {{ m.count('blocked', 'error') }} blocked or errored{% endif %}</span></h2>
+    {% for p in m.pages %}
+    <h3 class="page" id="m{{ mi }}-p{{ loop.index }}">{{ p.place.name }} <span class="count">({{ p.items | length }})</span></h3>
+    <table>
+      <colgroup>{% for w in (7, 8, 18, 14, 9, 17, 20, 7) %}<col style="width:{{ w }}%">{% endfor %}</colgroup>
       <thead><tr><th>Case</th><th>Priority</th><th>Title and steps</th><th>Expected</th><th>Result</th><th>Actual</th><th>Screen</th><th>Re-check</th></tr></thead>
       <tbody>
-      {% for r in q.rows %}{% set s = r.run.status.value %}
+      {% for r in p.items %}{% set s = r.run.status.value %}
       <tr>
-        <td><b>{{ r.case.id }}</b><div class="muted small">{{ r.case.area }}</div></td>
+        <td><b>{{ r.case.id }}</b><div class="muted small">{% if r.case.role %}as {{ r.case.role }}{% endif %}</div></td>
         <td><span class="sev sev-{{ 'high' if r.case.priority.value == 'high' else ('medium' if r.case.priority.value == 'medium' else 'low') }}">{{ r.case.priority.value }}</span></td>
         <td><a href="../{{ r.run.task_id }}/index.html">{{ r.case.title }}</a>
           <details><summary>{{ r.case.steps | length }} steps</summary><ol class="steps">{% for st in r.case.steps %}<li>{{ st }}</li>{% endfor %}</ol>{% if r.case.data %}<div class="muted small">Data: {{ r.case.data }}</div>{% endif %}</details></td>
@@ -94,7 +119,12 @@
       {% endfor %}
       </tbody>
     </table>
-    <p class="muted small" style="margin-bottom:0">Each case links to its own run report with steps, screenshots and evidence. A failure that the replay reproduced is marked verified by a deterministic re-check; anything else stays unverified until a person reviews it.</p>
+    {% endfor %}
+  </section>
+  {% endfor %}
+
+  <section class="card">
+    <p class="muted small" style="margin:0">Each case links to its own run report with steps, screenshots and evidence. A failure that the replay reproduced is marked verified by a deterministic re-check; anything else stays unverified until a person reviews it.</p>
   </section>
 
   <footer>Built from stored case, run and finding records. Excel: <a href="{{ q.project }}-test-run.xlsx">{{ q.project }}-test-run.xlsx</a></footer>

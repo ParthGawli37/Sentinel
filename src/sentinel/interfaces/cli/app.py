@@ -896,14 +896,20 @@ def _print_cases(cases: list[TestCase]) -> None:
 
 
 def _print_qa_run(result: QaRunResult) -> None:
-    table = look.table("Case", "Result", "Re-check", "Actual")
     colours = {"passed": "green", "failed": "red", "blocked": "yellow", "error": "yellow"}
-    for v in result.runs:
-        st = v.run.status.value
-        table.add_row(
-            v.case.id, f"[{colours[st]}]{st}[/]", v.run.recheck.value or "-", v.run.actual[:80]
-        )
-    console.print(table)
+    for module, pages in result.by_module():
+        console.print(look.module_line(console, module))
+        for page in pages:
+            table = look.table("Case", "Result", "Re-check", "Actual", title=page.place.page)
+            for v in page.items:
+                st = v.run.status.value
+                table.add_row(
+                    v.case.id,
+                    f"[{colours[st]}]{st}[/]",
+                    v.run.recheck.value or "-",
+                    escape_markup(v.run.actual[:80]),
+                )
+            console.print(table)
     passed = sum(1 for v in result.runs if v.run.status.value == "passed")
     console.print(f"[bold]{passed} of {len(result.runs)} passed[/] (run {result.batch})")
     if result.report:
@@ -1707,6 +1713,9 @@ def _show_view(reply: ChatReply, view: View, around: tuple[str, str]) -> None:
         _say(view.lead)
     if view.rows:
         console.print(look.view_table(console, view), highlight=False)
+    if view.parts:
+        for made in look.view_parts(console, view):
+            console.print(made, highlight=False)
     if view.after:
         console.print(f"[dim]{escape_markup(view.after)}[/]")
     if after:  # mostly the model's "Next: ..."
