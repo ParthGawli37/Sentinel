@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 from collections.abc import Callable, Iterable, Sequence
@@ -27,6 +28,7 @@ from sentinel.policy.engine import EnvClass, Permission, PolicyEngine
 from sentinel.ports.contracts import ApprovalPort, ProgressEvent, ProgressSink
 from sentinel.reporting.findings import Finding, FindingStore, Verification
 from sentinel.runtime.cancellation import CancellationToken
+from sentinel.tools.builtin import ask_person_tool
 from sentinel.tools.contract import Toolkit, ToolSpec
 from sentinel.tools.pipeline import ToolPipeline
 from sentinel.tools.registry import ToolRegistry
@@ -74,8 +76,11 @@ class _Tee:
         self._sink = sink
         self._history = history
         self._redact = redact
+        self.ended = False  # a model that answers after the run was stopped is not shown
 
     def publish(self, event: ProgressEvent) -> None:
+        if self.ended:
+            return
         event = event.model_copy(update={"message": self._redact(event.message)})
         task_id = str(event.data.get("task_id", ""))
         if task_id:
@@ -127,12 +132,16 @@ class TaskService:
         role: str = "",
         paced: bool = False,
         playbooks: Sequence[str] = (),
+        ask: Callable[[str], str | None] | None = None,
+        talk: str = "",
     ) -> TaskResult:
         """Run one task with the agent. ``extra_tools`` adds tools for this task only
         (the QA workflow uses it for ``save_test_case`` and ``case_result``). ``role``
         signs in with that role's saved login and session (ADR-033); the task's
         instruction starts with "[as ROLE]" so a re-check replays as the same role.
-        ``playbooks``: names of the methods this run follows (ADR-057)."""
+        ``playbooks``: names of the methods this run follows (ADR-057). ``ask``: how to ask
+        the person something in the middle, when one is there. ``talk``: what was said in
+        the chat lately, so the run knows it too (ADR-061)."""
         project = self._projects.open(project_name)
         project.role = role.strip()
         project.paced = paced
@@ -140,9 +149,10 @@ class TaskService:
             instruction = f"[as {project.role}] {instruction}"
         self._mask_for(project.profile.name)
         toolkit: Toolkit | None = None
+        history = HistoryStore(project.db, project.log_dir, self._redact)
+        tee = _Tee(sink, history, self._redact)
+        task_id = ""
         try:
-            history = HistoryStore(project.db, project.log_dir, self._redact)
-            tee = _Tee(sink, history, self._redact)
             llm = self._llm(tee)
             planner = self._planner(tee) if self._planner else None
             task_id = new_id("task")
@@ -150,6 +160,8 @@ class TaskService:
             log.info("Run %s started on %s: %s", task_id, project_name, self._redact(instruction))
             toolkit = self._tools(project)
             extra = extra_tools(project) if extra_tools else []
+            if ask is not None:
+                extra = [*extra, ask_person_tool(ask)]
             registry = ToolRegistry([*toolkit.specs, *extra])
             pipeline = self._pipeline(project, registry, approvals, grants)
             agent = Agent(
@@ -179,6 +191,10 @@ class TaskService:
                     for t in (
                         DiscussionStore(project.db).people(),
                         read_brief(project.root),
+                        talk
+                        and "What was said in the chat before this task (background; the "
+                        "task itself is what to do now, but keep to what they asked you to "
+                        f"leave out or to remember):\n{talk}",
                         KnowledgeStore(project.db).prompt_context() + known_bugs(project),
                     )
                     if t
@@ -192,7 +208,13 @@ class TaskService:
                 task_id, result.status.value, result.steps, findings,
                 self._redact(result.summary)[:300],
             )  # fmt: skip
+        except BaseException:
+            if task_id:  # broken off: it can be told apart, and gone on with
+                with contextlib.suppress(Exception):
+                    history.update(task_id, status=TaskStatus.INTERRUPTED)
+            raise
         finally:
+            tee.ended = True
             if toolkit is not None:
                 toolkit.close()
             project.close()

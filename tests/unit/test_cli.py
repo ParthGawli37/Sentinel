@@ -626,24 +626,46 @@ def test_the_esc_watcher_leaves_keys_alone_while_a_question_is_asked() -> None:
         ASKING.clear()
 
 
-def test_typing_during_a_run_cuts_in_and_keeps_what_was_typed(
+def test_a_line_typed_during_a_run_steers_it_and_does_not_stop_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from sentinel.runtime.cancellation import CancellationToken
 
-    keys = iter(["", "typed"])
+    keys = iter(["", "typed", "said"])
     monkeypatch.setattr(cli, "_keys_during_run", lambda: next(keys, ""))
+    token = CancellationToken()
+    cli.TYPED_AHEAD[:] = list("pick a society first")
 
-    def work(cancel: CancellationToken) -> str:
-        while not cancel.cancelled:
-            cancel.wait(0.05)
-        return cancel.reason
+    def work(cancel: CancellationToken) -> list[str]:
+        while not cancel.waiting(0):
+            cancel.wait(0.02)
+        return cancel.hear()
 
-    assert "they started typing" in cli._background(work)
+    def overhear(said: str) -> str:
+        token.say(said)
+        return ""
+
+    assert cli._background(work, cancel=token, overhear=overhear) == ["pick a society first"]
+    assert not token.cancelled and cli.TYPED_AHEAD == []
+
+
+def test_a_run_that_breaks_off_leaves_the_chat_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The browser died on Ctrl+C and took the run with it (28 Dec)."""
+    import asyncio
+
+    def boom(_cancel: object) -> None:
+        raise asyncio.CancelledError
+
+    with pytest.raises(cli.typer.Exit):
+        cli._background(boom)
+
+
+def test_keys_typed_during_a_run(monkeypatch: pytest.MonkeyPatch) -> None:
     cli.TYPED_AHEAD.clear()
     for key in "wait\bt, check bills":
         cli._take_key(key)  # type: ignore[attr-defined]
     assert cli._take_key(cli.ESC) == "esc" and cli._take_key("\xe0") == ""  # type: ignore[attr-defined]
+    assert cli._take_key("\r") == "said"  # type: ignore[attr-defined]
     assert "".join(cli.TYPED_AHEAD) == "wait, check bills"
     monkeypatch.setattr(cli.console, "input", lambda _prompt: " now")
     assert cli._read_line("you", None) == "wait, check bills now"  # type: ignore[attr-defined]

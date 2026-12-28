@@ -130,23 +130,29 @@ HeadedOpt = Annotated[bool, typer.Option(help="Show the browser window.")]
 
 
 ESC = "\x1b"
-STOP_HINT = ("Esc" if sys.platform == "win32" else "Ctrl+C") + " stops after this step"
+STOP_HINT = ("Esc" if sys.platform == "win32" else "Ctrl+C") + " stops"
+STEER_HINT = "Type to steer me  " + STOP_HINT if sys.platform == "win32" else STOP_HINT
 
 
 TYPED_AHEAD: list[str] = []  # what the person typed while a run worked (ADR-040)
 
 
 def _keys_during_run() -> str:
-    """Windows: "esc" when Esc was pressed during a run, "typed" when the person started
-    typing (kept in TYPED_AHEAD for the next prompt), else "". While an approval question
-    is on screen the keys are left alone."""
+    """Windows: "esc" when Esc was pressed during a run, "said" when the person finished a
+    line, "typed" while they are typing it (kept in TYPED_AHEAD), else "". While a
+    question is on screen the keys are left alone."""
     if sys.platform != "win32" or ASKING.is_set():
         return ""
     import msvcrt
 
     got = ""
     while msvcrt.kbhit():
-        got = _take_key(msvcrt.getwch()) or got
+        key = msvcrt.getwch()
+        if key in "\r\n" and msvcrt.kbhit():  # a line inside pasted text, not its end
+            key = " "
+        got = _take_key(key) or got
+        if got in ("esc", "said"):
+            break
     return got
 
 
@@ -155,10 +161,12 @@ def _take_key(key: str) -> str:
         return "esc"
     if key in ("\x00", "\xe0"):  # arrows and function keys come as two codes: skip
         return ""
+    if key in "\r\n":
+        return "said" if "".join(TYPED_AHEAD).strip() else ""
     if key == "\b":
         if TYPED_AHEAD:
             TYPED_AHEAD.pop()
-        return ""
+        return "typed"
     if key.isprintable():
         TYPED_AHEAD.append(key)
         return "typed"
@@ -169,13 +177,17 @@ def _esc_pressed() -> bool:
     return _keys_during_run() == "esc"
 
 
-def _background[T](work: Callable[[CancellationToken], T]) -> T:
-    """Run ``work`` in a thread. Esc (Windows) or Ctrl+C stops it after the current step.
-
-    Esc is the gentle stop: only Sentinel sees it. Ctrl+C reaches every program in the
-    window (the browser driver and the launcher too), so on Windows it is the "quit now"
-    key; Esc keeps the browser and the chat alive."""
-    cancel = CancellationToken()
+def _background[T](
+    work: Callable[[CancellationToken], T],
+    *,
+    cancel: CancellationToken | None = None,
+    overhear: Callable[[str], str] | None = None,
+) -> T:
+    """Run ``work`` in a thread. Esc (Windows) or Ctrl+C stops it: at once while a model
+    is thinking, else after the current step. ``overhear`` gets each line the person types
+    meanwhile and returns what to tell them (ADR-061); without it the line waits for the
+    next prompt."""
+    cancel = cancel or CancellationToken()
     outcome: list[T | SentinelError] = []
 
     def target() -> None:
@@ -191,31 +203,36 @@ def _background[T](work: Callable[[CancellationToken], T]) -> T:
                     'The details are in the log: say "show me the logs".'
                 )
             )
+        except BaseException:  # the browser went away in the middle of a step
+            log.exception("A run broke off")
 
     worker = threading.Thread(target=target, daemon=True)
-    with WORKING.on(console, STOP_HINT):
+    with WORKING.on(console, STEER_HINT if overhear else STOP_HINT):
         worker.start()
         if sys.platform == "win32" and not WORKING.shown:
             console.print("[dim]Esc: stop after this step.[/]")
         try:
             while worker.is_alive():
-                worker.join(0.2)
+                worker.join(0.1)
                 key = "" if cancel.cancelled else _keys_during_run()
                 if key == "esc":
-                    console.print("[yellow]Stopping after the current step...[/]")
+                    console.print("[yellow]Stopping...[/]")
                     WORKING.stopping = True
                     cancel.cancel("stopped by a person (Esc)")
-                elif key == "typed":  # cutting in, like in a conversation
-                    console.print(
-                        "\n[yellow]You started typing: I stop after this step and listen. "
-                        "Finish your message at the prompt.[/]"
-                    )
-                    WORKING.stopping = True
-                    cancel.cancel("stopped so the person could talk (they started typing)")
+                elif key == "said" and overhear is not None:
+                    said = "".join(TYPED_AHEAD).strip()
+                    TYPED_AHEAD.clear()
+                    console.print(f"{speaker('you')} {escape_markup(_masked(said))}")
+                    if note := overhear(said):
+                        console.print(f"[yellow]{escape_markup(note)}[/]")
+                    WORKING.stopping = cancel.cancelled
+                if overhear is not None:
+                    WORKING.typing = _masked("".join(TYPED_AHEAD))
         except KeyboardInterrupt:
-            console.print("[yellow]Cancelling after the current step... (Ctrl+C again to quit)[/]")
+            if not ASKING.is_set():  # at a question Ctrl+C is the answer no
+                console.print("[yellow]Stopping... (Ctrl+C again to quit)[/]")
             WORKING.stopping = True
-            cancel.cancel()
+            cancel.cancel("stopped by a person (Ctrl+C)")
             worker.join()
     if not outcome:
         raise typer.Exit(code=2)
@@ -2006,7 +2023,7 @@ def _chat_loop(
         _test_models(services)
         project = _offer_unfinished(services) or project
     try:
-        session = services.chat.start(project, resume=resume)
+        session = services.chat.reopen(project)  # closing the window ends nothing (ADR-061)
     except SentinelError as exc:
         raise _fail(exc) from exc
     if not start:
@@ -2018,6 +2035,7 @@ def _chat_loop(
     sink = ConsoleProgressSink(console)
     options = _show_reply(services.chat.welcome(session))
     typing = _line_reader()
+    waiting: list[str] = []  # typed during a run, too late for it: the next messages
     try:
         while True:
             who = ", ".join(x for x in (session.project, session.acting) if x)
@@ -2026,7 +2044,11 @@ def _chat_loop(
                 console.print()
                 if typing is not None:
                     typing.help.standing = services.chat.standing(session)
-                text = _read_line(prompt, typing, services.chat.type_ahead(session)).strip()
+                if waiting:
+                    text = waiting.pop(0)
+                    console.print(f"{speaker(prompt)} {escape_markup(text)}")
+                else:
+                    text = _read_line(prompt, typing, services.chat.type_ahead(session)).strip()
                 if _masked(text) != text:
                     _hide_typed_password(text, prompt, typing)
             except (EOFError, KeyboardInterrupt):
@@ -2072,19 +2094,31 @@ def _chat_loop(
                     continue
                 if _logs_command(services, command):
                     continue
+                token = CancellationToken()
                 try:
                     reply = _background(
                         lambda cancel, text=command, picked=picked, chat=services.chat: chat.turn(
                             session, text, approvals=approvals, sink=sink, grants=allow,
                             cancel=cancel, picked=picked,
-                        )
+                        ),
+                        cancel=token,
+                        overhear=lambda said, token=token, chat=services.chat: chat.overhear(
+                            session, said, token
+                        ),
                     )  # fmt: skip
                 except typer.Exit:  # the error is printed; the chat goes on
                     console.print(
-                        "[yellow]That stopped early. You are still in the chat: "
-                        'say "continue the autopilot run" to pick a hands-off run up again.[/]'
+                        "[yellow]That stopped early. You are still in the chat"
+                        + (
+                            ': say "continue" to go on with it, or tell me what to do '
+                            "differently.[/]"
+                            if session.work is not None
+                            else ".[/]"
+                        )
                     )
+                    waiting += token.unheard()
                     break
+                waiting += token.unheard()
                 if reply.kind == "exit":
                     console.print(reply.text)
                     return
