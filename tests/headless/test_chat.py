@@ -751,7 +751,8 @@ def test_asking_for_an_excel_or_word_file_exports_the_cases(shop: Path) -> None:
     assert excel.kind == "command" and "2 test scenarios (TS) and 3 test cases (TC)" in excel.text
     wb = load_workbook(excel.text.split(": ", 1)[1])
     names = ["Cover", "Summary", "Modules", "Test Scenarios", "Test Cases", "Defects"]
-    assert wb.sheetnames == names
+    assert wb.sheetnames[:6] == names
+    assert wb.sheetnames[6:] == ["Modules and Pages", "shop"]  # one sheet per module
     scenarios, cases = wb["Test Scenarios"], wb["Test Cases"]
     assert [scenarios.cell(row=r, column=1).value for r in (5, 6, 7)] == ["TS-01", "TS-02", None]
     assert scenarios["F5"].value == "TC-01, TC-02"

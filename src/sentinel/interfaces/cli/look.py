@@ -22,6 +22,7 @@ from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderR
 from rich.live import Live
 from rich.markup import escape
 from rich.panel import Panel
+from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 from rich.theme import Theme
@@ -161,6 +162,34 @@ def view_table(console: Console, view: View) -> Table:
     for row in view.rows:
         made.add_row(*(_cell(console, c, signed=n != view.wide) for n, c in enumerate(row)))
     return made
+
+
+def module_line(console: Console, name: str) -> RenderableType:
+    """The heading of a module: its name with a line to the right edge."""
+    return Rule(Text(name, style=f"bold {GOOD}"), align="left", style=LINE)
+
+
+def view_parts(console: Console, view: View) -> Iterator[RenderableType]:
+    """One table per page, under a heading for each module. The narrow columns are as wide
+    in every table, so that the pages line up."""
+    every = [row for part in view.parts for row in part.rows]
+    module = ""
+    for part in view.parts:
+        yield Text("")
+        if part.module != module:
+            module = part.module
+            yield module_line(console, module)
+        head = Text(part.page, style="bold")
+        for count in part.counts:
+            head.append("   ").append_text(_cell(console, count, signed=True))
+        yield head
+        made = view_table(console, view.model_copy(update={"rows": part.rows}))
+        for n, column in enumerate(made.columns):
+            if n != view.wide:
+                column.min_width = max(
+                    _cell(console, row[n], signed=True).cell_len for row in every
+                )
+        yield made
 
 
 class Pick(NamedTuple):

@@ -50,10 +50,11 @@ from sentinel.ports.contracts import (
 from sentinel.reporting.findings import Finding, FindingStore, Verification
 from sentinel.reporting.html import render_qa
 from sentinel.reporting.model import case_shot
+from sentinel.reporting.places import Group, Place, Places, grouped
 from sentinel.reporting.qa import QaReport, build_qa_report
 from sentinel.reporting.qa_docs import (
-    STATUS_LABELS,
-    CaseShot,
+    CaseLine,
+    PageCases,
     QaDocData,
     build_doc_data,
     fill_excel,
@@ -144,6 +145,7 @@ class CaseRunView(BaseModel):
     case: TestCase
     run: CaseRun
     recheck_reason: str = ""
+    place: Place = Place("General")  # the module and page of the app it was about
 
 
 class QaRunResult(BaseModel):
@@ -151,6 +153,10 @@ class QaRunResult(BaseModel):
     runs: list[CaseRunView]
     report: str | None = None
     excel: str | None = None
+
+    def by_module(self) -> list[tuple[str, list[Group[CaseRunView]]]]:
+        """The results by module and page, as every report shows them."""
+        return grouped(self.runs, lambda v: v.place)
 
 
 class ImportSummary(BaseModel):
@@ -679,18 +685,20 @@ class QAService:
             actual = result.summary
         else:
             status, actual = RunStatus.ERROR, result.summary
-        run = self._with(
-            project_name,
-            lambda p: CaseStore(p.db).add_run(
+
+        def store(p: Project) -> CaseRunView:
+            run = CaseStore(p.db).add_run(
                 batch=batch,
                 case_id=case.id,
                 task_id=result.task_id,
                 status=status,
                 actual=actual,
                 evidence_ids=outcome.evidence_ids,
-            ),
-        )
-        return CaseRunView(case=case, run=run)
+            )
+            shots = EvidenceStore(p.evidence_dir, p.db).for_task(run.task_id)
+            return CaseRunView(case=case, run=run, place=_places(p).of(case, shots))
+
+        return self._with(project_name, store)
 
     def _recheck_case(
         self,
@@ -722,7 +730,7 @@ class QAService:
             return next(r for r in cases.runs(batch=view.run.batch) if r.id == view.run.id)
 
         run = self._with(project_name, store)
-        return CaseRunView(case=view.case, run=run, recheck_reason=verdict.reason)
+        return view.model_copy(update={"run": run, "recheck_reason": verdict.reason})
 
     def recheck_finding(
         self,
@@ -926,6 +934,7 @@ class QAService:
             batches = {r.batch for r in SuiteStore(p.db).runs(suite.name)}
             runs = [r for r in CaseStore(p.db).runs() if r.batch in batches]
             target = p.profile.targets[0].url if p.profile.targets else ""
+            places = _case_places(p, suite.cases, runs)
             data = build_doc_data(
                 project=f"{p.profile.name} - {suite.name}",
                 url=target,
@@ -934,8 +943,9 @@ class QAService:
                 runs=runs,
                 findings=FindingStore(p.db).list(),
                 workflows=KnowledgeStore(p.db).workflows(),
+                places=places,
             )
-            data.shots = _failure_shots(p, suite.cases, runs)
+            data.pages = _page_cases(p, data, suite.cases, runs, places)
             return data, p.root / "reports"
 
         data, folder = self._with(project_name, build)
@@ -971,6 +981,7 @@ class QAService:
                 runs=runs,
                 findings_by_task={r.task_id: findings.list(r.task_id) for r in runs},
                 evidence_by_task={r.task_id: evidence.for_task(r.task_id) for r in runs},
+                places=_places(p),
             )
             return report, str(render_qa(report, p.root / "reports" / chosen, evidence.read))
 
@@ -1003,16 +1014,22 @@ class QAService:
             store = CaseStore(p.db)
             runs = store.runs(batch=batch) if batch else store.runs()
             target = p.profile.targets[0].url if p.profile.targets else ""
+            cases = store.list()
+            places = _case_places(p, cases, runs)
             data = build_doc_data(
                 project=p.profile.name,
                 url=target,
                 generated_at=datetime.now(UTC).isoformat(),
-                cases=store.list(),
+                cases=cases,
                 runs=runs,
                 findings=FindingStore(p.db).list(),
                 workflows=KnowledgeStore(p.db).workflows(),
+                places=places,
             )
-            data.shots = _failure_shots(p, store.list(), runs)
+            if batch:  # one run: only what was run
+                ran = {r.case_id for r in runs}
+                cases = [c for c in cases if c.id in ran]
+            data.pages = _page_cases(p, data, cases, runs, places)
             return data
 
         return self._with(project_name, build)
@@ -1025,27 +1042,59 @@ class QAService:
             project.close()
 
 
-def _failure_shots(p: Project, cases: list[TestCase], runs: list[CaseRun]) -> list[CaseShot]:
-    """The screen of every case whose latest run did not pass."""
-    latest = {r.case_id: r for r in sorted(runs, key=lambda r: r.created_at)}
+def _places(p: Project) -> Places:
+    knowledge = KnowledgeStore(p.db)
+    return Places(knowledge.navigation(), knowledge.workflows())
+
+
+def _latest(runs: list[CaseRun]) -> dict[str, CaseRun]:
+    return {r.case_id: r for r in sorted(runs, key=lambda r: r.created_at)}
+
+
+def _case_places(p: Project, cases: list[TestCase], runs: list[CaseRun]) -> dict[str, Place]:
+    """The module and page of every case, from its latest run when it has one."""
+    places, latest = _places(p), _latest(runs)
+    evidence = EvidenceStore(p.evidence_dir, p.db)
+    return {
+        c.id: places.of(c, evidence.for_task(latest[c.id].task_id) if c.id in latest else ())
+        for c in cases
+    }
+
+
+def _page_cases(
+    p: Project,
+    data: QaDocData,
+    cases: list[TestCase],
+    runs: list[CaseRun],
+    places: dict[str, Place],
+) -> list[PageCases]:
+    """The cases with their results by module and page, and the screen of every case whose
+    latest run did not pass."""
+    latest = _latest(runs)
     evidence, findings = EvidenceStore(p.evidence_dir, p.db), FindingStore(p.db)
-    out: list[CaseShot] = []
-    for c in cases:
-        run = latest.get(c.id)
+    rows = {r["id"]: r for r in data.tables["tc"]}
+
+    def picture(case: TestCase) -> bytes:
+        run = latest.get(case.id)
         if run is None or run.status is RunStatus.PASSED:
-            continue
+            return b""
         shot = case_shot(
             run.evidence_ids, findings.list(run.task_id), evidence.for_task(run.task_id)
         )
-        if shot is None or shot.media_type != "image/png":
-            continue
-        out.append(
-            CaseShot(
-                case=c.id, title=c.title, status=STATUS_LABELS[run.status.value],
-                actual=" ".join(run.actual.split())[:500], png=evidence.read(shot),
-            )
+        return evidence.read(shot) if shot and shot.media_type == "image/png" else b""
+
+    def line(case: TestCase) -> CaseLine:
+        r = rows[case.id]
+        return CaseLine(
+            case=case.id, title=case.title, status=r["status"], expected=r["expected"],
+            actual=r["actual"], defect=r["defect"], png=picture(case),
         )  # fmt: skip
-    return out
+
+    return [
+        PageCases(module=module, page=page.place.page, lines=[line(c) for c in page.items])
+        for module, pages in grouped(cases, lambda c: places[c.id])
+        for page in pages
+    ]
 
 
 def _from_file(case: TestCase, file: str) -> bool:

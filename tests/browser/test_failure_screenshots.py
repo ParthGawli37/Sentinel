@@ -68,14 +68,14 @@ def test_failed_steps_and_cases_have_a_picture(tmp_path: Path, channel: str, sit
 
     # Excel: a sheet with the failed case only, picture inside the file.
     sheet = load_workbook(run.excel)[SHOT_SHEET]
-    assert [sheet["A2"].value, sheet["B2"].value] == [ids[1], "=Search works"]
-    assert sheet["B2"].data_type == "s" and sheet["A3"].value is None
+    assert [sheet["C2"].value, sheet["D2"].value] == [ids[1], "=Search works"]
+    assert sheet["D2"].data_type == "s" and sheet["A3"].value is None
     with zipfile.ZipFile(run.excel) as z:
         [name] = [n for n in z.namelist() if n.startswith("xl/media/")]
         assert z.read(name).startswith(b"\x89PNG")
 
     doc = Document(services.qa.export_cases("demo-site", "word"))
-    assert any("Screens of cases" in p.text for p in doc.paragraphs) and doc.inline_shapes
+    assert any("Results by module" in p.text for p in doc.paragraphs) and doc.inline_shapes
 
     # Without a cited picture the bug's own picture, else the last screen, is used.
     project = ProjectStore(home).open("demo-site")

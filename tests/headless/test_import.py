@@ -129,7 +129,7 @@ def test_sentinel_workbook_round_trip_and_chat(shop: Path) -> None:
                                   steps=["a", "b"], expected="ok", scenario=scenario)  # fmt: skip
     project.close()
     exported = Path(qa.export_cases("shop", "excel"))
-    got = read_cases(exported)
+    got = read_cases(exported)  # the results by module are not read as more cases
     assert [(c.scenario, c.title) for c in got.cases] == store_cases
     assert got.cases[0].steps == ["a", "b"]
 

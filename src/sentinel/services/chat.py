@@ -78,7 +78,14 @@ from sentinel.services.plan import (
     save_plan,
 )
 from sentinel.services.providers import ProviderService, hide_keys, typed_keys
-from sentinel.services.qa import BugCheck, BugOutcome, ImportSummary, QaRunResult, QAService
+from sentinel.services.qa import (
+    BugCheck,
+    BugOutcome,
+    CaseRunView,
+    ImportSummary,
+    QaRunResult,
+    QAService,
+)
 from sentinel.services.reading import ReadingService, asks_again, to_read
 from sentinel.services.recommend import Advice, RecommendService
 from sentinel.services.reports import FindingsService, ReportService
@@ -117,7 +124,7 @@ from sentinel.services.understand import (
     learn_all,
     people_said,
 )
-from sentinel.services.view import Cell, Fact, Standing, Tone, View
+from sentinel.services.view import Cell, Fact, Part, Standing, Tone, View
 from sentinel.services.words import (
     idea_orders,
     ideas_command,
@@ -5560,32 +5567,44 @@ def _run_view(text: str, run: QaRunResult) -> View:
         "failed": Cell(text="failed", tone=Tone.BAD),
     }
     unrun = Cell(text="could not run", tone=Tone.WARN)
-    results = [said.get(v.run.status.value, unrun) for v in run.runs]
-    counts = [
-        c.model_copy(update={"text": f"{n} {c.text}"})
-        for c in (*said.values(), unrun)
-        if (n := results.count(c))
-    ]
-    rows: list[list[Cell]] = []
-    for v, result in zip(run.runs, results, strict=True):
-        why = ""
+
+    def counts(views: list[CaseRunView]) -> list[Cell]:
+        results = [said.get(v.run.status.value, unrun) for v in views]
+        return [
+            c.model_copy(update={"text": f"{n} {c.text}"})
+            for c in (*said.values(), unrun)
+            if (n := results.count(c))
+        ]
+
+    def row(v: CaseRunView) -> list[Cell]:
+        result, why = said.get(v.run.status.value, unrun), ""
         if result.tone is not Tone.GOOD:
             why = " ".join(v.run.actual.split())[:240] or "no details recorded"
             if v.run.recheck.value:
                 why += f". {_RECHECK.get(v.run.recheck.value, v.run.recheck.value)}"
-        rows.append([Cell(text=v.case.id), result, Cell(text=v.case.title, note=why)])
+        return [Cell(text=v.case.id), result, Cell(text=v.case.title, note=why)]
+
     files = [("Report", run.report), ("Excel", run.excel)]
     return View(
         text=text,
         title="Test run finished",
-        counts=counts,
+        counts=counts(run.runs),
         facts=[
             Fact(name=n, value=Cell(text=str(f), tone=Tone.QUIET), whole=True)
             for n, f in files
             if f
         ],
         columns=["Case", "Result", "What was tested"],
-        rows=rows,
+        parts=[
+            Part(
+                module=module,
+                page=page.place.name,
+                counts=counts(page.items),
+                rows=[row(v) for v in page.items],
+            )
+            for module, pages in run.by_module()
+            for page in pages
+        ],
         wide=2,
     )
 
@@ -5622,10 +5641,20 @@ def _welcome_view(
 
 def _qa_reply(run: QaRunResult) -> ChatReply:
     passed = sum(1 for v in run.runs if v.run.status.value == "passed")
-    failed = [v for v in run.runs if v.run.status.value != "passed"]
+    failed = [
+        v
+        for _module, pages in run.by_module()
+        for page in pages
+        for v in page.items
+        if v.run.status.value != "passed"
+    ]
     lines = [f"{passed} of {len(run.runs)} passed."]
-    for v in run.runs:
-        lines.append(f"  {v.case.id} {v.run.status.value}: {v.case.title}")
+    for module, pages in run.by_module():
+        lines.append(module)
+        for page in pages:
+            if page.place.page:
+                lines.append(f"  {page.place.page}")
+            lines += [f"    {v.case.id} {v.run.status.value}: {v.case.title}" for v in page.items]
     if failed:
         lines.append("Why they did not pass:")
     for v in failed:

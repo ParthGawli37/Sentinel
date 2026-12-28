@@ -14,16 +14,20 @@ Built only from stored records (CLAUDE.md rule 6).
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import re
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
 
 from pydantic import BaseModel
 
+from sentinel.history.case_import import RESULT_HEADS
 from sentinel.history.cases import CaseRun, TestCase
 from sentinel.reporting.findings import Finding
+from sentinel.reporting.places import Place
 from sentinel.reporting.word_page import WordPage
 from sentinel.workspace.knowledge import Workflow
 
@@ -41,14 +45,24 @@ TO_CONFIRM = "To be confirmed"  # what nobody said yet; shown in yellow in a Wor
 STATUS_LABELS = {"passed": "Pass", "failed": "Fail", "blocked": "Blocked", "error": "Blocked"}
 
 
-class CaseShot(BaseModel):
-    """The screen of a case that did not pass, for the Excel and Word files."""
+class CaseLine(BaseModel):
+    """One case under its page in the Excel and Word files."""
 
     case: str
     title: str
     status: str
-    actual: str
-    png: bytes
+    expected: str = ""
+    actual: str = ""
+    defect: str = ""
+    png: bytes = b""  # the screen, when it did not pass
+
+
+class PageCases(BaseModel):
+    """The cases of one page. Pages of a module follow each other."""
+
+    module: str
+    page: str
+    lines: list[CaseLine]
 
 
 class QaDocData(BaseModel):
@@ -56,15 +70,11 @@ class QaDocData(BaseModel):
 
     fields: dict[str, str]
     tables: dict[str, list[dict[str, str]]]
-    shots: list[CaseShot] = []
+    pages: list[PageCases] = []
 
-
-def module_of(case: TestCase) -> str:
-    scenario = case.scenario or case.area or "General"
-    for sep in (" - ", ": ", " > "):
-        if sep in scenario:
-            return scenario.split(sep, 1)[0].strip()
-    return scenario.strip()
+    @property
+    def shots(self) -> list[tuple[PageCases, CaseLine]]:
+        return [(p, x) for p in self.pages for x in p.lines if x.png]
 
 
 def case_type(case: TestCase) -> str:
@@ -81,6 +91,7 @@ def build_doc_data(
     runs: list[CaseRun],
     findings: list[Finding],
     workflows: list[Workflow],
+    places: dict[str, Place],
 ) -> QaDocData:
     from sentinel.reporting.qa import scenario_ids  # same TS IDs as everywhere else
 
@@ -104,7 +115,7 @@ def build_doc_data(
             {
                 "id": c.id,
                 "ts": ts[scenario(c)],
-                "module": module_of(c),
+                "module": places[c.id].module,
                 "scenario": scenario(c),
                 "title": c.title,
                 "type": case_type(c),
@@ -128,7 +139,7 @@ def build_doc_data(
         ts_rows.append(
             {
                 "id": tid,
-                "module": group[0]["module"] if group else "",
+                "module": ", ".join(dict.fromkeys(r["module"] for r in group)),
                 "scenario": name,
                 "type": " and ".join(kinds),
                 "count": str(len(group)),
@@ -258,6 +269,8 @@ def fill_excel(template: Path, out: Path, data: QaDocData) -> Path:
             for col in range(1, width + 1):
                 blank: Any = ws.cell(row=tpl_row, column=col)
                 blank.value = None
+    if data.pages:
+        _module_sheets(wb, data.pages)
     if data.shots:
         _shot_sheet(wb, data.shots)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -265,11 +278,96 @@ def fill_excel(template: Path, out: Path, data: QaDocData) -> Path:
     return out
 
 
+_LINE_SHARES = (0.08, 0.24, 0.08, 0.25, 0.25, 0.1)
+_FILLS = {"Pass": "C6EFCE", "Fail": "FFC7CE", "Blocked": "FFEB9C", "Not run": "EDEDED"}
+OVERVIEW_SHEET = "Modules and Pages"
+
+
+def _line_texts(x: CaseLine) -> tuple[str, ...]:
+    return (x.case, x.title, x.status, x.expected, x.actual, x.defect)
+
+
+def _counted(lines: list[CaseLine]) -> str:
+    count = Counter(x.status for x in lines)
+    names = {"Pass": "passed", "Fail": "failed", "Blocked": "blocked", "Not run": "not run"}
+    return ", ".join(f"{count[k]} {name}" for k, name in names.items() if count[k])
+
+
+def _sheet_name(wb: Any, name: str) -> str:
+    """A name Excel takes: 31 letters, none of []:*?/\\, not used yet."""
+    base = re.sub(r"[\[\]:*?/\\]", " ", name).strip(" '")[:27] or "Module"
+    taken = {n.lower() for n in wb.sheetnames}
+    if base.lower() not in taken:
+        return base
+    return next(f"{base} {n}" for n in range(2, 1000) if f"{base} {n}".lower() not in taken)
+
+
+def _module_sheets(wb: Any, pages: list[PageCases]) -> None:
+    """An overview, then one sheet for each module with its pages one under the other.
+    Sheets of their own, so they also work with a template the team restyled."""
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.worksheet.hyperlink import Hyperlink
+
+    line = Side(style="thin", color="A6A6A6")
+    box = Border(left=line, right=line, top=line, bottom=line)
+    wrap = Alignment(wrap_text=True, vertical="top")
+
+    def put(ws: Any, row: int, texts: Sequence[str | int], *, head: bool = False) -> None:
+        for col, text in enumerate(texts, 1):
+            cell = ws.cell(row=row, column=col, value=text)
+            if isinstance(text, str):
+                cell.data_type = "s"  # page text is never a formula
+            cell.border, cell.alignment = box, wrap
+            if head:
+                cell.font = Font(name="Calibri", bold=True, color="FFFFFF")
+                cell.fill = PatternFill("solid", fgColor="1F3864")
+            elif text in _FILLS:
+                cell.fill = PatternFill("solid", fgColor=_FILLS[str(text)])
+
+    def widths(ws: Any, sizes: Sequence[int]) -> None:
+        for col, size in zip("ABCDEFG", sizes, strict=False):
+            ws.column_dimensions[col].width = size
+        ws.sheet_view.showGridLines = False
+        ws.page_setup.orientation = "landscape"
+        ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+
+    over = wb.create_sheet(_sheet_name(wb, OVERVIEW_SHEET))
+    widths(over, (26, 30, 10, 10, 10, 10, 10))
+    put(over, 1, ("Module", "Page", "Cases", *_FILLS), head=True)
+    over.freeze_panes = "A2"
+    sheets: dict[str, Any] = {}
+    at: dict[str, int] = {}
+    for n, p in enumerate(pages, 2):
+        count = Counter(x.status for x in p.lines)
+        put(over, n, (p.module, p.page or p.module, len(p.lines), *(count[k] for k in _FILLS)))
+        if p.module not in sheets:
+            ws = sheets[p.module] = wb.create_sheet(_sheet_name(wb, p.module))
+            widths(ws, (10, 40, 11, 44, 44, 14))
+            ws["A1"].value, ws["A1"].font = (
+                p.module,
+                Font(name="Calibri", bold=True, size=16, color="1F3864"),
+            )
+            ws["A1"].data_type = "s"
+            at[p.module] = 3
+        ws, row = sheets[p.module], at[p.module]
+        link = over.cell(row=n, column=1)
+        name = ws.title.replace("'", "''")
+        link.hyperlink = Hyperlink(ref=link.coordinate, location=f"'{name}'!A{row}")
+        link.font = Font(name="Calibri", color="0563C1", underline="single")
+        title = ws.cell(row=row, column=1, value=f"{p.page or p.module} ({_counted(p.lines)})")
+        title.font, title.data_type = Font(name="Calibri", bold=True, size=13, color="1F3864"), "s"
+        put(ws, row + 1, RESULT_HEADS, head=True)
+        for i, x in enumerate(p.lines, row + 2):
+            put(ws, i, _line_texts(x))
+        at[p.module] = row + 3 + len(p.lines)
+
+
 SHOT_SHEET = "Failure Screenshots"
 SHOT_WIDTH = 640  # pixels in the sheet; the picture itself stays whole
 
 
-def _shot_sheet(wb: Any, shots: list[CaseShot]) -> None:
+def _shot_sheet(wb: Any, shots: list[tuple[PageCases, CaseLine]]) -> None:
     """One row per case that did not pass, with its screen. A sheet of its own, so it also
     works with a template the team restyled."""
     from io import BytesIO
@@ -293,19 +391,19 @@ def _shot_sheet(wb: Any, shots: list[CaseShot]) -> None:
             return self._png
 
     ws = wb.create_sheet(SHOT_SHEET)
-    ws.append(["Case", "Title", "Result", "Actual Result", "Screen"])
+    ws.append(["Module", "Page", "Case", "Title", "Result", "Actual Result", "Screen"])
     for cell in ws[1]:
         cell.font = Font(bold=True)
-    for col, size in zip("ABCDE", (10, 36, 10, 44, SHOT_WIDTH / 7 + 2), strict=True):
+    for col, size in zip("ABCDEFG", (18, 18, 10, 36, 10, 44, SHOT_WIDTH / 7 + 2), strict=True):
         ws.column_dimensions[col].width = size
     ws.freeze_panes = "A2"
-    for row, s in enumerate(shots, 2):
-        for col, text in enumerate((s.case, s.title, s.status, s.actual), 1):
+    for row, (at, s) in enumerate(shots, 2):
+        for col, text in enumerate((at.module, at.page, s.case, s.title, s.status, s.actual), 1):
             cell = ws.cell(row=row, column=col, value=text)
             cell.data_type = "s"  # page text is never a formula
             cell.alignment = Alignment(wrap_text=True, vertical="top")
         picture = Png(s.png)
-        ws.add_image(picture, f"E{row}")
+        ws.add_image(picture, f"G{row}")
         ws.row_dimensions[row].height = min(picture.height * 0.75 + 6, 409)
 
 
@@ -575,26 +673,59 @@ def fill_word(template: Path, out: Path, data: QaDocData) -> Path:
         if TO_CONFIRM.lower() in paragraph.text.lower():
             for run in paragraph.runs:
                 run.font.highlight_color = WD_COLOR_INDEX.YELLOW
-    if data.shots:
-        _shot_pages(doc, data.shots)
+    if data.pages:
+        _module_pages(doc, data.pages)
     out.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(out))
     return out
 
 
-def _shot_pages(doc: Any, shots: list[CaseShot]) -> None:
-    """The screen of each case that did not pass, at the end of the document."""
+def _module_pages(doc: Any, pages: list[PageCases]) -> None:
+    """Results by module and page, at the end of the document: a heading for each, a table
+    of its cases, then the screens of those that did not pass."""
     from io import BytesIO
 
-    page = doc.sections[-1]
+    from docx.oxml import OxmlElement  # pyright: ignore[reportUnknownVariableType]
+    from docx.oxml.ns import qn
+    from docx.shared import RGBColor
+
+    paper = doc.sections[-1]
+    room = paper.page_width - paper.left_margin - paper.right_margin
     doc.add_page_break()
-    doc.add_heading("Screens of cases that did not pass", level=1)
-    for s in shots:
-        doc.add_paragraph().add_run(f"{s.case} {s.title}: {s.status}").bold = True
-        doc.add_paragraph(s.actual)
-        doc.add_picture(
-            BytesIO(s.png), width=page.page_width - page.left_margin - page.right_margin
-        )
+    doc.add_heading("Results by module and page", level=1)
+    module = ""
+    for p in pages:
+        if p.module != module:
+            if module:  # every module starts on a page of its own
+                doc.add_page_break()
+            module = p.module
+            doc.add_heading(module, level=2)
+        doc.add_heading(f"{p.page or p.module} ({_counted(p.lines)})", level=3)
+        grid = doc.add_table(rows=1, cols=len(RESULT_HEADS))
+        with contextlib.suppress(KeyError):  # a restyled template may not have this style
+            grid.style = "Table Grid"
+        for cell, name in zip(grid.rows[0].cells, RESULT_HEADS, strict=True):
+            cell.text = ""
+            run = cell.paragraphs[0].add_run(name)
+            run.bold, run.font.color.rgb = True, RGBColor(0xFF, 0xFF, 0xFF)
+            cell.paragraphs[0].paragraph_format.keep_with_next = True  # never alone at the end
+            shade = cast(Any, OxmlElement("w:shd"))
+            shade.set(qn("w:val"), "clear")
+            shade.set(qn("w:fill"), "1F3864")
+            cell._tc.get_or_add_tcPr().append(shade)
+        for line in p.lines:
+            for cell, text in zip(grid.add_row().cells, _line_texts(line), strict=True):
+                cell.text = text
+        grid.autofit = False
+        for column, share in zip(grid.columns, _LINE_SHARES, strict=True):
+            column.width = int(room * share)
+        for row in grid.rows:
+            for cell, share in zip(row.cells, _LINE_SHARES, strict=True):
+                cell.width = int(room * share)
+        for line in p.lines:
+            if line.png:
+                doc.add_paragraph().add_run(f"Screen of {line.case}: {line.status}").bold = True
+                doc.add_picture(BytesIO(line.png), width=int(room * 0.75))
 
 
 def _repeat_table(table: Any, data: QaDocData, prefix: str) -> None:
