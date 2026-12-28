@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 from urllib.parse import urlparse
 
@@ -15,12 +16,14 @@ from sentinel.interfaces.cli.look import (
     QUIET,
     WARN,
     WORKING,
+    YOU,
     Pick,
     ask_box,
     sign,
     speaker,
     step_line,
 )  # fmt: skip
+from sentinel.interfaces.cli.typed import typed
 from sentinel.interfaces.cli.writer import AnswerWriter
 from sentinel.ports import ApprovalDecision, ApprovalRequest, ProgressEvent
 from sentinel.services.steer import yes_or_no
@@ -90,9 +93,12 @@ class ConsoleApprovalPort:
             return "y" if answer else "n"
 
     def _line(self) -> str | None:
-        """What the person types to a question. Ctrl+C there is a no, never an error."""
+        """What the person types to a question. Esc there is a no, never an error;
+        Ctrl+C only copies (ADR-063)."""
         ASKING.set()
         try:
+            if self._console.is_terminal and sys.stdin.isatty():
+                return typed([(f"bold {YOU}", "you >"), ("", " ")], esc="no").strip()
             return self._console.input(f"{speaker('you')} ").strip()
         except (EOFError, KeyboardInterrupt):
             return None

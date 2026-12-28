@@ -1,4 +1,5 @@
-"""28 Dec: Ctrl+C on Windows killed the browser's driver in the middle of a step."""
+"""28 Dec: Ctrl+C on Windows killed the browser's driver in the middle of a step. In the
+chat it does not reach Sentinel either: there it is the key for copying (ADR-063)."""
 
 from __future__ import annotations
 
@@ -10,17 +11,23 @@ import pytest
 
 SCRIPT = """
 import ctypes, pathlib, subprocess, sys, time
-from sentinel.adapters.browser.quiet_keys import no_ctrl_c
+from sentinel.runtime.quiet_keys import no_ctrl_c
 out = pathlib.Path(sys.argv[1])
-with no_ctrl_c():
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(4)"])
-got = "not heard"
+press = lambda: ctypes.windll.kernel32.GenerateConsoleCtrlEvent(0, 0)
+got = "in the chat: "
 try:
-    time.sleep(2)
-    ctypes.windll.kernel32.GenerateConsoleCtrlEvent(0, 0)
+    with no_ctrl_c():
+        with no_ctrl_c():
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(6)"])
+        time.sleep(2)
+        press()
+        time.sleep(1)
+    got += "not heard, after: "
+    press()
     time.sleep(1)
+    got += "not heard"
 except KeyboardInterrupt:
-    got = "heard"
+    got += "heard"
 out.write_text(f"{got} {child.wait(20)}")
 """
 
@@ -32,4 +39,4 @@ def test_ctrl_c_reaches_sentinel_but_not_the_browser(tmp_path: Path) -> None:
     subprocess.run(  # noqa: S603 - our own script
         [sys.executable, "-c", SCRIPT, str(out)], creationflags=flags, timeout=60, check=False
     )
-    assert out.read_text() == "heard 0"
+    assert out.read_text() == "in the chat: not heard, after: heard 0"

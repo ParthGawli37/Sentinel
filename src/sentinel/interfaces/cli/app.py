@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -18,7 +19,6 @@ from typing import Annotated
 
 import typer
 from prompt_toolkit import PromptSession
-from prompt_toolkit import prompt as pt_prompt
 from prompt_toolkit.application.current import get_app
 from prompt_toolkit.auto_suggest import AutoSuggest, Suggestion
 from prompt_toolkit.buffer import Buffer
@@ -45,17 +45,18 @@ from sentinel.interfaces.cli.ports import (
     ConsoleApprovalPort,
     ConsoleProgressSink,
 )
+from sentinel.interfaces.cli.typed import CopyKey, typed
 from sentinel.interfaces.cli.writer import AnswerWriter
 from sentinel.llm.providers import get_provider
 from sentinel.policy import EnvClass, Permission
 from sentinel.reporting import Verification
 from sentinel.runtime.cancellation import CancellationToken
+from sentinel.runtime.quiet_keys import no_ctrl_c
 from sentinel.services import (
     CheckStatus,
     DoctorService,
     LogView,
     Services,
-    TaskResult,
     build_services,
 )
 from sentinel.services.auto import summary as auto_summary
@@ -186,13 +187,24 @@ def _esc_pressed() -> bool:
     return _keys_during_run() == "esc"
 
 
+@contextmanager
+def _ctrl_c_copies() -> Iterator[None]:
+    """At a Windows keyboard Ctrl+C is for copying and never stops or closes anything
+    (ADR-063): Esc and "stop" do. Elsewhere it stays the key that stops a run."""
+    if not sys.stdin.isatty():
+        yield
+        return
+    with no_ctrl_c():
+        yield
+
+
 def _background[T](
     work: Callable[[CancellationToken], T],
     *,
     cancel: CancellationToken | None = None,
     overhear: Callable[[str], str] | None = None,
 ) -> T:
-    """Run ``work`` in a thread. Esc (Windows) or Ctrl+C stops it: at once while a model
+    """Run ``work`` in a thread. Esc (Windows) or Ctrl+C (elsewhere) stops it: at once while a model
     is thinking, else after the current step. ``overhear`` gets each line the person types
     meanwhile and returns what to tell them (ADR-061); without it the line waits for the
     next prompt."""
@@ -226,7 +238,7 @@ def _background[T](
     # Not worker.join(): on Python 3.12, Ctrl+C during a join marks the thread as ended while
     # it goes on, so the run kept writing over the prompt of the next message (28 Dec).
     worker = threading.Thread(target=until_done, daemon=True)
-    with WORKING.on(console, STEER_HINT if overhear else STOP_HINT):
+    with _ctrl_c_copies(), WORKING.on(console, STEER_HINT if overhear else STOP_HINT):
         worker.start()
         if sys.platform == "win32" and not WORKING.shown:
             console.print("[dim]Esc: stop after this step.[/]")
@@ -523,41 +535,17 @@ def run(
 ) -> None:
     """Run a QA task: plan, act through tools, collect evidence, report."""
     services = _services(headless=False if headed else None)
-    cancel = CancellationToken()
-    outcome: list[TaskResult | SentinelError] = []
-
-    def work() -> None:
-        try:
-            outcome.append(
-                services.tasks.run(
-                    project,
-                    instruction,
-                    approvals=ConsoleApprovalPort(console, assume_no=no_input),
-                    sink=ConsoleProgressSink(console),
-                    cancel=cancel,
-                    grants=allow or [],
-                    max_steps=max_steps,
-                )
-            )
-        except SentinelError as exc:
-            outcome.append(exc)
-
-    worker = threading.Thread(target=work, daemon=True)
-    with WORKING.on(console, "Ctrl+C stops after this step"):
-        worker.start()
-        try:
-            while worker.is_alive():
-                worker.join(0.2)
-        except KeyboardInterrupt:
-            console.print("[yellow]Cancelling after the current step... (Ctrl+C again to quit)[/]")
-            WORKING.stopping = True
-            cancel.cancel()
-            worker.join()
-    result = outcome[0] if outcome else None
-    if isinstance(result, SentinelError):
-        raise _fail(result)
-    if result is None:
-        raise typer.Exit(code=2)
+    result = _background(
+        lambda cancel: services.tasks.run(
+            project,
+            instruction,
+            approvals=ConsoleApprovalPort(console, assume_no=no_input),
+            sink=ConsoleProgressSink(console),
+            cancel=cancel,
+            grants=allow or [],
+            max_steps=max_steps,
+        )
+    )
     colour = {"done": "green", "cancelled": "yellow"}.get(result.status.value, "red")
     verdict = "" if result.passed is None else (" PASSED" if result.passed else " FOUND ISSUES")
     console.print(
@@ -1299,6 +1287,7 @@ class LineHelper(Completer, AutoSuggest):
         self.ahead = TypeAhead([], [])
         self._settings = command_hints()
         self._last = ("", "")
+        self.copy = CopyKey('To close Sentinel, type "exit".')
         self.standing: Standing | None = None  # what the status bar shows; None = no bar
 
     def fixed(self, text: str) -> str:
@@ -1339,15 +1328,18 @@ class LineHelper(Completer, AutoSuggest):
                 ("bold", better),
                 ("class:quiet", "   Tab = use it"),
             ]
+        if note := self.copy.note():
+            out += [("", "\n" if better else ""), ("class:quiet", f"      {note}")]
         if self.standing is not None:
             left, right = look.standing_parts(self.standing)
             room = max(20, app.output.get_size().columns - 1)
             bar = look.bar_text(left, right, min(room, look.WIDEST))
-            out += [("", "\n\n" if better else "\n"), ("class:bar", bar)]
+            out += [("", "\n\n" if better or note else "\n"), ("class:bar", bar)]
         return out or None
 
     def keys(self) -> KeyBindings:
         keys = KeyBindings()
+        self.copy.add_to(keys)
 
         @keys.add("tab")
         def _take(event: KeyPressEvent) -> None:  # pyright: ignore[reportUnusedFunction]
@@ -1414,6 +1406,7 @@ def _read_line(prompt: str, reader: LineReader | None, ahead: TypeAhead | None =
     TYPED_AHEAD.clear()
     if reader is not None:
         reader.help.ahead = ahead or TypeAhead([], [])
+        reader.help.copy.forget()
         return reader.session.prompt(
             [(f"bold {look.YOU}", f"{prompt} >"), ("", " ")], default=started
         )
@@ -1571,13 +1564,16 @@ def _setup(services: Services) -> Services:
         if need.kind == "key":
             provider = need.provider
             if provider == "nim" and not services.chat.home().routes.get("actor"):
-                choice = typer.prompt(
-                    "  Which provider? 1) NVIDIA NIM  2) Groq  3) OpenRouter", default="1"
+                choice = _ask_line(
+                    "  Which provider? 1) NVIDIA NIM  2) Groq  3) OpenRouter [1]", optional=True
                 )
                 provider = {"2": "groq", "3": "openrouter"}.get(choice.strip(), "nim")
-            value = typer.prompt(
-                f"  Paste your {provider} API key (hidden)", hide_input=True, default=""
-            )
+            try:
+                value = _ask_line(
+                    f"  Paste your {provider} API key (shown as *)", secret=True, optional=True
+                )
+            except typer.Abort:  # Esc
+                value = ""
             if not value.strip():
                 console.print("  Skipped. Add it later with [bold]sentinel keys set[/].")
                 continue
@@ -1606,7 +1602,8 @@ def _setup(services: Services) -> Services:
 def _choose_models(services: Services, provider: str) -> bool:
     """Ask which of a provider's models to use. False when nothing was set."""
     hint = "nemotron" if provider == "nim" else ""
-    search = typer.prompt(f"  Search {provider} models (part of a name; empty = all)", default=hint)
+    label = f"  Search {provider} models (part of a name)" + (f" [{hint}]" if hint else "")
+    search = _ask_line(label, optional=True).strip() or hint
     try:
         models = services.chat.find_models(provider, search)
     except SentinelError as exc:
@@ -1674,7 +1671,7 @@ def _keys(services: Services, said: str) -> None:
 
 def _pick(count: int, question: str, default: int = 1) -> int:
     while True:
-        raw = typer.prompt(question, default=str(default))
+        raw = _ask_line(f"{question} [{default}]", optional=True).strip() or str(default)
         if raw.strip().isdigit() and 1 <= int(raw) <= count:
             return int(raw)
         console.print(f"  Type a number from 1 to {count}.")
@@ -1760,9 +1757,12 @@ def _picks(text: str, count: int) -> list[int]:
 def _ask_line(label: str, *, secret: bool = False, optional: bool = False) -> str:
     """One answer typed here. A password shows a * for each character typed, so you can
     see it is being taken, but never the characters themselves. ``optional``: Enter
-    alone is an answer."""
+    alone is an answer. Esc leaves the question (``typer.Abort``)."""
     if sys.stdin.isatty() and sys.stdout.isatty():
-        return pt_prompt(f"{label}: ", is_password=secret)
+        try:
+            return typed(f"{label}: ", secret=secret)
+        except EOFError:
+            raise typer.Abort from None
     if optional:
         return str(typer.prompt(label, default="", show_default=False, hide_input=secret))
     return typer.prompt(label, hide_input=secret)
@@ -2013,6 +2013,7 @@ def _start_log(services: Services, command: str, *, debug: bool = False) -> None
     _set_details(services.settings.is_on("details"))
 
 
+@_ctrl_c_copies()
 def _chat_loop(
     project: str, *, resume: bool, allow: list[Permission], headed: bool, start: bool
 ) -> None:

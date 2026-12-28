@@ -2088,7 +2088,7 @@ class ChatService:
         return ChatReply(
             kind="command",
             text=f"No login is saved for {role}. Saved roles: {have}. Type the {role} login "
-            "below and I go on with it (Ctrl+C to skip).",
+            "below and I go on with it (Esc to skip).",
             login=LoginAsk(role=role, then=text),
         )
 
