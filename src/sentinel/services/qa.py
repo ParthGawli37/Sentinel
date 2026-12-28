@@ -50,7 +50,7 @@ from sentinel.ports.contracts import (
 from sentinel.reporting.findings import Finding, FindingStore, Verification
 from sentinel.reporting.html import render_qa
 from sentinel.reporting.model import case_shot
-from sentinel.reporting.places import Group, Place, Places, grouped
+from sentinel.reporting.places import Group, Place, grouped
 from sentinel.reporting.qa import QaReport, build_qa_report
 from sentinel.reporting.qa_docs import (
     CaseLine,
@@ -62,6 +62,7 @@ from sentinel.reporting.qa_docs import (
     templates,
 )
 from sentinel.runtime.cancellation import CancellationToken
+from sentinel.services.reports import places_of
 from sentinel.services.tasks import TaskService, role_of
 from sentinel.tools.contract import ToolSpec
 from sentinel.tools.qa import CaseOutcome, design_tools, result_tools
@@ -696,7 +697,7 @@ class QAService:
                 evidence_ids=outcome.evidence_ids,
             )
             shots = EvidenceStore(p.evidence_dir, p.db).for_task(run.task_id)
-            return CaseRunView(case=case, run=run, place=_places(p).of(case, shots))
+            return CaseRunView(case=case, run=run, place=places_of(p).of(case, shots))
 
         return self._with(project_name, store)
 
@@ -981,7 +982,7 @@ class QAService:
                 runs=runs,
                 findings_by_task={r.task_id: findings.list(r.task_id) for r in runs},
                 evidence_by_task={r.task_id: evidence.for_task(r.task_id) for r in runs},
-                places=_places(p),
+                places=places_of(p),
             )
             return report, str(render_qa(report, p.root / "reports" / chosen, evidence.read))
 
@@ -1042,18 +1043,13 @@ class QAService:
             project.close()
 
 
-def _places(p: Project) -> Places:
-    knowledge = KnowledgeStore(p.db)
-    return Places(knowledge.navigation(), knowledge.workflows())
-
-
 def _latest(runs: list[CaseRun]) -> dict[str, CaseRun]:
     return {r.case_id: r for r in sorted(runs, key=lambda r: r.created_at)}
 
 
 def _case_places(p: Project, cases: list[TestCase], runs: list[CaseRun]) -> dict[str, Place]:
     """The module and page of every case, from its latest run when it has one."""
-    places, latest = _places(p), _latest(runs)
+    places, latest = places_of(p), _latest(runs)
     evidence = EvidenceStore(p.evidence_dir, p.db)
     return {
         c.id: places.of(c, evidence.for_task(latest[c.id].task_id) if c.id in latest else ())

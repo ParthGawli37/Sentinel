@@ -45,6 +45,7 @@ from sentinel.ports.contracts import (
 )
 from sentinel.reporting.bugs import Severity, bug_number
 from sentinel.reporting.findings import Finding, FindingStore, Verification
+from sentinel.reporting.model import PageSteps
 from sentinel.reporting.recommendations import SOURCES
 from sentinel.runtime.cancellation import CancellationToken, StoppedError, wait_for
 from sentinel.runtime.demo_server import DemoServer
@@ -3194,6 +3195,7 @@ class ChatService:
         done = total - plan.left
         head = f"{done} of {total} parts done, {count(len(bugs), 'bug')} found."
         lines = [f"{stopped} {head}".strip(), "", plan.progress()]
+        lines += self._went_through(project, tasks).splitlines()
         if bugs:
             lines += ["", "Bugs:"]
             lines += [f"- {b.code} ({b.severity.value}): {b.title}" for b in bugs]
@@ -3213,6 +3215,27 @@ class ChatService:
         )
         work.unfinished = bool(plan.left)
         return reply if plan.left else self._next(session, sink, reply)
+
+    def _went_through(self, project: str, tasks: list[str]) -> str:
+        """The modules and pages a job was on, as in its report. Nothing for one page."""
+        seen: dict[str, dict[str, list[PageSteps]]] = {}
+        for task in dict.fromkeys(tasks):
+            for module in self._reports.modules(project, task):
+                for page in module.pages:
+                    seen.setdefault(module.name, {}).setdefault(page.place.name, []).append(page)
+        if sum(map(len, seen.values())) < 2:
+            return ""
+        lines = ["", "", "What I went through:"]
+        for name, pages in seen.items():
+            lines.append(name)
+            for page, visits in pages.items():
+                whole = PageSteps(
+                    place=visits[0].place,
+                    steps=[s for v in visits for s in v.steps],
+                    findings=[f for v in visits for f in v.findings],
+                )
+                lines.append(f"  {page}: {whole.said}")
+        return "\n".join(lines) + "\n"
 
     def _methods(self, text: str) -> list[str]:
         """The playbooks a run follows, from the words that asked for it (ADR-057)."""
@@ -4242,7 +4265,8 @@ class ChatService:
                 ran=True,
                 task_id=r.task_id,
                 report=r.report,
-                text=f"{STOPPED} {count(r.steps, 'step')} done, and kept.{kept}\n{SAY_CONTINUE}",
+                text=f"{STOPPED} {count(r.steps, 'step')} done, and kept.{kept}"
+                f"{self._went_through(session.project, [r.task_id])}\n{SAY_CONTINUE}",
                 talk=True,
                 offer=ChatOption(label="Continue", command="/continue"),
             )
@@ -4271,6 +4295,7 @@ class ChatService:
             report=r.report,
             options=options,
             text=f"{r.task_id} {verdict}: {r.summary}\n{r.findings} finding(s)."
+            + self._went_through(session.project, [r.task_id])
             + (f"\nReport: {r.report}" if r.report else ""),
         )
         return self._next(session, sink, reply)

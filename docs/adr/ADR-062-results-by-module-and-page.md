@@ -13,6 +13,10 @@ Parth, 28 Dec: "keep each page and model separate and structure in terminal repo
 - Excel and Word get added sheets and sections ("Modules and Pages", one sheet per module, "Results by module and page"). The saved templates are not changed, so a restyled one keeps working.
 - Importing such a file skips those tables: they repeat the cases of its "Test Cases" sheet.
 
+## Added on 28 Dec: the report of one job
+
+Parth opened the report of a job he had stopped: "is not in the structure you say it will be in". It was still one grid of pictures under the whole request as its title. Now that report (also of each part of a plan) has a short title, an overview of the modules and pages, and a section per page with its steps in plain words, their pictures and its bugs. A step belongs to the page its evidence shows, else to the page before it. A job that did not finish says so, and that the rest was not checked. The full request, the plan, the charts and the evidence list are folded at the end. The chat's reply after a job lists the same modules and pages.
+
 ## Consequences
 
 - A case that walks over several pages is listed once, under the page it was mostly on.
