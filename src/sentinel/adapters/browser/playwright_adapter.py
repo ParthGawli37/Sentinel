@@ -33,9 +33,9 @@ from playwright.sync_api import (
 from playwright.sync_api import Error as PlaywrightError
 from pydantic import BaseModel, Field
 
-from sentinel.adapters.browser.quiet_keys import no_ctrl_c
 from sentinel.core.marks import NOTHING_MOVED
 from sentinel.policy.risk import assess
+from sentinel.runtime.quiet_keys import no_ctrl_c
 
 # Icon fonts (Material Icons and the like) write an icon as a word: "expand_more". A person
 # sees an arrow, so the word is no part of the button's name (ADR-061).
@@ -900,7 +900,7 @@ class BrowserSession:
         if self._page is not None and self._page.is_closed() and not self._back_to_window():
             self._reopen()
         if self._page is None:
-            with no_ctrl_c():  # Ctrl+C stops Sentinel's work, not the browser (ADR-061)
+            with no_ctrl_c():  # it would quit in the middle of a step (ADR-061)
                 self._pw = sync_playwright().start()
                 self._browser = _launch(self._pw, self.channel, self.headless)
             context = self._browser.new_context(viewport={"width": 1280, "height": 800})

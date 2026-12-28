@@ -10,7 +10,7 @@ reading and remembering the on going chat memory", "closing and reopening starts
 - **Correct it while it works.** What is typed during a run goes to the model before its next
   step; steps it had already chosen are held back. Before, typing stopped the run. Logins and
   settings are not sent along: Sentinel asks to stop first.
-- **Stop at once.** Esc, Ctrl+C or "stop" does not wait for a slow model; a late answer is not
+- **Stop at once.** Esc, Ctrl+C (not on Windows since ADR-063) or "stop" does not wait for a slow model; a late answer is not
   used. On Windows the browser is started so that Ctrl+C does not reach it.
 - **"continue".** The stopped work (task, role, what was done, corrections) is kept in the
   project folder. "continue", with or without more words, goes on with it without a second
