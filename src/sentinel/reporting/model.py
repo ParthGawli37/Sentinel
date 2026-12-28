@@ -59,6 +59,22 @@ def finding_shots(finding: Finding, by_id: dict[str, EvidenceItem]) -> list[Evid
     return sorted(shots, key=lambda e: e.note.startswith("finding:"))
 
 
+def case_shot(
+    cited: list[str], findings: list[Finding], evidence: list[EvidenceItem]
+) -> EvidenceItem | None:
+    """The picture that shows a test case's result: the one cited for the result, else the
+    one of the bug it found, else the last thing on screen."""
+    shots = [e for e in evidence if e.kind == "screenshot"]
+    by_id = {e.id: e for e in shots}
+    for eid in cited:
+        if eid in by_id:
+            return by_id[eid]
+    for f in findings:
+        if found := finding_shots(f, by_id):
+            return found[0]
+    return shots[-1] if shots else None
+
+
 def finding_page(finding: Finding, by_id: dict[str, EvidenceItem]) -> str:
     """The page a finding is about: the URL in its first cited screenshot's note,
     else where the browser was when it was recorded."""

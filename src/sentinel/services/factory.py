@@ -198,7 +198,7 @@ def build_services(
                 locators=LocatorStore(project.db),
                 refresh=lambda file: devices.refresh_app(adb, file),
             )
-        return Toolkit(specs=specs, closers=[session.close])
+        return Toolkit(specs=specs, closers=[session.close], capture=screen.take)
 
     reports = ReportService(home, pdf=lambda html, pdf: print_pdf(str(html), str(pdf), channel))
 

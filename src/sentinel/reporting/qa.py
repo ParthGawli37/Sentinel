@@ -9,9 +9,10 @@ from collections import Counter
 
 from pydantic import BaseModel
 
+from sentinel.evidence.store import EvidenceItem
 from sentinel.history.cases import CaseRun, Recheck, RunStatus, TestCase
 from sentinel.reporting.findings import Finding
-from sentinel.reporting.model import OUTCOME_COLORS, SEVERITY_COLORS
+from sentinel.reporting.model import OUTCOME_COLORS, SEVERITY_COLORS, case_shot
 
 STATUS_COLORS = {
     RunStatus.PASSED.value: OUTCOME_COLORS["ok"],
@@ -26,6 +27,7 @@ class QaRow(BaseModel):
     case: TestCase
     run: CaseRun
     findings: list[Finding]
+    shot: EvidenceItem | None = None  # the screen that shows the result
 
 
 class StatusBar(BaseModel):
@@ -60,9 +62,15 @@ def build_qa_report(
     cases: dict[str, TestCase],
     runs: list[CaseRun],
     findings_by_task: dict[str, list[Finding]],
+    evidence_by_task: dict[str, list[EvidenceItem]] | None = None,
 ) -> QaReport:
     rows = [
-        QaRow(case=cases[r.case_id], run=r, findings=findings_by_task.get(r.task_id, []))
+        QaRow(
+            case=cases[r.case_id],
+            run=r,
+            findings=(found := findings_by_task.get(r.task_id, [])),
+            shot=case_shot(r.evidence_ids, found, (evidence_by_task or {}).get(r.task_id, [])),
+        )
         for r in runs
         if r.case_id in cases
     ]

@@ -164,7 +164,7 @@ class TaskService:
             if ask is not None:
                 extra = [*extra, ask_person_tool(ask)]
             registry = ToolRegistry([*toolkit.specs, *extra])
-            pipeline = self._pipeline(project, registry, approvals, grants)
+            pipeline = self._pipeline(project, registry, approvals, grants, toolkit.capture)
             agent = Agent(
                 llm=llm,
                 planner=planner,
@@ -257,7 +257,7 @@ class TaskService:
             history.update(task_id, status=TaskStatus.EXECUTING)
             toolkit = self._tools(project)
             registry = ToolRegistry(toolkit.specs)
-            pipeline = self._pipeline(project, registry, approvals, grants)
+            pipeline = self._pipeline(project, registry, approvals, grants, toolkit.capture)
             replayer = Replayer(pipeline=pipeline, history=history, sink=tee)
             outcome = replayer.run(task_id, original, upto_seq=upto_seq)
             history.update(
@@ -287,6 +287,7 @@ class TaskService:
         registry: ToolRegistry,
         approvals: ApprovalPort,
         grants: Iterable[Permission],
+        capture: Callable[[], tuple[str, bytes] | None] | None,
     ) -> ToolPipeline:
         return ToolPipeline(
             registry=registry,
@@ -296,6 +297,7 @@ class TaskService:
             audit=AuditLog(project.db),
             classify=_classifier(project),
             redact=self._redact,
+            capture=capture,
         )
 
     def list(self, project_name: str, limit: int = 20) -> list[TaskRecord]:

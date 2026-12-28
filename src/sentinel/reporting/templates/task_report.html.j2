@@ -166,7 +166,7 @@
       {% for s in r.steps %}{% set o = s | outcome %}
       <tr id="step-{{ s.seq }}">
         <td class="num">{{ s.seq }}</td>
-        <td>{% set e = step_shot.get(s.seq) %}{% if e %}<a href="evidence/{{ e | evfile }}"><img class="thumb" src="evidence/{{ e | evfile }}" alt="{{ e.note }}" loading="lazy"></a>{% endif %}</td>
+        <td>{% set e = step_shot.get(s.seq) %}{% if e %}<a href="evidence/{{ e | evfile }}"><img class="thumb" src="evidence/{{ e | evfile }}" alt="{{ e.note }}" loading="lazy"></a>{% elif o == 'denied' %}<span class="muted small">not done</span>{% elif o == 'problem' %}<span class="muted small">no picture</span>{% endif %}</td>
         <td><code>{{ s.tool }}</code></td>
         <td><code>{{ s.arguments[:160] }}</code></td>
         <td><span class="res res-{{ o }}">{{ {'ok':'✔ ok','problem':'✖ problem','denied':'⛔ denied'}[o] }}</span>

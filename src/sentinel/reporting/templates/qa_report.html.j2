@@ -11,6 +11,7 @@
   .rc-not-reproduced { background:#e3f6e6; color:var(--ok-text); }
   .rc-could-not-replay { background:#fff4d6; color:var(--warn-text); }
   .grid3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:14px; }
+  .failshot { width:260px; max-width:100%; border:2px solid #dc3c3d; border-radius:6px; display:block; }
   .steps { margin:0; padding-left:18px; }
   @media (max-width:900px) { .grid3 { grid-template-columns:1fr; } }
   @media print { .grid3 { grid-template-columns:1fr 1fr 1fr; } }
@@ -76,7 +77,7 @@
   <section class="card">
     <h2>Test cases <span class="count">({{ q.rows | length }})</span></h2>
     <table>
-      <thead><tr><th>Case</th><th>Priority</th><th>Title and steps</th><th>Expected</th><th>Result</th><th>Actual</th><th>Re-check</th></tr></thead>
+      <thead><tr><th>Case</th><th>Priority</th><th>Title and steps</th><th>Expected</th><th>Result</th><th>Actual</th><th>Screen</th><th>Re-check</th></tr></thead>
       <tbody>
       {% for r in q.rows %}{% set s = r.run.status.value %}
       <tr>
@@ -87,6 +88,7 @@
         <td class="small">{{ r.case.expected }}</td>
         <td><span class="res res-{{ {'passed':'ok','failed':'problem','blocked':'denied','error':'denied'}[s] }}">{{ {'passed':'✔ passed','failed':'✖ failed','blocked':'! blocked','error':'! error'}[s] }}</span></td>
         <td class="small">{{ r.run.actual }}{% for f in r.findings %}<div><span class="sev sev-{{ f.severity.value }}">{{ f.severity.value }}</span> <span class="status status-{{ f.status.value }}">{{ f.status.value }}</span> {{ f.code }}</div>{% endfor %}</td>
+        <td>{% if r.shot %}<a href="evidence/{{ r.shot | evfile }}"><img class="{{ 'thumb' if s == 'passed' else 'failshot' }}" src="evidence/{{ r.shot | evfile }}" alt="{{ r.shot.note }}"></a>{% else %}<span class="muted small">No page was open</span>{% endif %}</td>
         <td>{% if r.run.recheck.value %}<span class="state rc-{{ r.run.recheck.value.replace(' ','-') }}">{{ r.run.recheck.value }}</span>{% if r.run.recheck_task %}<div class="small"><a href="../{{ r.run.recheck_task }}/index.html">replay</a></div>{% endif %}{% else %}<span class="muted">-</span>{% endif %}</td>
       </tr>
       {% endfor %}
@@ -95,7 +97,7 @@
     <p class="muted small" style="margin-bottom:0">Each case links to its own run report with steps, screenshots and evidence. A failure that the replay reproduced is marked verified by a deterministic re-check; anything else stays unverified until a person reviews it.</p>
   </section>
 
-  <footer>Built from stored case, run and finding records. Excel: <a href="cases.xlsx">cases.xlsx</a></footer>
+  <footer>Built from stored case, run and finding records. Excel: <a href="{{ q.project }}-test-run.xlsx">{{ q.project }}-test-run.xlsx</a></footer>
 </main>
 </body>
 </html>

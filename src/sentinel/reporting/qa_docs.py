@@ -41,11 +41,22 @@ TO_CONFIRM = "To be confirmed"  # what nobody said yet; shown in yellow in a Wor
 STATUS_LABELS = {"passed": "Pass", "failed": "Fail", "blocked": "Blocked", "error": "Blocked"}
 
 
+class CaseShot(BaseModel):
+    """The screen of a case that did not pass, for the Excel and Word files."""
+
+    case: str
+    title: str
+    status: str
+    actual: str
+    png: bytes
+
+
 class QaDocData(BaseModel):
     """Everything a QA document shows: single fields and the rows of each list."""
 
     fields: dict[str, str]
     tables: dict[str, list[dict[str, str]]]
+    shots: list[CaseShot] = []
 
 
 def module_of(case: TestCase) -> str:
@@ -247,9 +258,55 @@ def fill_excel(template: Path, out: Path, data: QaDocData) -> Path:
             for col in range(1, width + 1):
                 blank: Any = ws.cell(row=tpl_row, column=col)
                 blank.value = None
+    if data.shots:
+        _shot_sheet(wb, data.shots)
     out.parent.mkdir(parents=True, exist_ok=True)
     wb.save(out)
     return out
+
+
+SHOT_SHEET = "Failure Screenshots"
+SHOT_WIDTH = 640  # pixels in the sheet; the picture itself stays whole
+
+
+def _shot_sheet(wb: Any, shots: list[CaseShot]) -> None:
+    """One row per case that did not pass, with its screen. A sheet of its own, so it also
+    works with a template the team restyled."""
+    from io import BytesIO
+
+    from openpyxl.drawing.image import Image
+    from openpyxl.styles import Alignment, Font
+
+    class Png(Image):
+        """openpyxl asks Pillow for the size only; a PNG says it in its first bytes."""
+
+        def __init__(self, png: bytes) -> None:
+            self._png = png
+            self.ref = BytesIO(png)
+            self.format = "png"
+            wide, high = (int.from_bytes(png[i : i + 4], "big") for i in (16, 20))
+            self.width = min(wide, SHOT_WIDTH)
+            self.height = round(high * self.width / wide)
+            self.anchor = "A1"
+
+        def _data(self) -> bytes:
+            return self._png
+
+    ws = wb.create_sheet(SHOT_SHEET)
+    ws.append(["Case", "Title", "Result", "Actual Result", "Screen"])
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    for col, size in zip("ABCDE", (10, 36, 10, 44, SHOT_WIDTH / 7 + 2), strict=True):
+        ws.column_dimensions[col].width = size
+    ws.freeze_panes = "A2"
+    for row, s in enumerate(shots, 2):
+        for col, text in enumerate((s.case, s.title, s.status, s.actual), 1):
+            cell = ws.cell(row=row, column=col, value=text)
+            cell.data_type = "s"  # page text is never a formula
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
+        picture = Png(s.png)
+        ws.add_image(picture, f"E{row}")
+        ws.row_dimensions[row].height = min(picture.height * 0.75 + 6, 409)
 
 
 def make_excel_template(path: Path) -> Path:
@@ -518,9 +575,26 @@ def fill_word(template: Path, out: Path, data: QaDocData) -> Path:
         if TO_CONFIRM.lower() in paragraph.text.lower():
             for run in paragraph.runs:
                 run.font.highlight_color = WD_COLOR_INDEX.YELLOW
+    if data.shots:
+        _shot_pages(doc, data.shots)
     out.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(out))
     return out
+
+
+def _shot_pages(doc: Any, shots: list[CaseShot]) -> None:
+    """The screen of each case that did not pass, at the end of the document."""
+    from io import BytesIO
+
+    page = doc.sections[-1]
+    doc.add_page_break()
+    doc.add_heading("Screens of cases that did not pass", level=1)
+    for s in shots:
+        doc.add_paragraph().add_run(f"{s.case} {s.title}: {s.status}").bold = True
+        doc.add_paragraph(s.actual)
+        doc.add_picture(
+            BytesIO(s.png), width=page.page_width - page.left_margin - page.right_margin
+        )
 
 
 def _repeat_table(table: Any, data: QaDocData, prefix: str) -> None:

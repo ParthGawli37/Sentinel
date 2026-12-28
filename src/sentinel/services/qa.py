@@ -23,6 +23,7 @@ from sentinel.analysis.case_review import CaseReview, lint_cases, parse_review, 
 from sentinel.analysis.recheck import RecheckResult, RecheckVerdict, compare
 from sentinel.core.errors import ConfigError, NotFoundError, SentinelError
 from sentinel.core.ids import new_id
+from sentinel.evidence.store import EvidenceStore
 from sentinel.history.case_import import FORMATS, read_cases, results_path, write_results
 from sentinel.history.cases import (
     CaseRun,
@@ -48,8 +49,17 @@ from sentinel.ports.contracts import (
 )
 from sentinel.reporting.findings import Finding, FindingStore, Verification
 from sentinel.reporting.html import render_qa
+from sentinel.reporting.model import case_shot
 from sentinel.reporting.qa import QaReport, build_qa_report
-from sentinel.reporting.qa_docs import QaDocData, build_doc_data, fill_excel, fill_word, templates
+from sentinel.reporting.qa_docs import (
+    STATUS_LABELS,
+    CaseShot,
+    QaDocData,
+    build_doc_data,
+    fill_excel,
+    fill_word,
+    templates,
+)
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services.tasks import TaskService, role_of
 from sentinel.tools.contract import ToolSpec
@@ -925,6 +935,7 @@ class QAService:
                 findings=FindingStore(p.db).list(),
                 workflows=KnowledgeStore(p.db).workflows(),
             )
+            data.shots = _failure_shots(p, suite.cases, runs)
             return data, p.root / "reports"
 
         data, folder = self._with(project_name, build)
@@ -941,7 +952,7 @@ class QAService:
     def report(self, project_name: str, batch: str = "") -> tuple[str, str]:
         """HTML report and Excel file for one QA run (the latest when not named)."""
 
-        def build(p: Project) -> tuple[QaReport, list[TestCase], Path]:
+        def build(p: Project) -> tuple[QaReport, str]:
             store = CaseStore(p.db)
             chosen = batch or (store.batches() or [""])[-1]
             if not chosen:
@@ -950,6 +961,7 @@ class QAService:
             if not runs:
                 raise NotFoundError(f"No QA run {chosen}.")
             findings = FindingStore(p.db)
+            evidence = EvidenceStore(p.evidence_dir, p.db)
             cases = store.list()
             report = build_qa_report(
                 project=p.profile.name,
@@ -958,15 +970,16 @@ class QAService:
                 cases={c.id: c for c in cases},
                 runs=runs,
                 findings_by_task={r.task_id: findings.list(r.task_id) for r in runs},
+                evidence_by_task={r.task_id: evidence.for_task(r.task_id) for r in runs},
             )
-            return report, cases, p.root / "reports" / chosen
+            return report, str(render_qa(report, p.root / "reports" / chosen, evidence.read))
 
-        report, _cases, out = self._with(project_name, build)
-        index = render_qa(report, out)
+        report, index = self._with(project_name, build)
+        out = Path(index).parent
         data = self.doc_data(project_name, batch=report.batch)
         excel_tpl, _ = templates(self._home / "templates")
         excel = fill_excel(excel_tpl, out / f"{project_name}-test-run.xlsx", data)
-        return str(index), str(excel)
+        return index, str(excel)
 
     def export_cases(self, project_name: str, fmt: str = "excel") -> str:
         """The test scenarios and cases (with latest results and defects) as a QA workbook
@@ -990,7 +1003,7 @@ class QAService:
             store = CaseStore(p.db)
             runs = store.runs(batch=batch) if batch else store.runs()
             target = p.profile.targets[0].url if p.profile.targets else ""
-            return build_doc_data(
+            data = build_doc_data(
                 project=p.profile.name,
                 url=target,
                 generated_at=datetime.now(UTC).isoformat(),
@@ -999,6 +1012,8 @@ class QAService:
                 findings=FindingStore(p.db).list(),
                 workflows=KnowledgeStore(p.db).workflows(),
             )
+            data.shots = _failure_shots(p, store.list(), runs)
+            return data
 
         return self._with(project_name, build)
 
@@ -1008,6 +1023,29 @@ class QAService:
             return fn(project)
         finally:
             project.close()
+
+
+def _failure_shots(p: Project, cases: list[TestCase], runs: list[CaseRun]) -> list[CaseShot]:
+    """The screen of every case whose latest run did not pass."""
+    latest = {r.case_id: r for r in sorted(runs, key=lambda r: r.created_at)}
+    evidence, findings = EvidenceStore(p.evidence_dir, p.db), FindingStore(p.db)
+    out: list[CaseShot] = []
+    for c in cases:
+        run = latest.get(c.id)
+        if run is None or run.status is RunStatus.PASSED:
+            continue
+        shot = case_shot(
+            run.evidence_ids, findings.list(run.task_id), evidence.for_task(run.task_id)
+        )
+        if shot is None or shot.media_type != "image/png":
+            continue
+        out.append(
+            CaseShot(
+                case=c.id, title=c.title, status=STATUS_LABELS[run.status.value],
+                actual=" ".join(run.actual.split())[:500], png=evidence.read(shot),
+            )
+        )  # fmt: skip
+    return out
 
 
 def _from_file(case: TestCase, file: str) -> bool:

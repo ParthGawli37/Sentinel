@@ -87,7 +87,13 @@ def result_tools(outcome: CaseOutcome) -> list[ToolSpec]:
         outcome.status = RunStatus(a.status)
         outcome.actual = a.actual
         outcome.evidence_ids = [i for i in a.evidence_ids if i.startswith("ev_")]
-        return ToolOutput(observation=f"Case result saved: {a.status}. Now call finish.")
+
+        def shown(ids: list[str]) -> None:
+            outcome.evidence_ids += ids[1:]  # the screen as it was at the result
+
+        return ToolOutput(
+            observation=f"Case result saved: {a.status}. Now call finish.", on_stored=shown
+        )
 
     return [
         ToolSpec(
@@ -98,5 +104,6 @@ def result_tools(outcome: CaseOutcome) -> list[ToolSpec]:
             Permission.OBSERVE,
             lambda _a: "sentinel:cases",
             report,
+            picture=True,
         )
     ]

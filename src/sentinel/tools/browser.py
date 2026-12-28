@@ -220,6 +220,7 @@ def browser_tools(
         )
 
     def open_(a: OpenArgs, ctx: ToolContext) -> ToolOutput:
+        screen.capture = capture  # also when the very first page does not open
         return page_output(session.goto(str(a.url)), ctx, "opened")
 
     def click(a: ElementArgs, ctx: ToolContext) -> ToolOutput:
