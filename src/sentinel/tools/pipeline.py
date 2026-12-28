@@ -17,11 +17,12 @@ from sentinel.evidence.store import EvidenceStore
 from sentinel.policy.audit import AuditLog
 from sentinel.policy.engine import Decision, EnvClass, Permission, PolicyEngine
 from sentinel.ports.contracts import ApprovalDecision, ApprovalPort, ApprovalRequest
-from sentinel.tools.contract import ToolContext, ToolOutput, ToolSpec
+from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
 from sentinel.tools.registry import ToolRegistry
 from sentinel.tools.wording import effect, outcome, plain_call
 
 MAX_OBSERVATION = 8000
+_ON_SCREEN = ("browser_", "android_")  # tools that act on a page or a phone
 
 log = logging.getLogger(__name__)
 
@@ -51,7 +52,9 @@ class ToolPipeline:
         audit: AuditLog,
         classify: Classifier,
         redact: Redactor | None = None,
+        capture: Callable[[], tuple[str, bytes] | None] | None = None,
     ) -> None:
+        self._capture = capture
         self._registry = registry
         self._policy = policy
         self._approvals = approvals
@@ -139,6 +142,9 @@ class ToolPipeline:
             log.warning("Tool %s on %s raised an error", name, target, exc_info=True)
             output = ToolOutput(observation=f"{type(exc).__name__}: {exc}", ok=False)
 
+        if spec.picture or (not output.ok and name.startswith(_ON_SCREEN)):
+            self._add_picture(name, output)
+
         # 4. evidence + audit, including on failure
         call_record = {
             "tool": name,
@@ -185,6 +191,21 @@ class ToolPipeline:
             name, output.ok, decision, text, ids, plain=plain, where=where,
             outcome=outcome(output.ok, decision.value, text),
         )  # fmt: skip
+
+    def _add_picture(self, name: str, output: ToolOutput) -> None:
+        """A step that failed raised before it took its picture, and that is the picture a
+        person needs most. Taking it never breaks the run."""
+        if self._capture is None or any(a.kind == "screenshot" for a in output.artifacts):
+            return
+        try:
+            got = self._capture()
+        except Exception:  # the page may be the very thing that broke
+            log.warning("No screenshot after %s", name, exc_info=True)
+            return
+        if got is not None:
+            where, shot = got
+            note = f"after {name.replace('_', ' ')}{'' if output.ok else ' failed'}: {where}"
+            output.artifacts.append(Artifact("screenshot", "image/png", shot, note))
 
     def _record(
         self,

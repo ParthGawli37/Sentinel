@@ -25,6 +25,9 @@ class ScreenTracker:
 
     capture: Callable[[], tuple[str, bytes]] | None = None
 
+    def take(self) -> tuple[str, bytes] | None:
+        return self.capture() if self.capture is not None else None
+
 
 class FindingArgs(BaseModel):
     title: str = Field(description="Short title: what is wrong and where, in the words on screen.")
