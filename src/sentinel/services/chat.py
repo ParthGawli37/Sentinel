@@ -46,7 +46,7 @@ from sentinel.ports.contracts import (
 from sentinel.reporting.bugs import Severity, bug_number
 from sentinel.reporting.findings import Finding, FindingStore, Verification
 from sentinel.reporting.recommendations import SOURCES
-from sentinel.runtime.cancellation import CancellationToken
+from sentinel.runtime.cancellation import CancellationToken, StoppedError, wait_for
 from sentinel.runtime.demo_server import DemoServer
 from sentinel.services.auto import AutoService, split_features, summary
 from sentinel.services.brain import QualityPicture, Rank, picture
@@ -66,6 +66,7 @@ from sentinel.services.investigate import (
 )
 from sentinel.services.options import Counts, case_minutes, count, explain, sized
 from sentinel.services.plan import (
+    MAX_PARTS,
     PART_PROMPT,
     PartState,
     WorkPlan,
@@ -83,9 +84,29 @@ from sentinel.services.recommend import Advice, RecommendService
 from sentinel.services.reports import FindingsService, ReportService
 from sentinel.services.research import ResearchService
 from sentinel.services.schedules import ScheduleService
+from sentinel.services.steer import (
+    RESUME_PROMPT,
+    Gate,
+    Listening,
+    Work,
+    as_parts,
+    change_list,
+    goes_on,
+    load_work,
+    save_work,
+    says_stop,
+    yes_or_no,
+)
 from sentinel.services.tasks import TaskResult, TaskService
 from sentinel.services.typeahead import JOBS, TypeAhead, spelled_right
-from sentinel.services.typed_login import HIDDEN, asks_for_more, find_password, find_user, hide
+from sentinel.services.typed_login import (
+    HIDDEN,
+    asks_for_more,
+    find_password,
+    find_user,
+    hide,
+    mask_typed_password,
+)
 from sentinel.services.understand import (
     QA_TERMS,
     READ_PROMPT,
@@ -425,6 +446,33 @@ SCOPE = """
 The person's own words were: "{said}". Those words are the limit: do only what they ask.
 Do not open other pages, run extra tests or write test cases beyond them. When it is done,
 finish and say what you saw."""
+
+CHAT_WHOLE = 30  # the newest messages of a chat go to the model word for word
+MEMORY = """
+
+What the person said earlier in this chat (you remember it; the newest word counts):
+{old}
+
+From the chats before this one, newest last ("They" is the person, "You" is you). You
+remember these talks: never say that you cannot. Keep to what they told you to leave out
+or give little attention, and do not offer it as a next step:
+{others}
+"""
+STOPPED_WORK = """
+
+Stopped work: "{task}". Corrections so far: {changes}. When their message says how it
+should go differently, or to go on with it, reply with {{"type": "resume"}} and nothing
+else: it goes on from where it stopped, with their words. For something else, do that.
+"""
+STOPPED = "Stopped."
+SAY_CONTINUE = 'Say "continue" to go on from here, or tell me what to do differently.'
+PICKS_FIRST = (
+    "test data is fine, and when a page needs something picked first (a company, a branch, "
+    "a society) I pick a test one"
+)
+_QUESTION = re.compile(
+    r"^\W*(?:what|which|who|when|where|why|how|is|are|does|do\s+you|can|could|will)\b", re.I
+)
 
 _UNSURE = 'I could not tell what to do. Say it another way, or ask "what can you do?".'
 
@@ -1227,7 +1275,7 @@ class ChatOption(BaseModel):
 class Intent(BaseModel):
     type: Literal[
         "answer", "task", "qa", "explore", "recheck", "command", "investigate", "steps", "research",
-        "plan",
+        "plan", "resume",
     ]  # fmt: skip
     question: str = ""  # "research": what to look up on the web (ADR-042)
     text: str = ""
@@ -1338,6 +1386,9 @@ class ChatSession(BaseModel):
     pending_site: str = ""  # a pasted URL waiting for its site type
     streamed: str = ""  # this turn's answer as already shown while it was written
     pending_request: str = ""  # what the person asked for while that question was open
+    joined: str = ""  # the project whose chat this is; another project has its own
+    reopened: bool = False  # the chat from before the window was closed goes on
+    work: Work | None = None  # under way, or stopped and waiting for "continue" (ADR-061)
     planning: bool = False  # a plan was proposed and waits for a go (ADR-058)
     reading: str = ""  # the file or folder read last (ADR-059)
     pending_file: str = ""  # a test case file given before a project was picked
@@ -1403,6 +1454,24 @@ class _DenyAll:
         return ApprovalDecision.DENY
 
 
+def _go_with(text: str) -> str:
+    """While a plan waits: the words that came with a go ("yes, select a society first").
+    A question is no go."""
+    said, more = yes_or_no(text)
+    asks = text.rstrip().endswith("?") or _QUESTION.match(more)
+    return more if said and more and not asks else ""
+
+
+def _asker(approvals: ApprovalPort) -> Callable[[str], str | None] | None:
+    return approvals.ask if isinstance(approvals, Listening) else None
+
+
+def _brief(message: ChatMessage, most: int) -> str:
+    text = " ".join(message.text.split())
+    who = "They" if message.role == "user" else "You"
+    return f"{who}: {text[:most]}{'...' if len(text) > most else ''}"
+
+
 class ChatService:
     def __init__(
         self,
@@ -1449,6 +1518,7 @@ class ChatService:
         self._demo_server: DemoServer | None = None
         self._logins = logins
         self._auto = auto
+        self._cancel = CancellationToken()  # this turn's: it also stops a thinking model
 
     # -- start screen ----------------------------------------------------------------
     def home(self) -> HomeStatus:
@@ -1740,6 +1810,7 @@ class ChatService:
                 target=case.title,
                 permission="review",
                 reason="it clicks, types test data and saves on the site",
+                site=self._site_word(session.project),
                 plain=f"{'show you' if show else 'run'} test {case.id}{who}",
                 effect="clicks, types test data and saves on the site",
                 detail=case.title,
@@ -2064,7 +2135,8 @@ class ChatService:
 
     # -- sessions ------------------------------------------------------------------
     def start(self, project_name: str = "", *, resume: bool = False) -> ChatSession:
-        """A new session (on no project yet when none is named), or the last one."""
+        """A new session (on no project yet when none is named), or the last one. The
+        terminal uses ``reopen``, which goes on where the person left."""
         if not project_name:
             return ChatSession(id=new_id("chat"), project="", history=[])
         self._whole_site(project_name)
@@ -2073,9 +2145,62 @@ class ChatService:
             store = CaseStore(p.db)
             sid = store.last_session() if resume else ""
             history = store.messages(sid) if sid else []
-            return ChatSession(id=sid or new_id("chat"), project=p.profile.name, history=history)
+            name = p.profile.name
+            return ChatSession(id=sid or new_id("chat"), project=name, history=history, joined=name)
 
         return self._with(project_name, open_)
+
+    def reopen(self, project_name: str = "") -> ChatSession:
+        """The chat as it was when Sentinel was closed: the same site, the same talk and
+        the work that was stopped (ADR-061)."""
+        name = project_name or self._settings.load().last_project
+        if not project_name and name not in [p.name for p in self.projects()]:
+            name = ""
+        session = self.start(name).model_copy(update={"joined": ""})
+        if name:
+            self._sid(session)
+        return session
+
+    def _sid(self, session: ChatSession) -> str:
+        """The ID of the chat about the project that is open. Each project has one chat that
+        goes on; opening another project goes on with that one."""
+        if not session.project or session.joined == session.project:
+            return session.id
+
+        def join(p: Project) -> None:
+            store = CaseStore(p.db)
+            last = store.last_session()
+            session.id = last or new_id("chat")
+            session.history = store.messages(last) if last else []
+            session.work = load_work(p.root)
+            session.reopened = bool(last)
+
+        session.joined = session.project
+        self._with(session.project, join)
+        settings = self._settings.load()
+        settings.last_project = session.project
+        self._settings.save(settings)
+        return session.id
+
+    def _new_chat(self, session: ChatSession) -> ChatReply:
+        session.id, session.history, session.reopened = new_id("chat"), [], False
+        session.work, session.planning, session.shown = None, False, []
+        self._keep_work(session)
+        return ChatReply(
+            kind="command",
+            text="New chat. I still remember what you told me before. What should we do?",
+        )
+
+    def _begin(self, session: ChatSession, work: Work) -> Work:
+        """Work starts: kept at once, so "continue" works even after a closed window."""
+        self._sid(session)
+        session.work = work
+        self._keep_work(session)
+        return work
+
+    def _keep_work(self, session: ChatSession) -> None:
+        if session.project:
+            self._with(session.project, lambda p: save_work(p.root, session.work))
 
     def meant(self, session: ChatSession, text: str) -> str:
         """The /command behind a short message: "yes" to the step just offered, or plain
@@ -2134,6 +2259,7 @@ class ChatService:
 
     def _welcome(self, session: ChatSession) -> ChatReply:
         if session.project:
+            self._sid(session)
             pic = self.picture(session.project)
             since = pic.since_lines()
             bugs = self._with(session.project, lambda p: len(_open_bugs(p)))
@@ -2143,6 +2269,13 @@ class ChatService:
                 else ""
             )
             steps = self._starters(session)
+            if session.work is not None:
+                what = session.work.said or session.work.instruction or "it was stopped"
+                about = " ".join(what.split())
+                about = f'"{about[:100]}{"..." if len(about) > 100 else ""}"'
+                go_on = ChatOption(label="Go on with the work that was stopped",
+                                   command="/continue", about=about)  # fmt: skip
+                steps = [go_on]
             settings = self._settings.load()
             last = settings.offered.get(session.project, "")  # not the same one every time
             fresh = [o for o in steps if o.command != last] or steps
@@ -2159,6 +2292,13 @@ class ChatService:
                 )
             )
             reply.view = _welcome_view(reply.text, session.project, pic, bugs, reply.offer)
+            if session.reopened:
+                talk = Cell(text="Goes on where we left. New one: say", note='"new chat"')
+                other = Cell(text="Paste its address, or say", note='"open NAME"')
+                reply.view.facts += [
+                    Fact(name="This chat", value=talk),
+                    Fact(name="Other site", value=other),
+                ]
             if reply.offer is not None:
                 session.offered = reply.next_command
                 settings.offered[session.project] = session.offered
@@ -2231,7 +2371,7 @@ class ChatService:
             known = [*(b.title for b in bugs), *(c.title for c in tests), *(c.area for c in tests)]
             ahead = TypeAhead(phrases, names, known)
             said = [
-                m.text for m in reversed(cases.messages(session.id, 60))
+                m.text for m in reversed(cases.messages(self._sid(session), 60))
                 if m.role == "user" and 8 < len(m.text) <= 120 and "\n" not in m.text
                 and not m.text.startswith(("/", "(")) and HIDDEN not in m.text
                 and not find_user(m.text) and not ahead.fixed(m.text)
@@ -2254,6 +2394,44 @@ class ChatService:
         picked: list[ChatOption] | None = None,
     ) -> ChatReply:
         """One message. ``picked``: the options it was typed with ("1, but as Tenant")."""
+        cancel = cancel or CancellationToken()
+        self._cancel = cancel
+        gate = Gate(sink)
+        before = session.work
+
+        def heard(words: str) -> str:
+            words = self._hidden(words)
+            self._save(session, "user", words)
+            return words
+
+        approvals = Listening(approvals, cancel, heard)
+        try:
+            reply = self._turn(session, text, approvals, gate, grants, cancel, picked)
+        except StoppedError:  # stopped while a model was thinking
+            gate.closed = True
+            text = "Stopped. What should I do instead?"
+            reply = self._said(session, ChatReply(kind="command", text=text))
+        finally:
+            self._cancel = CancellationToken()
+        work = session.work
+        if work is not None and work is not before:
+            if cancel.cancelled or work.unfinished:
+                work.changes += cancel.hear()
+            else:
+                session.work = None  # it is done
+            self._keep_work(session)
+        return reply
+
+    def _turn(
+        self,
+        session: ChatSession,
+        text: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: Iterable[Permission],
+        cancel: CancellationToken,
+        picked: list[ChatOption] | None,
+    ) -> ChatReply:
         session.streamed = ""
         text = text.strip()
         offered, session.offered = session.offered, ""
@@ -2314,8 +2492,15 @@ class ChatService:
         grants = list(grants)
         try:
             changing = session.planning and changes_plan(text) and not _URL.match(text)
-            if not picked and (said := plan_said(text, waiting=session.planning)):
+            more = goes_on(text) if session.work and not picked and "plan" not in text else None
+            if more is not None:
+                text = f"/continue {more}".strip()
+                changing = False
+            elif not picked and (said := plan_said(text, waiting=session.planning)):
                 text, changing = said, False
+            elif session.planning and not changing and not picked and (with_go := _go_with(text)):
+                cancel.say(with_go)  # "yes, select a society while doing"
+                text = "/plan go"
             elif changing:
                 pass  # it is about the plan just proposed; the model reads it (ADR-058)
             elif not picked and session.project and (doc := self._document_said(session, text)):
@@ -2396,6 +2581,8 @@ class ChatService:
                 reply = self._command(session, f"/export {fmt}", approvals, sink, grants, cancel)
             else:
                 reply = self._ask(session, text, approvals, sink, grants, cancel)
+        except StoppedError:
+            raise
         except SentinelError as exc:
             reply = ChatReply(kind="error", text=str(exc))
         if session.pending_file and session.project and not session.pending_site:
@@ -2419,6 +2606,112 @@ class ChatService:
             reply.streamed = session.streamed
         return reply if reply.kind == "exit" else self._said(session, reply)
 
+    # -- working together while something runs (ADR-061) ------------------------------
+    @staticmethod
+    def _hidden(text: str) -> str:
+        """What the person typed, with keys and passwords taken out."""
+        text = hide_keys(text)
+        masked = mask_inline_login(text)
+        return masked if masked != text else mask_typed_password(text)
+
+    def overhear(self, session: ChatSession, text: str, cancel: CancellationToken) -> str:
+        """Something typed while Sentinel works: a stop, or words that steer it from the
+        next step on. Returns what to tell the person."""
+        text = text.strip()
+        if not text:
+            return ""
+        if says_stop(text):
+            cancel.cancel("stopped by a person")
+            return "Stopping. What is done is kept."
+        hidden = self._hidden(text)
+        if hidden != text:
+            return "I did not take that along: press Esc first, then type the login or key."
+        if text.startswith("/"):
+            return "Settings wait until I am done. Press Esc to stop me first."
+        if session.work is not None:  # with no work under way it is the next message
+            self._save(session, "user", text)
+        cancel.say(text)
+        return ""
+
+    def _wait[T](self, ask: Callable[[], T], gate: Gate) -> T:
+        """Wait for a model, but not when the person stops it; what it says later is lost."""
+        try:
+            return wait_for(ask, self._cancel)
+        except StoppedError:
+            gate.closed = True
+            raise
+
+    def _talked(self, session: ChatSession) -> str:
+        """What was said lately, for a run: it has no other way to know (ADR-061)."""
+        said = self._with(
+            session.project, lambda p: CaseStore(p.db).messages(self._sid(session), 13)
+        )
+        return "\n".join(_brief(m, 400) for m in said[:-1])
+
+    def _remembered(self, session: ChatSession) -> str:
+        """The older part of this chat and the chats before it, for the model."""
+
+        def read(p: Project) -> str:
+            store = CaseStore(p.db)
+            old = "\n".join(_brief(m, 250) for m in store.earlier(self._sid(session), CHAT_WHOLE))
+            others = "\n".join(_brief(m, 250) for m in store.other_chats(self._sid(session)))
+            return MEMORY.format(old=old or "(nothing older)", others=others or "(none)")
+
+        return self._with(session.project, read)
+
+    def _site_word(self, project_name: str) -> str:
+        targets = self._projects.get(project_name).targets if project_name else []
+        words = {EnvClass.PRODUCTION: "live", EnvClass.STAGING: "test", EnvClass.LOCAL: "local"}
+        return words.get(targets[0].env, "") if targets else ""
+
+    def _resume(
+        self,
+        session: ChatSession,
+        words: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """Go on with what was stopped. The person says so themselves, so nothing is asked;
+        ``words``: what to do differently from here."""
+        work = session.work
+        if work is None:
+            return ChatReply(
+                kind="command", text="Nothing was stopped here. What should I work on?"
+            )
+        if work.command:
+            for said in [*work.changes, words]:
+                if cancel is not None:
+                    cancel.say(said)
+            return self._command(session, work.command, approvals, sink, grants, cancel)
+
+        def steps(p: Project) -> tuple[str, list[str]]:
+            history = HistoryStore(p.db, p.log_dir)
+            last = work.task_id or next((t.id for t in history.list(1)), "")
+            return last, [
+                f"- {'done' if s.ok else 'did not work'}: "
+                + " ".join(" ".join(s.observation.splitlines()[:2]).split())[:220]
+                for s in (history.steps(last) if last else [])
+            ]
+
+        _, did = self._with(session.project, steps)
+        changes = [c for c in (*work.changes, words) if c]
+        again = work.model_copy(
+            update={"done": [*work.done, *did][-40:], "changes": changes, "unfinished": False}
+        )
+        wanted = "\n".join(f"- {c}" for c in changes)
+        instruction = RESUME_PROMPT.format(
+            task=work.instruction,
+            done="\n".join(again.done) or "(nothing yet)",
+            changes=f"What the person says now (this wins over the task):\n{wanted}\n\n"
+            if changes
+            else "",
+        )
+        return self._run_task(
+            session, instruction, approvals, sink, grants, cancel, work.role, work.said, again
+        )
+
     def _said(self, session: ChatSession, reply: ChatReply) -> ChatReply:
         reply.project = session.project
         self._save(session, "sentinel", reply.text)
@@ -2431,7 +2724,9 @@ class ChatService:
             return
         rule = " ".join(text.split())[:300]
         if session.project and _POINTS_BACK.search(text):
-            said = self._with(session.project, lambda p: CaseStore(p.db).messages(session.id, 2))
+            said = self._with(
+                session.project, lambda p: CaseStore(p.db).messages(self._sid(session), 2)
+            )
             last = next((m.text for m in reversed(said) if m.role != "user"), "")
             if last:
                 rule += f' (about: "{" ".join(last.split())[:400]}")'
@@ -2468,15 +2763,24 @@ class ChatService:
         live_text: bool = True,
         books: Sequence[Playbook] = (),
     ) -> Intent | ChatReply:
-        history = self._with(session.project, lambda p: CaseStore(p.db).messages(session.id, 20))
+        history = self._with(
+            session.project, lambda p: CaseStore(p.db).messages(self._sid(session), CHAT_WHOLE)
+        )
         if saved:
             history = history[:-1]  # this turn's text, added below
         context = self.context(session.project, session.shown) + for_chat(books)
+        context += self._remembered(session)
+        if session.work is not None:
+            context += STOPPED_WORK.format(
+                task=session.work.said or session.work.instruction or session.work.command,
+                changes="; ".join(session.work.changes) or "none",
+            )
         messages = [Message(role="system", content=context)]
         for m in history:
             role: Literal["user", "assistant"] = "user" if m.role == "user" else "assistant"
             messages.append(Message(role=role, content=m.text))
         messages.append(Message(role="user", content=text))
+        sink = gate = Gate(sink)
         live = AnswerStream(
             lambda t: sink.publish(ProgressEvent(kind="chat.delta", message=t)), session.saved_line
         )
@@ -2488,11 +2792,18 @@ class ChatService:
             if (
                 saved and live_text and isinstance(client, Router)
             ):  # words appear as they are written (ADR-040)
-                raw = client.complete(messages, [], on_text=live.feed).message.content
+                router = client
+                raw = self._wait(
+                    lambda: router.complete(messages, [], on_text=live.feed).message.content, gate
+                )
             else:
-                raw = client.complete(messages, []).message.content
+                raw = self._wait(lambda: client.complete(messages, []).message.content, gate)
         except ProviderError as exc:
             return ChatReply(kind="error", text=f"The model is not reachable: {exc}")
+        except StoppedError:
+            if saved:
+                raise
+            return ChatReply(kind="error", text=STOPPED)  # only a suggestion: do without it
         live.finish()
         lead = f"{session.saved_line}\n" if session.saved_line and live.text else ""
         session.streamed = lead + live.text
@@ -2514,6 +2825,12 @@ class ChatService:
             return self._act(session, intent, approvals, sink, grants, cancel)
         # An answer to an order is held back until it is sure that no work was asked for.
         # How to do what is asked, from the playbooks; no model is asked for it (ADR-057).
+        listed = None if session.planning else change_list(text)
+        if listed:  # "ready on staging, please check. Done: 1. ... 7. ...": every point (ADR-061)
+            title, points = listed
+            parts = as_parts(points, MAX_PARTS)
+            intent = Intent(type="plan", title=title, steps=parts, assume=PICKS_FIRST)
+            return self._propose(session, intent, text)
         books = self._playbooks.pick(spelled_right(text))
         writes = books and books[0].words_only and _WRITE_IT.match(spelled_right(text))
         changing = session.planning and changes_plan(text)
@@ -2549,7 +2866,7 @@ class ChatService:
 
         def ask(p: Project) -> str:
             store = KnowledgeStore(p.db)
-            said = CaseStore(p.db).messages(session.id, 5)[:-1]
+            said = CaseStore(p.db).messages(self._sid(session), 5)[:-1]
             bugs = [b for b in FindingStore(p.db).bugs() if b.status is not Verification.REJECTED]
             return READ_PROMPT.format(
                 terms=QA_TERMS,
@@ -2564,10 +2881,11 @@ class ChatService:
                 text=text,
             )
 
-        client = (self._thinker or self._llm)(sink)
-        prompt = self._with(session.project, ask)
+        gate = Gate(sink)
+        client = (self._thinker or self._llm)(gate)
+        prompt = [Message(role="user", content=self._with(session.project, ask))]
         try:
-            raw = client.complete([Message(role="user", content=prompt)], []).message.content
+            raw = self._wait(lambda: client.complete(prompt, []).message.content, gate)
         except ProviderError:
             return None
         match = _JSON.search(raw or "")
@@ -2616,6 +2934,8 @@ class ChatService:
         cancel: CancellationToken | None,
     ) -> ChatReply:
         """Do what the model understood: answer, look up, or start the work."""
+        if intent.type == "resume":
+            return self._resume(session, text, approvals, sink, grants, cancel)
         if intent.type == "research" or (intent.type == "answer" and _EXCUSE.search(intent.text)):
             return self._look_up(session, text, intent.question, sink, cancel)
         if intent.type == "answer":
@@ -2769,6 +3089,7 @@ class ChatService:
         """Each part is a run of its own, so a small model only has one thing in mind. The
         go was the one yes. Kept after every part, so it can go on later."""
         session.planning, plan.started = False, True
+        work = self._begin(session, Work(command="/plan go"))
         project, total = session.project, len(plan.parts)
         keep = self._qa.run_grants(project, grants)
         stopped, report, tasks = "", None, list[str]()
@@ -2776,7 +3097,7 @@ class ChatService:
             if not part.open:
                 continue
             if cancel is not None and cancel.cancelled:
-                stopped = "You stopped it."
+                stopped = STOPPED
                 break
             sink.publish(
                 ProgressEvent(kind="plan.part", message=part.what, data={"n": n, "total": total})
@@ -2802,13 +3123,15 @@ class ChatService:
                 max_steps=self.TASK_STEPS,
                 role=plan.role,
                 playbooks=self._methods(f"{plan.said}\n{part.what}"),
+                ask=_asker(approvals),
+                talk=self._talked(session),
             )
             tasks.append(r.task_id)
             report = r.report or report
             part.task_id, part.result = r.task_id, " ".join(r.summary.split())
             if r.status is TaskStatus.CANCELLED:
                 part.state, part.result = PartState.WAITING, ""
-                stopped = "You stopped it."
+                stopped = STOPPED
             elif r.status is TaskStatus.DONE:
                 part.state = PartState.PASSED if r.passed else PartState.PROBLEMS
             else:
@@ -2841,6 +3164,7 @@ class ChatService:
             text="\n".join(lines),
             options=_go_on(plan),
         )
+        work.unfinished = bool(plan.left)
         return reply if plan.left else self._next(session, sink, reply)
 
     def _methods(self, text: str) -> list[str]:
@@ -2861,7 +3185,9 @@ class ChatService:
         if self._research is None:
             return ChatReply(kind="answer", text="Web search is not available here.")
         if not question.strip():  # nobody wrote it out: what was just said gives the topic
-            said = self._with(session.project, lambda p: CaseStore(p.db).messages(session.id, 6))
+            said = self._with(
+                session.project, lambda p: CaseStore(p.db).messages(self._sid(session), 6)
+            )
             question = " ".join(m.text for m in said if m.role == "user")
         question = self._research.question(session.project, question)
         sink.publish(ProgressEvent(kind="research.step", message=question))
@@ -2992,6 +3318,7 @@ class ChatService:
                 target=what[1],
                 permission="review",
                 reason=intent.why or "proposed in chat",
+                site=self._site_word(session.project),
                 plain=what[2],
                 effect=what[3],
                 detail="" if intent.type == "investigate" else what[1],
@@ -3000,7 +3327,7 @@ class ChatService:
         )
         if answer is not ApprovalDecision.ALLOW:
             return ChatReply(
-                kind="answer" if intent.type in ("research", "plan") else intent.type,
+                kind="answer" if intent.type in ("research", "plan", "resume") else intent.type,
                 text="OK, not running it. Tell me what to change, or what to do instead.",
             )
         if intent.type == "task":
@@ -3042,7 +3369,7 @@ class ChatService:
             return said
         if _FORGET_THAT.match(text):
             said_last = self._with(
-                session.project, lambda p: CaseStore(p.db).messages(session.id, 2)
+                session.project, lambda p: CaseStore(p.db).messages(self._sid(session), 2)
             )
             if any(m.role != "user" and NOTED in m.text for m in said_last):
                 return "/notes forget last"
@@ -3807,6 +4134,7 @@ class ChatService:
                 target="; ".join(numbered),
                 permission="review",
                 reason="typed in chat",
+                site=self._site_word(session.project),
                 plain=f"do your {count(len(numbered), 'step')} in order{who}",
                 effect="does these steps and nothing else",
                 detail="\n".join(numbered),
@@ -3842,7 +4170,10 @@ class ChatService:
         cancel: CancellationToken | None,
         role: str = "",
         said: str = "",
+        work: Work | None = None,
     ) -> ChatReply:
+        work = work or Work(instruction=instruction, role=role, said=said)
+        self._begin(session, work)
         r = self._tasks.run(
             session.project,
             instruction + (SCOPE.format(said=said) if said else ""),
@@ -3852,8 +4183,22 @@ class ChatService:
             cancel=cancel,
             max_steps=self.TASK_STEPS,
             role=role,
-            playbooks=self._methods(f"{said}\n{instruction}") if said else (),
+            playbooks=self._methods(f"{said}\n{work.instruction}") if said else (),
+            ask=_asker(approvals),
+            talk=self._talked(session),
         )
+        work.task_id, work.unfinished = r.task_id, r.status is not TaskStatus.DONE
+        if r.status is TaskStatus.CANCELLED:
+            kept = f" {count(r.findings, 'bug')} written down." if r.findings else ""
+            return ChatReply(
+                kind="task",
+                ran=True,
+                task_id=r.task_id,
+                report=r.report,
+                text=f"{STOPPED} {count(r.steps, 'step')} done, and kept.{kept}\n{SAY_CONTINUE}",
+                talk=True,
+                offer=ChatOption(label="Continue", command="/continue"),
+            )
         verdict = {True: "passed", False: "failed", None: r.status.value}[r.passed]
         found = self._findings.list(session.project, r.task_id)
         options: list[ChatOption] = []
@@ -3893,6 +4238,7 @@ class ChatService:
         cancel: CancellationToken | None,
     ) -> ChatReply:
         """Plan scenarios and write cases; running them is a separate, single choice."""
+        self._begin(session, Work(command=f"/qa {area}"))
         design = self._qa.design(
             session.project,
             area,
@@ -4361,6 +4707,7 @@ class ChatService:
                 action=what + repeat,
                 target=", ".join(features) or project,
                 permission="review",
+                site=self._site_word(project),
                 plain="go on with the last hands-off run"
                 if resume
                 else "test these on my own: learn, write cases, run, check again, save",
@@ -4374,6 +4721,7 @@ class ChatService:
         )
         if answer is not ApprovalDecision.ALLOW:
             return ChatReply(kind="command", text="OK, not starting it.")
+        self._begin(session, Work(command="/auto resume"))
         if resume:
             job = self._auto.resume(project, sink=sink, cancel=cancel, grants=grants)
         else:
@@ -4480,6 +4828,8 @@ class ChatService:
 
         # These work before a project is chosen.
         match name:
+            case "continue":
+                return self._resume(session, arg, approvals, sink, grants, cancel)
             case "exit" | "quit" | "q":
                 return ChatReply(kind="exit", text="Bye.")
             case "phone":
@@ -4624,6 +4974,8 @@ class ChatService:
                     'Say "save a login": the terminal asks for the user name and a hidden '
                     "password and saves them in the OS keyring."
                 )
+            case "new":
+                return self._new_chat(session)
             case "suggest":
                 return self._suggest(session, sink)
             case "status":
@@ -4889,7 +5241,8 @@ class ChatService:
     def _save(self, session: ChatSession, role: str, text: str) -> None:
         if session.project:
             self._with(
-                session.project, lambda p: CaseStore(p.db).add_message(session.id, role, text)
+                session.project,
+                lambda p: CaseStore(p.db).add_message(self._sid(session), role, text),
             )
 
     def _with[T](self, project_name: str, fn: Callable[[Project], T]) -> T:

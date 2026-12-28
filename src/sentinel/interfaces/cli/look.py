@@ -300,12 +300,14 @@ class Working:
         self.steps = 0
         self.now: tuple[str, str] | None = None  # the step being done, and where
         self.stopping = False
+        self.typing = ""  # what the person is typing to Sentinel while it works
 
     @contextmanager
     def on(self, console: Console, hint: str = "") -> Iterator[None]:
         with self._lock:
             self._console, self._hint = console, hint
             self._began, self.steps, self.now, self.stopping = time.monotonic(), 0, None, False
+            self.typing = ""
         self.show()
         try:
             yield
@@ -359,6 +361,10 @@ class Working:
         if now is not None:
             yield step_line(console, Text(moving, style=GOOD), now[0] + " ...", now[1])
         yield Text()
+        if self.typing:
+            yield Text.assemble(
+                ("you > ", f"bold {YOU}"), self.typing[-(width(console) - 8) :], "_"
+            )
         left = [f"{moving} {'Working' if steps else 'Thinking'}"]
         if steps:
             left.append(f"step {steps}")

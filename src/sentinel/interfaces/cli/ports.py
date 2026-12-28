@@ -7,7 +7,6 @@ from urllib.parse import urlparse
 
 from rich.console import Console
 from rich.markup import escape
-from rich.prompt import Prompt
 from rich.text import Text
 
 from sentinel.interfaces.cli.look import (
@@ -24,6 +23,7 @@ from sentinel.interfaces.cli.look import (
 )  # fmt: skip
 from sentinel.interfaces.cli.writer import AnswerWriter
 from sentinel.ports import ApprovalDecision, ApprovalRequest, ProgressEvent
+from sentinel.services.steer import yes_or_no
 
 # Set while a question is on screen, so the Esc watcher (app.py) leaves the keys alone.
 ASKING = threading.Event()
@@ -31,21 +31,7 @@ ASKING = threading.Event()
 DETAILS = threading.Event()
 
 
-# Words people type in the box instead of its number. Anything else is asked again.
-_WORDS = {
-    **dict.fromkeys(("yes", "yeah", "yep", "ok", "okay", "sure", "go", "go ahead"), "y"),
-    **dict.fromkeys(("no", "nope", "cancel", "stop"), "n"),
-    **dict.fromkeys(("always", "yes always", "yes, always"), "a"),
-}
-
-
-class _Answer(Prompt):
-    prompt_suffix = " "
-    illegal_choice_message = f"[{BAD}]Please answer yes or no[/] (or type its number)."
-
-    def process_response(self, value: str) -> str:
-        said = value.strip().lower().rstrip(".!")
-        return super().process_response(_WORDS.get(said, said))
+_ALWAYS = ("3", "a", "always", "yes always", "yes, always")
 
 
 class ConsoleApprovalPort:
@@ -67,9 +53,9 @@ class ConsoleApprovalPort:
             with WORKING.paused():
                 # A question about one piece of work has no "always": it is asked once.
                 answer = self._ask(request, "" if request.permission == "review" else host)
-            if answer in ("3", "a"):
+            if answer == "a":
                 self._always.add(key)
-            allowed = answer in ("1", "3", "y", "a")
+            allowed = answer in ("y", "a")
             return ApprovalDecision.ALLOW if allowed else ApprovalDecision.DENY
 
     def _ask(self, request: ApprovalRequest, host: str) -> str:
@@ -80,6 +66,7 @@ class ConsoleApprovalPort:
             Pick("Yes", "Do it this one time." if host else "Start now."),
             Pick("No", "Nothing happens. Enter alone means No."),
         ]
+        change = 'Or say it your way: "yes, but ..." or what to do differently.'
         if host:
             picks.append(Pick("Always", f"Yes to all like this on {host} until I close Sentinel."))
         asks, facts = approval_parts(request)
@@ -87,20 +74,40 @@ class ConsoleApprovalPort:
         c.print(ask_box(c, asks, facts, [] if self._assume_no else picks))
         if self._assume_no:
             c.print(f"[{BAD}]Not done[/]: nobody is here to say yes.")
-            return "2"
+            return "n"
+        c.print(f"[{QUIET}]{change}[/]")
+        while True:
+            said = self._line()
+            if said is None or not said:
+                return "n"
+            if host and said.lower().rstrip(".!") in _ALWAYS:
+                return "a"
+            answer, added = yes_or_no(said)
+            if answer is None and len(said.split()) < 2:
+                c.print(f"[{BAD}]Please answer yes or no[/], or say what to do differently.")
+                continue
+            request.added = added  # words with a yes go along; without one they are a change
+            return "y" if answer else "n"
+
+    def _line(self) -> str | None:
+        """What the person types to a question. Ctrl+C there is a no, never an error."""
         ASKING.set()
         try:
-            return _Answer.ask(
-                speaker("you"),
-                choices=["1", "2", "y", "n", *(["3", "a"] if host else [])],
-                default="2",
-                show_choices=False,
-                show_default=False,
-                console=c,
-            )
+            return self._console.input(f"{speaker('you')} ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return None
         finally:
             ASKING.clear()
-            c.print()
+            self._console.print()
+
+    def ask(self, question: str) -> str | None:
+        """Sentinel's own question in the middle of its work (ADR-061)."""
+        if self._assume_no:
+            return None
+        with self._lock, WORKING.paused():
+            self._console.print(f"\n{speaker('sentinel')} {escape(question)}")
+            self._console.print(f"[{QUIET}]I wait for your answer. Enter alone: I decide.[/]")
+            return self._line() or None
 
 
 _ENV_WORDS = {"production": "live", "staging": "test", "local": "local"}
@@ -111,7 +118,9 @@ def approval_parts(request: ApprovalRequest) -> tuple[str, list[tuple[str, str]]
     to decide on: what it does, how much, where (page address and locator, ADR-026)."""
     action = request.plain or request.action.replace("_", " ")
     action = action[:1].lower() + action[1:]
-    env = next((w for k, w in _ENV_WORDS.items() if k in request.reason), "")
+    env = request.site
+    if not env and request.permission != "review":  # one step: its reason names the site
+        env = next((w for k, w in _ENV_WORDS.items() if k in request.reason), "")
     site = f" on your {env} site" if env else ""
     effect = request.effect.removeprefix("it ")
     # What the target says is already there in plain words when the request has a detail.
@@ -223,6 +232,10 @@ class ConsoleProgressSink:
                 if DETAILS.is_set():
                     ev = ", ".join(str(e) for e in event.data.get("evidence", []))  # type: ignore[union-attr]
                     self._detail(f"{event.message[:200]}{'  ' + ev if ev else ''}")
+            case "task.steered":
+                c.print(f"[{GOOD}]Got it[/], from the next step on: {escape(event.message)}")
+            case "task.says":
+                c.print(f"{speaker('sentinel')} {escape(event.message)}")
             case "provider.fallback":
                 pass  # switching models is quiet (ADR-021); the answer line names the model
             case "chat.thinking":

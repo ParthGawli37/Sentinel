@@ -21,7 +21,7 @@ from sentinel.tools.contract import ToolContext, ToolOutput, ToolSpec
 from sentinel.tools.registry import ToolRegistry
 from sentinel.tools.wording import effect, outcome, plain_call
 
-MAX_OBSERVATION = 4000
+MAX_OBSERVATION = 8000
 
 log = logging.getLogger(__name__)
 

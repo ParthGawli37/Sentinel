@@ -25,6 +25,7 @@ class Settings(BaseModel):
     tiers: dict[str, int] = Field(default_factory=dict[str, int])
     # What the person said should hold "from now on", in every chat (ADR-044).
     agreements: list[str] = Field(default_factory=list[str])
+    last_project: str = ""  # opened again at the next start, with its chat (ADR-061)
     # Per project: the next step offered when it was last opened, so the next one differs.
     offered: dict[str, str] = Field(default_factory=dict[str, str])
 

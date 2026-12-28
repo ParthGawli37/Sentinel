@@ -35,6 +35,13 @@ _ROUTES: list[tuple[re.Pattern[str], str]] = [
         _one(r"(?:help|what\s+can\s+you\s+do\??|how\s+do\s+i\s+use\s+(?:you|this|sentinel)\??)"),
         "/help",
     ),
+    (
+        _one(
+            r"(?:(?:start|open|begin)\s+)?(?:a\s+)?(?:new|fresh)\s+(?:chat|conversation)|"
+            r"(?:clear|end)\s+(?:the|this)\s+(?:chat|conversation)"
+        ),
+        "/new",
+    ),
     (_one(r"(?:bye|goodbye|exit|quit|close\s+sentinel|i'?m\s+done)"), "/exit"),
     (
         _one(
