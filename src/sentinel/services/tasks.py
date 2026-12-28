@@ -143,6 +143,7 @@ class TaskService:
         the person something in the middle, when one is there. ``talk``: what was said in
         the chat lately, so the run knows it too (ADR-061)."""
         project = self._projects.open(project_name)
+        talk = talk or (cancel.talk if cancel else "")
         project.role = role.strip()
         project.paced = paced
         if project.role:

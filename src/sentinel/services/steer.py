@@ -101,6 +101,81 @@ def says_stop(text: str) -> bool:
     return bool(_STOP.match(text))
 
 
+_OTHER = re.compile(
+    r"^\W*(?:(?:please|pls|ok(?:ay)?|no)\W+)*(?:stop|leave|forget|drop|cancel|abort)\s+"
+    r"(?:it|this|that|all|the\s+(?:run|test|work|task|autopilot))"
+    r"(?:\s*[,.;:]\s*|\s+(?=(?:and|then|now|instead)\b))"  # not "leave that field empty"
+    r"(?:(?:and|then|now|instead|just|please)\b\W*)*(?P<more>\w.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_NOT_ASKED = re.compile(
+    r"\bnot\s+what\s+i\s+(?:ask|want|said|told|mean)|\bi\s+(?:never|didn'?t|did\s+not)\s+ask"
+    r"|\bwrong\s+(?:task|job|work|thing|module|feature)\b",
+    re.IGNORECASE,
+)
+
+
+def other_work(text: str) -> str:
+    """What to do in place of the running work: "stop this and check Taxes" -> "check
+    Taxes"; "that is not what I asked" and a new list of changes to check -> the message
+    itself. "" when it only corrects the work ("use the QA society instead")."""
+    if change_list(text) is not None:
+        return text.strip()
+    if m := _OTHER.match(text):
+        return m.group("more").strip()
+    return text.strip() if _NOT_ASKED.search(text) else ""
+
+
+# -- what to leave alone -------------------------------------------------------------------
+_ASIDE = re.compile(
+    r"\b(?:pay\s+(?:very\s+)?(?:little|less|no)\w*(?:\s+attention)?|ignore|"
+    r"(?:little|less|low|no)\s+(?:attention|priority|importance|focus)|not\s+important|"
+    r"(?:don'?t|do\s+not)\s+(?:worry|care|focus|bother|check|test)|leave\s+out|"
+    r"skip|set\s+aside|not\s+now)\b",
+    re.IGNORECASE,
+)
+_PLAIN = re.compile(
+    r"^(?:about|after|again|also|attention|because|before|being|below|bug|bugs|cause|check|"
+    r"could|developer|error|errors|every|from|have|issue|issues|little|live|main|only|page|"
+    r"pages|problem|review|shows|site|sites|staging|test|tests|that|their|them|then|there|"
+    r"they|this|those|what|when|where|which|while|will|with|without|without|would|your|"
+    r"ignore|skip|less|priority|important|focus|worry|care|bother|leave|now|not|the|and|for|"
+    r"are|was|has|ask)$"
+)
+
+
+def _stems(text: str) -> set[str]:
+    words = re.findall(r"[a-z]{3,}", text.lower())
+    return {w[:6] for w in words if not _PLAIN.match(w)}
+
+
+def set_aside(said: Sequence[str]) -> Callable[[str], bool]:
+    """Whether the person asked to leave a bug or test alone ("the onboarding errors are
+    only on staging, pay little attention to that"). ``said``: their messages, oldest
+    first; the newest one about a subject counts."""
+    talks: list[tuple[set[str], bool]] = []
+    for text in said:
+        if m := _ASIDE.search(text):
+            start = max(text.rfind(c, 0, m.start()) for c in ".!?\n") + 1
+            end = re.search(r"[,.;!?\n]|$", text[m.end() :])
+            talks.append((_stems(text[start : m.end() + (end.start() if end else 0)]), True))
+        else:
+            talks.append((_stems(text), False))
+    aside_topics = [t for t, aside in talks if aside]
+
+    def aside(item: str) -> bool:
+        if not aside_topics:
+            return False
+        words = _stems(item)
+        for topic, out in reversed(talks):
+            hit = topic and len(topic & words) >= min(2, len(topic))
+            if hit and (out or len(topic) > 1):
+                return out
+        return False
+
+    return aside
+
+
 # -- the points of a change list -----------------------------------------------------------
 _POINT = re.compile(r"^\s*(?:\d{1,2}[.)]|[-*\u2022])\s+(?P<what>\S.*)$")
 _CHECK = re.compile(r"\b(?:check|test|verify|validate|look\s+into|try|ready|review)\b", re.I)

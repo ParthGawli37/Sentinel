@@ -292,6 +292,13 @@ class CaseStore:
         )
         return [ChatMessage.model_validate(r) for r in reversed(rows)]
 
+    def said(self, limit: int = 200) -> list[ChatMessage]:
+        """The person's newest messages about this project, in any chat."""
+        rows = self._db.query(
+            "SELECT * FROM chat_messages WHERE role = 'user' ORDER BY seq DESC LIMIT ?", (limit,)
+        )
+        return [ChatMessage.model_validate(r) for r in reversed(rows)]
+
     def last_session(self) -> str:
         rows = self._db.query("SELECT session FROM chat_messages ORDER BY seq DESC LIMIT 1")
         return str(rows[0]["session"]) if rows else ""
