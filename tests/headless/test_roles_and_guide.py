@@ -13,6 +13,7 @@ from sentinel.policy import EnvClass, Permission
 from sentinel.ports import ApprovalDecision, ApprovalRequest, ProgressSink, RecordingProgressSink
 from sentinel.reporting.findings import FindingStore
 from sentinel.services import ChatService, FindingsService, QAService, ReportService, TaskService
+from sentinel.services.auto import AutoService
 from sentinel.services.chat import LoginAsk, mask_inline_login, parse_inline_login
 from sentinel.services.guide import GuideService
 from sentinel.services.investigate import InvestigateService
@@ -86,6 +87,7 @@ def _build(home: Path, llm: LLMClient, keys: MemoryKeyStore, seen: list[str]) ->
         logins=logins,
         investigate=InvestigateService(home, tasks, qa, guide=guide.build),
         guide=guide,
+        auto=AutoService(home, tasks, qa, wait_seconds=0),
     )
 
 
@@ -135,10 +137,6 @@ def test_role_logins_check_as_each_role_access_table_and_guide(tmp_path: Path) -
     assert line.startswith("Saved logins: Admin: boss@shop.test (password saved, hidden)")
     assert "pass-1" not in line
     session = chat.start("shop")
-    warned = chat.turn(
-        session, "it is tenant-pass-1", approvals=_Yes(), sink=RecordingProgressSink()
-    )
-    assert "don't type passwords" in warned.text
     assert SessionCookies(keys, "shop", ["shop.test"], "Tenant")._name == "cookies:shop:tenant"  # type: ignore[attr-defined]
 
     # The check runs once as each role, each with its own login and session.
@@ -279,24 +277,12 @@ def test_logins_in_plain_words_and_loose_role_names(tmp_path: Path) -> None:
     assert chat.same_login("shop", "same login for Admin as nobody") is None
 
 
-def test_options_change_from_turn_to_turn(tmp_path: Path) -> None:
+def test_the_start_screen_offers_one_best_step(tmp_path: Path) -> None:
     _shop(tmp_path)
-    keys = MemoryKeyStore()
-    answers = [
-        '{"type": "answer", "text": "Hi.", "options": [{"label": "Show findings", '
-        '"command": "/findings", "recommended": true}, {"label": "Status", "command": "/status"}]}'
-    ] * 3
-    chat = _build(tmp_path, FakeLLM(answers), keys, [])  # type: ignore[arg-type]
+    chat = _build(tmp_path, FakeLLM([]), MemoryKeyStore(), [])
     chat.save_login("shop", "t@shop.test", "pw-1234", "Tenant")
-    session = chat.start("shop")
-    first = chat.welcome(session)
-    commands = [o.command for o in first.options]
-    assert commands[0] == "/investigate Tenant" and sum(o.recommended for o in first.options) == 1
-    a = chat.turn(session, "hello", approvals=_Yes(), sink=RecordingProgressSink())
-    b = chat.turn(session, "hello again", approvals=_Yes(), sink=RecordingProgressSink())
-    assert a.options[0].command == b.options[0].command == "/findings"  # the best one stays
-    assert [o.command for o in a.options] != [o.command for o in b.options]
-    assert "/status" not in [o.command for o in b.options]  # shown just before
+    first = chat.welcome(chat.start("shop"))
+    assert first.next_command == "/investigate Tenant" and first.options == []
 
 
 def test_check_as_one_role_in_words(tmp_path: Path) -> None:
@@ -338,7 +324,7 @@ def test_a_login_written_in_one_line_never_reaches_the_model(tmp_path: Path) -> 
     session = chat.start("shop")
     line = "use this society manager /login uid - demo@gmail.com pwd-12345678"
     reply = chat.turn(session, line, approvals=_Yes(), sink=RecordingProgressSink())
-    assert "Saved the login for Society Manager: demo@gmail.com, password ********" in reply.text
+    assert reply.text == "Saved the Society Manager login for demo@gmail.com."
     saved = LoginStore(keys).get("shop", "Society Manager")
     assert saved is not None and saved.username == "demo@gmail.com"
     assert saved.password == "12345678"  # noqa: S105
@@ -356,7 +342,7 @@ def test_a_login_written_in_one_line_never_reaches_the_model(tmp_path: Path) -> 
         session, "resident owner user name - 9988776655, password - Abc@1234",
         approvals=_Yes(), sink=RecordingProgressSink(),
     )  # fmt: skip
-    assert "Saved the login for Resident Owner: 9988776655" in new.text
+    assert new.text == "Saved the Resident Owner login for 9988776655."
     for words in (
         "is the password saved?",
         "test login with wrong password abc123",

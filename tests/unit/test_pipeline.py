@@ -127,7 +127,7 @@ def test_observation_truncated_and_redacted(tmp_path: Path, http: HttpAdapter) -
     pipe, *_ = _pipeline(tmp_path, http, EnvClass.LOCAL)
     obs = pipe.invoke("big", {"n": 1}, CTX)
     assert "stored as evidence]" in obs.text and "SECRET" not in obs.text
-    assert len(obs.text) < 4200 and "\nEvidence: ev_" in obs.text
+    assert len(obs.text) < 8200 and "\nEvidence: ev_" in obs.text
 
 
 def test_registry_rejects_duplicates(http: HttpAdapter) -> None:

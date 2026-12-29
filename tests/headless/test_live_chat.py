@@ -27,6 +27,7 @@ def test_only_the_answer_text_is_shown_while_it_is_written() -> None:
     live = AnswerStream(shown.append)
     for piece in _pieces(REPLY):
         live.feed(piece)
+    live.finish()
     assert "".join(shown) == live.text == 'The cart "works".\nMostly \u2713'
     quiet: list[str] = []
     task = AnswerStream(quiet.append)
@@ -34,6 +35,7 @@ def test_only_the_answer_text_is_shown_while_it_is_written() -> None:
         task.feed(piece)
     fenced = AnswerStream(quiet.append)
     fenced.feed('```json\n{"type": "answer", "text": "Hi')
+    fenced.finish()
     assert quiet == ["Hi"] and fenced.text == "Hi"
 
 
@@ -100,6 +102,20 @@ def test_the_chat_role_uses_its_own_fast_model_else_the_planners(tmp_path: Path)
     providers.set_routes("chat", ["nim:fast"])
     assert providers.router("chat").labels[0] == "nim:fast"
     assert "nim:fast" in providers.router("actor").labels  # also a backup, like any model
+
+
+def test_the_chat_talks_more_freely_than_the_agent_works(tmp_path: Path) -> None:
+    from sentinel.llm.client import OpenAICompatClient
+
+    providers = ProviderService(tmp_path, {"NVIDIA_API_KEY": "k"})
+    providers.set_routes("planner", ["nim:big"])
+
+    def heat(role: str) -> float:
+        client = providers.router(role)._chain[0][1]  # type: ignore[attr-defined]
+        assert isinstance(client, OpenAICompatClient)
+        return client.temperature
+
+    assert heat("chat") > heat("planner") == 0.2
 
 
 def test_the_terminal_does_not_print_an_answer_twice() -> None:

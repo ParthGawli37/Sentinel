@@ -31,6 +31,7 @@ from sentinel.services import (
 )
 from sentinel.services.auto import AutoService
 from sentinel.services.chat import ChatReply, parse_intent
+from sentinel.services.typed_login import HIDDEN
 from sentinel.tools import ScreenTracker, Toolkit, common_tools, finish_tool, http_get_tool
 from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.profiles import Project, ProjectStore
@@ -245,15 +246,16 @@ def test_slash_commands(shop: Path) -> None:
         approvals=HeadlessApprovalPort(),
         sink=RecordingProgressSink(),
     )
-    assert "failed" in ran.text and ran.options[0].command == "/findings"
+    assert "failed" in ran.text and ran.options == []  # said in a sentence, no menu
     assert "[done]" in say("/status")
-    fid = say("/findings").split()[1]
-    assert "verified" in say(f"/recheck {fid}")
+    fid = "BUG-01"
+    assert fid in say("/findings")
+    assert "real" in say(f"/recheck {fid}")
     assert "rejected" in say(f"/reject {fid}")
-    assert "verified" in say(f"/verify {fid}")
+    assert "confirmed" in say(f"/verify {fid}")
     assert say("/report").startswith("Report: ")
     assert say("/summary").startswith("Summary: ")
-    assert "actor: nim:m" in say("/models")
+    assert "Doing steps: nim:m" in say("/models")
     assert "Scenario: General" in say("/qa cart")
     assert "TC-01" in say("/cases")
     assert "Approved: TC-01" in say("/approve all")
@@ -360,8 +362,7 @@ def test_paste_url_pick_site_type_first_look_and_options(tmp_path: Path) -> None
     ready = say(site.options[0].command)
     assert ready.project == "shop" and session.project == "shop"
     assert "A shop with a cart page." in ready.text and "A small shop." in ready.text
-    assert [o.command for o in ready.options][:2] == ["/qa cart", "/run Open every page"]
-    assert ready.options[0].recommended and not ready.options[1].recommended
+    assert ready.options == [] and ready.next_command == "/qa cart"  # one question, no list
     look = chat._tasks.list("shop")[0]  # type: ignore[attr-defined]
     assert look.instruction.startswith("First look at") and "(read-only)" in look.instruction
 
@@ -377,7 +378,7 @@ def test_paste_url_pick_site_type_first_look_and_options(tmp_path: Path) -> None
     assert "shop: https://shop.test" in say("/projects").text
     assert say("/open nope").kind == "error"
     opened = say("/open example")
-    assert opened.project == "example" and opened.options[0].command == "/login"
+    assert opened.project == "example" and opened.next_command == "/login"
 
 
 def test_demo_schedule_and_case_options(tmp_path: Path) -> None:
@@ -414,7 +415,7 @@ def test_demo_schedule_and_case_options(tmp_path: Path) -> None:
 
     demo = say("/demo")
     assert session.project == "demo-site" and "Demo site running at http://127.0.0.1" in demo.text
-    assert demo.options[0].recommended  # the fallback options when the model gives none
+    assert demo.next_command.startswith("/run Open every page")  # when the model gives none
     assert chat.start_demo() == chat.start_demo()  # started once
     chat.stop_demo()
     chat.stop_demo()
@@ -424,22 +425,18 @@ def test_demo_schedule_and_case_options(tmp_path: Path) -> None:
     assert "Usage: /schedule" in say("/schedule soon").text
 
     drafted = say("/qa home page")
-    assert [o.command for o in drafted.options] == [
-        "/runall",
-        "/export excel",
-        "/export word",
-        "/cases",
-    ]
+    assert drafted.options == [] and drafted.next_command == "/runall"
+    assert 'say "save them as Excel"' in drafted.text
     assert "Scenario: Home" in drafted.text
     assert say("/export excel").text.endswith("cases.xlsx")
     word = say("/export word")
-    assert word.text.endswith("test-cases.docx") and word.options[1].command == "/export excel"
+    assert "test-cases.docx" in word.text and word.options == []
     assert "Export as excel or word" in say("/export pdf").text
     assert "1. Open the home page" in say("/cases").text
     ran = say("/runall")
-    assert "1 of 1 passed" in ran.text and ran.options[0].command == "/cases"
+    assert "1 of 1 passed" in ran.text and ran.options == []  # no choice to make
     approved = say("/approve all")
-    assert approved.options[0].command == "/runcases"
+    assert approved.next_command == "/runcases"
 
 
 def test_parse_intent_options() -> None:
@@ -486,26 +483,27 @@ def test_site_type_in_words_logins_and_the_password_guard(tmp_path: Path) -> Non
     sink = RecordingProgressSink()
     say = lambda text: chat.turn(session, text, approvals=_Yes(), sink=sink)  # noqa: E731
 
-    assert "Paste the site URL first" in say("my password is hunter-two").text
+    assert "First paste the URL" in say("my password is hunter-two").text
     assert say("https://app.example.test/login").kind == "site"
     again = say("no idea")
     assert again.kind == "site" and again.text.startswith("Which kind of site")
     ready = say("open it on my pc, user name is someone and password is fake-pass-1")
     assert session.project == "example" and session.pending_site == ""
     assert "on the internet, so I set it up as a test" in ready.text
-    assert "don't type passwords in the chat" in ready.text
-    assert ready.options[0].command == "/login"
+    assert ready.text.startswith("Saved the login for someone.")  # used, no lecture (ADR-041)
+    kept = LoginStore(keys).get("example")
+    assert kept is not None and kept.password == "fake-pass-1"  # noqa: S105
     target = chat._projects.get("example").targets[0]  # type: ignore[attr-defined]
     assert target.env is EnvClass.STAGING
-    assert say("the password is fake-pass-2").options[0].command == "/login"
+    assert say("the password is fake-pass-2").text == "Saved the login for someone."
     history = chat._with(  # type: ignore[attr-defined]
         "example", lambda p: CaseStore(p.db).messages(session.id, 50)
     )
     assert not any("fake-pass" in m.text for m in history)
-    assert "(message with a password, not saved)" in [m.text for m in history]
+    assert f"the password is {HIDDEN}" in [m.text for m in history]
     assert "save a login" in say("/login").text
 
-    assert "Saved test login: none" in chat.context("example")
+    assert "Saved test login: yes" in chat.context("example")
     with pytest.raises(ConfigError):
         chat.save_login("example", " ", "x")
     with pytest.raises(ConfigError):
@@ -624,7 +622,7 @@ def test_explore_reads_the_menu_first_then_follows_it_in_order(
     history = next(t for t in prompts if "item 3 of 5" in t)
     assert "Orders > History" in history and "open Orders first" in history
     assert "[x] 1. Cart" in history  # the map, with ticks, is in every prompt
-    assert done.options[0].command.startswith("/qa positive and negative")
+    assert done.next_command.startswith("/qa positive and negative")
     saved = (shop / "projects" / "shop" / "reports" / "workflows.md").read_text(encoding="utf-8")
     assert "## Navigation map (" in saved and "## Order history" in saved
     full = say("/workflows").text
@@ -753,7 +751,8 @@ def test_asking_for_an_excel_or_word_file_exports_the_cases(shop: Path) -> None:
     assert excel.kind == "command" and "2 test scenarios (TS) and 3 test cases (TC)" in excel.text
     wb = load_workbook(excel.text.split(": ", 1)[1])
     names = ["Cover", "Summary", "Modules", "Test Scenarios", "Test Cases", "Defects"]
-    assert wb.sheetnames == names
+    assert wb.sheetnames[:6] == names
+    assert wb.sheetnames[6:] == ["Modules and Pages", "shop"]  # one sheet per module
     scenarios, cases = wb["Test Scenarios"], wb["Test Cases"]
     assert [scenarios.cell(row=r, column=1).value for r in (5, 6, 7)] == ["TS-01", "TS-02", None]
     assert scenarios["F5"].value == "TC-01, TC-02"
@@ -792,27 +791,26 @@ def test_auto_learns_designs_runs_and_saves_with_one_yes(shop: Path) -> None:
     assert reply.ran and "Autonomous QA" in reply.text and "done" in reply.text
     assert "- Cart: 0 passed, 1 failed" in reply.text
     assert "shop-test-cases.docx" in reply.text
-    assert [o.command for o in reply.options] == ["/findings"]
+    assert reply.options == [] and reply.next_command == "/findings"
     again = chat.turn(session, "/auto resume", approvals=yes, sink=RecordingProgressSink())
     assert again.kind == "error" and "No stopped autopilot run" in again.text
     usage = chat.turn(session, "/auto --every 5", approvals=yes, sink=RecordingProgressSink())
     assert usage.kind == "error" and "Usage: /auto" in usage.text
 
 
-def test_every_skill_on_the_start_screen_is_a_real_command() -> None:
+def test_every_setting_is_a_real_command() -> None:
     import inspect
 
     from sentinel.interfaces.cli import app as cli
     from sentinel.services import chat as chat_module
-    from sentinel.services.chat import HELP, SKILLS
+    from sentinel.services.chat import HELP, SETTINGS
 
     handled = inspect.getsource(chat_module) + inspect.getsource(cli)
-    for _, rows in SKILLS:
-        for command, _what in rows:
-            name = command.split()[0]
-            assert f"  {name}" in HELP, name  # documented in /help too
-            word = name[1:]
-            assert any(f in handled for f in (f'case "{word}"', f'"{word}"', f'"{name}"')), name
+    for command, _what in SETTINGS:
+        name = command.split()[0]
+        assert f"  {name}" in HELP, name  # documented in /help too
+        word = name[1:]
+        assert any(f in handled for f in (f'case "{word}"', f'"{word}"', f'"{name}"')), name
 
 
 def test_login_questions_demo_urls_and_requests_kept_across_the_site_question(
@@ -851,24 +849,23 @@ def test_login_questions_demo_urls_and_requests_kept_across_the_site_question(
     # A login with a password while the site question is open: warned, never kept,
     # but the /explore part is kept and offered once the site is set up.
     again = say("login with mobile 9000000000, pwd - fake-pass-7 and /explore ALL")
-    assert again.kind == "site" and "don't type passwords" in again.text
+    assert again.kind == "site" and "fake-pass" not in again.text
     assert session.pending_request == "/explore ALL"
     ready = say("/site staging https://my-app-staging.web.app/login")
     assert session.project == "my-app-staging" and session.pending_request == ""
-    assert ready.options[0].command == "/explore ALL" and ready.options[0].recommended
-    assert 'say "save a login" first' in ready.text
+    assert ready.next_command == "/explore ALL" and "what you asked" in ready.text
+    assert ready.text.startswith("Saved the login for 9000000000.")
 
     # Asking about the login answers it; it never shows the password.
+    assert chat.forget_login("my-app-staging")
     status = say("is password saved")
     assert status.kind == "answer" and "No saved login yet" in status.text
     chat.save_login("my-app-staging", "9000000000", "fake-pass-8")
     status = say("did you save the login?")
     assert "Saved login: 9000000000 (password saved, hidden)" in status.text
     assert "fake-pass-8" not in status.text
-    assert status.options[0].command.startswith("/explore")
+    assert not status.options and not status.next_command  # only what was asked
     assert "Saved login: 9000000000" in chat.welcome(session).text
-    # The saved password typed in a sentence is caught even without the word.
-    assert "don't type passwords" in say("try fake-pass-8 on the form").text
 
 
 def test_browser_can_be_shown_live_or_hidden_and_it_is_remembered(tmp_path: Path) -> None:
@@ -881,7 +878,7 @@ def test_browser_can_be_shown_live_or_hidden_and_it_is_remembered(tmp_path: Path
     )
     assert "Browser: hidden" in say("/browser").text and not chat.home().show_browser
     shown = say("/browser show")
-    assert "shown live" in shown.text and shown.options[0].command == "/browser hide"
+    assert "shown live" in shown.text and not shown.options and not shown.next_command
     assert SettingsStore(tmp_path).load().show_browser and chat.home().show_browser
     assert _chat(tmp_path, FakeLLM([])).show_browser()  # a new start remembers it
     assert "hidden" in say("/browser off").text
@@ -914,17 +911,16 @@ def test_suite_commands_in_chat(shop: Path) -> None:
     assert say("/suite").text.startswith("No suites yet")
     saved = say('/suite save "Smoke"')
     assert "Suite Smoke locked: 2 cases" in saved.text and "1. TC-01 Cart opens" in saved.text
-    assert saved.options[0].command == '/suite run "Smoke"'
+    assert saved.next_command == '/suite run "Smoke"'
     assert "Smoke: 2 cases, 2 modules, not run yet" in say("/suite list").text
     shown = say("/suite Smoke")
     assert "run in this order" in shown.text
-    assert shown.options[1].command == '/suite run "Smoke" Cart'
+    assert shown.options == [] and "Shall I" not in shown.text  # asked just before
     ran = say("/suite run Smoke TC-02")
     assert (
         len(yes.asked) == 1 and "1 case(s) in its saved order (only TC-02)" in yes.asked[0].action
     )
     assert ran.text.startswith("Suite Smoke (TC-02): 1 of 1 passed.")
-    assert '/suite run "Smoke"' in [o.command for o in ran.options]
     assert "last run 1 of 1 passed (TC-02)" in say("/suite").text
     assert say("/suite export Smoke word").text.startswith("Saved: ")
 

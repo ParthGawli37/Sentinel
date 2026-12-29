@@ -321,7 +321,9 @@ def test_drop_an_apk_pick_test_build_and_the_app_opens(tmp_path: Path) -> None:
         [
             "1. read the screen",
             call("android_screen"),
-            call("android_tap", element="a4"),  # refused: the first look is read-only
+            call(
+                "android_tap", element="a4", label="LOG IN", why="sign in"
+            ),  # refused: the first look is read-only
             call("finish", summary="A notes app with a sign-in screen.", passed=True),
             _j(
                 type="answer",
@@ -349,7 +351,7 @@ def test_drop_an_apk_pick_test_build_and_the_app_opens(tmp_path: Path) -> None:
     assert opened.project == "notes" and session.project == "notes"
     assert "Notes is installed and open on 127.0.0.1:5555" in opened.text
     assert "A notes app with a sign-in screen." in opened.text
-    assert opened.options[0].command == "/qa sign in"
+    assert opened.next_command == "/qa sign in"
     assert [r.action for r in yes.asked] == ["turn on ADB in BlueStacks"]
     target = ProjectStore(home).get("notes").targets[0]
     assert (target.url, target.env, target.apk) == (
@@ -395,8 +397,8 @@ def test_apk_kind_in_words_and_without_android(tmp_path: Path) -> None:
     assert got.kind == "error" and "Android is not set up" in got.text
 
 
-def test_drop_an_apk_and_it_investigates_at_once(tmp_path: Path) -> None:
-    """ADR-032: no build question first; install, open, check every screen look-only."""
+def test_drop_an_apk_and_it_opens_then_checks_when_picked(tmp_path: Path) -> None:
+    """ADR-032, ADR-045: install and open; the look-only check is one pick away."""
     home = tmp_path / "home"
     apk = make_apk(tmp_path)
     on = CONF.replace('access="0"', 'access="1"')
@@ -406,8 +408,12 @@ def test_drop_an_apk_and_it_investigates_at_once(tmp_path: Path) -> None:
         [
             "1. read the screen 2. visit each screen",
             call("android_screen"),
-            call("android_type", element="a2", text="me@x.test"),  # typing: refused
-            call("android_tap", element="a4"),  # "LOG IN" with empty boxes changes nothing
+            call(
+                "android_type", element="a2", label="email", why="sign in", text="me@x.test"
+            ),  # typing: refused
+            call(
+                "android_tap", element="a4", label="LOG IN", why="sign in"
+            ),  # "LOG IN" with empty boxes changes nothing
             call("finish", summary="Only the sign-in screen; it needs a login.", passed=True),
         ]
     )
@@ -415,9 +421,11 @@ def test_drop_an_apk_and_it_investigates_at_once(tmp_path: Path) -> None:
     session = chat.start()
     sink = RecordingProgressSink()
     yes = _Answer(ApprovalDecision.ALLOW)
-    got = chat.turn(session, f'"{apk}"', approvals=yes, sink=sink)
-    assert got.kind == "investigate" and session.project == "notes"
-    assert got.text.startswith("New app: Notes. Notes is installed and open on 127.0.0.1:5555")
+    opened = chat.turn(session, f'"{apk}"', approvals=yes, sink=sink)
+    assert not opened.ran and session.project == "notes" and llm.requests == []
+    assert opened.text.startswith("New app: Notes. Notes is installed and open on 127.0.0.1:5555")
+    got = chat.turn(session, opened.next_command, approvals=yes, sink=sink)
+    assert got.kind == "investigate"
     # The fake app crashes after LOG IN is tapped: the investigator catches it.
     assert "It is broken. I checked 1 screen: the app crashed." in got.text
     assert "what kind of build it is" in got.text
@@ -429,5 +437,5 @@ def test_drop_an_apk_and_it_investigates_at_once(tmp_path: Path) -> None:
     ask = chat.turn(session, "/qa sign in", approvals=yes, sink=sink)
     assert ask.kind == "site" and session.pending_site == str(apk.resolve())
     done = chat.turn(session, "a test build", approvals=yes, sink=sink)
-    assert done.options[0].command == "/qa sign in"
+    assert done.next_command == "/qa sign in"
     assert ProjectStore(home).get("notes").targets[0].kind_confirmed

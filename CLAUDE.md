@@ -6,7 +6,7 @@ Universal, locally run, terminal-first AI agent for computer use, QA automation,
 
 - Building the one-week demo slice (`docs/plan-week1.md`, ADR-006). Days 1 and 2 merged; day 3 (browser, findings, reports, demo site), step 4 (Android through ADB), step 5 (scheduled unattended runs) and days 4 and 5 (more browser actions, keyring, project summary) in review. Terminal chat and the QA workflow (`docs/plan-chat-and-qa-workflow.md`) built on branch qa-chat, in review. One-command launcher and guided chat (`docs/plan-one-command-chat.md`) on branch one-command-chat, in review.
 - Stage A consolidation (`docs/plan-stage-a.md`, from `docs/assessment-guardian-architecture.md`) approved 17 Dec 2026: A0 merge the stack, A1 logs and start-up recovery (ADR-025), then A1b-A5.
-- Accepted: ADR-001 to ADR-028, ADR-030, ADR-032 to ADR-040 (029 and 031 are kept for Stage A3 and A5). Decision 8 (TickBoxes staging as a live target) is still open: use the fixture app until Parth confirms.
+- Accepted: ADR-001 to ADR-028, ADR-030, ADR-032 to ADR-050, ADR-052, ADR-053, ADR-055. Proposed: ADR-054, ADR-056, ADR-057, ADR-058, ADR-059, ADR-060, ADR-061, ADR-062, ADR-063 (029 and 031 are kept for Stage A3 and A5; 051 is taken by another open pull request). Decision 8 (TickBoxes staging as a live target) is still open: use the fixture app until Parth confirms.
 - Do not start a new step or phase until Parth explicitly approves it.
 
 ## Source of truth
@@ -22,7 +22,7 @@ Universal, locally run, terminal-first AI agent for computer use, QA automation,
 3. Core packages never import `sentinel.interfaces`, `typer`, `rich` or `click`. Human interaction goes through ports (`ApprovalPort`, `InputPort`, `ProgressSink`).
 4. Every model-initiated action goes through `tools.invoke()`: validate → policy → adapter → evidence + audit. Adapters are never called directly by the orchestrator.
 5. Every finding cites evidence IDs and carries a verification status. Only a human or a deterministic re-check can mark a finding Verified.
-6. Reports are rendered from stored records, never from model prose; narrative numbers must match data.
+6. Reports are rendered from stored records, never from model prose; narrative numbers must match data. Documents written from the talk (test plan, ADR-052) may have model wording, but only sentences that rest on kept notes or records.
 7. AI providers are replaceable: OpenAI-compatible client per provider (NIM/Nemotron default, Groq, OpenRouter, Ollama). No hardcoded model IDs. No LangChain.
 8. Production targets default to read-only. Write/Modify/Delete/Execute need explicit grants. Secrets live in the OS keyring and never appear in logs, prompts, evidence or reports.
 9. Application-specific config lives in project profiles outside the repo. No company URLs, accounts or data in code, tests or fixtures.

@@ -138,7 +138,7 @@ cases written by a tester before they are executed. Point out weak spots (vague 
 results that cannot fail, missing test data, duplicates, missing negative or edge cases)
 and suggest fixes. Keep the tester's intent and order; do not rewrite good cases.
 
-Rule checks already found:
+{method}Rule checks already found:
 {issues}
 
 Test cases (JSON):
@@ -153,14 +153,16 @@ Reply with one JSON object only:
 Only include fields you change in a fix. At most 10 fixes and 10 additions."""
 
 
-def review_prompt(cases: list[TestCase], issues: list[Issue]) -> str:
+def review_prompt(cases: list[TestCase], issues: list[Issue], method: str = "") -> str:
+    """``method``: how good cases are written, from the playbooks (ADR-057)."""
     rows = [
         {"id": c.id, "scenario": c.scenario, "title": c.title, "steps": c.steps,
          "expected": c.expected, "data": c.data, "preconditions": c.preconditions}
         for c in cases
     ]  # fmt: skip
     found = "\n".join(f"- {i.case_id or i.scenario}: {i.note}" for i in issues) or "(none)"
-    return REVIEW_PROMPT.format(issues=found, cases=json.dumps(rows, indent=1)[:12000])
+    how = f"Judge them by this:\n{method}\n\n" if method else ""
+    return REVIEW_PROMPT.format(method=how, issues=found, cases=json.dumps(rows, indent=1)[:12000])
 
 
 _JSON = re.compile(r"\{.*\}", re.DOTALL)

@@ -34,6 +34,7 @@ from sentinel.reporting.guide import AccessRow, PageSeen
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.services.qa import QAService
 from sentinel.services.tasks import TaskService
+from sentinel.tools.android import UNNAMED_TAP
 from sentinel.workspace.profiles import Project, ProjectStore
 
 MAX_PAGES = 40
@@ -53,12 +54,15 @@ You are checking it on your own, look-only. Nobody gave you a test; find out.
    - mechanism defects: links that lead nowhere or to the wrong page, tabs, sort,
      filters, paging and dialogs that do nothing or throw an error. Try them: clicking
      them changes no data. Open a dialog, then close it with Cancel or Close.
+   Click by name only, for one of these checks, and say in `why` what should happen.
+   Never click something without a name, or just to see what it does.
 4. If a login form appears and `browser_login` is offered, log in and check the pages
    behind it too. If it is not offered, stop at the login page and say so.{role}
 5. Learn the site as you go, to guide people later: on each module's main page call
    `save_workflow` with what it is (module), why it is there (purpose: what users do
    there), how it is used (steps, fields, buttons), whom it is for (roles: {whom}) and
-   the rules you saw (required fields, limits, messages).
+   the rules you saw (required fields, limits, messages). In `usage` write one line per
+   role: when they come here, what for, and how.
 6. Record every defect you saw with `record_finding` (steps, expected, actual, the
    evidence of the step that showed it). Only what you saw, never a guess.
 Never type into forms, submit, save, send, delete, pay or log out: those are refused.
@@ -68,9 +72,10 @@ nothing is wrong)."""
 APP_PROMPT = """Investigate whether the Android app {app} works. It is installed and open.
 You are checking it on your own, look-only. Nobody gave you a test; find out.
 1. Read the screen with `android_screen`. Did the app start? Did it crash or freeze?
-2. Visit every tab, menu item and main screen once, up to {pages} screens: tap it,
-   read it, press back. On each screen look for crashes and logcat errors, error text,
-   blank or broken screens, cut-off text, and buttons, tabs or menus that do nothing.
+2. Visit every tab, menu item and main screen once, up to {pages} screens: tap it by
+   its name, read it, press back. Tap only what opens a screen or shows more; never tap
+   something just to see what happens. On each screen look for crashes and logcat errors,
+   error text, blank or broken screens, cut-off text, and buttons, tabs or menus that do nothing.
 3. If a login screen appears, stop there and say so (no typing).
 4. Record every defect you saw with `record_finding` (steps, expected, actual, the
    evidence of the step that showed it). Only what you saw, never a guess.
@@ -82,8 +87,10 @@ ROLE_LINE = """
    You are checking it as the role "{role}": `browser_login` uses that role's saved
    login (if the form has a role list, give its ID as role_element). If this role can
    open a page it should not reach (for example admin pages for a non-admin role),
-   record it as a finding. If you see a roles and permissions page, compare it with
-   what this role can see and record every difference."""
+   record it as a finding. If you see a roles and permissions page, pick each
+   role in its list in turn (this changes nothing until Save, which you never press), write
+   what each may do in `usage`, then compare it with what this role can see and record
+   every difference."""
 
 # Actions that only move around or show something; typing, uploads and dragging are
 # never safe here. Clicks are checked once more on the element's words below.
@@ -115,6 +122,10 @@ class LookOnlyApprovals:
             return ApprovalDecision.DENY
         if request.action == "browser_login":
             return ApprovalDecision.ALLOW
+        if request.plain == UNNAMED_TAP or re.fullmatch(
+            r"Tap a\d+|Click an element|Click (\w+ )*\"e\d+\"", request.plain
+        ):
+            return ApprovalDecision.DENY  # nobody can tell what it would do
         label = request.plain.partition(" ")[2]  # 'Click button "Save"' -> button "Save"
         return ApprovalDecision.DENY if _CHANGES.search(label) else ApprovalDecision.ALLOW
 

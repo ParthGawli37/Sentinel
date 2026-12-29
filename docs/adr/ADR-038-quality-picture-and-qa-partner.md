@@ -23,7 +23,7 @@ James Spader plays.
 - The chat uses the picture everywhere. Opening a project shows "Since last time" in at
   most 3 lines. The picks show their reason in brackets. The model gets the picture
   in its prompt. Something broken or not re-checked always stays in the options,
-  whatever the model offered. The reply to what the person typed always comes first.
+  whatever the model offered (changed by ADR-041: only on the start screen). The reply to what the person typed always comes first.
 - Persona: a senior QA partner and mentor. It says plainly when a test idea is weak and
   why. It names the QA idea behind a better test in one line, and sometimes asks a
   question back. A challenge is advice only: typed steps are still done as typed

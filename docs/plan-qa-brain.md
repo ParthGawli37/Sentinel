@@ -103,6 +103,13 @@ not built now.
 
 ## Slice B5: live chat (feels like talking to a person)
 
+A readable bug list and "verify them" (ADR-044), from the third chat log.
+
+Web research on its own (ADR-042), asked for on 22 Dec after the second test.
+
+After Parth's first text-chat test: relaxed logins, spoken answers, and picks
+only when there is a choice to make (ADR-041).
+
 Built so far (ADR-040): items 1, 2 and 4 (and 3 in the persona). Items 5 and 6 are next.
 
 What it needs, in order of effect:
