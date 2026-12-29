@@ -87,6 +87,7 @@ _ABOUT = {
     "/login": "You type the user name and a hidden password once.",
     "/browser show": "You watch me work in a browser window.",
     "/browser hide": "I work in the background.",
+    "/automation run": "Your own test code does it, with no AI model.",
     "/auto": "I learn, write cases, run them, check again and save, with no more questions.",
     "/auto resume": "I go on with what is left and skip what is done.",
     "/schedule": "The same run by itself, as long as Sentinel is watching.",

@@ -278,6 +278,55 @@ _OPEN = re.compile(
 )
 
 
+# The person's own test framework (ADR-051): said with one of these words, so "run the
+# smoke suite" stays Sentinel's own suite.
+_OWN = r"(?:automation|automated|selenium|testng|framework)"
+_CONNECT = re.compile(
+    rf"^\s*(?:please\s+)?(?:(?:connect|use|add|link)\s+(?:to\s+)?|here\s+is\s+)?"
+    rf"(?:my\s+|the\s+|our\s+)?(?:\w+\s+)?{_OWN}(?:\s+(?:test\s+)?(?:framework|project|folder|tests?))?"
+    r"(?:\s+(?:is|at|in|from|here|folder)|\s*:)*\s+"
+    r"(?P<path>\"[^\"]+\"|'[^']+'|(?:[A-Za-z]:[\\/]|~?/|\\\\).+?)\s*$",
+    re.IGNORECASE,
+)
+_RUN_OWN = re.compile(
+    r"^\s*(?:please\s+|can\s+you\s+|now\s+)?(?:re-?run|run|start|execute)\s+(?P<what>.+)$", re.I
+)
+_OWN_FILLER = re.compile(
+    rf"\b(?:my|the|our|all|of|in|from|with|again|please|only|just|tests?|suites?|cases|{_OWN[3:-1]})\b",
+    re.IGNORECASE,
+)
+_OWN_RESULTS = _one(
+    rf"(?:how\s+did\s+(?:the\s+|my\s+)?(?:last\s+)?{_OWN}(?:\s+(?:tests?|run|suite))?\s+go|"
+    rf"(?:show|what\s+(?:are|were))(?:\s+me)?\s+(?:the\s+|my\s+)?(?:last\s+)?{_OWN}(?:\s+(?:tests?|run))?"
+    r"\s+results?)\??"
+)
+_OWN_SUITES = _one(
+    rf"(?:what|which|show|list)(?:\s+me)?\s+(?:the\s+|my\s+)?(?:{_OWN}\s+)?(?:suites|tests)"
+    rf"(?:\s+(?:does|are\s+in|in|of))?(?:\s+(?:the|my)\s+{_OWN}(?:\s+(?:have|has))?)?\??"
+)
+
+
+def _own_framework(text: str) -> str:
+    """The /automation command a sentence about the person's own framework means, or ""."""
+    if m := _CONNECT.match(text):
+        return f"/automation connect {m.group('path')}"
+    if not re.search(rf"\b{_OWN}\b", text, re.IGNORECASE):
+        return ""
+    if _OWN_RESULTS.match(text):
+        return "/automation results"
+    if _OWN_SUITES.match(text):
+        return "/automation"
+    m = _RUN_OWN.match(text)
+    if not m or len(text.split()) > 14 or re.search(r"[,;\n]|\b(?:then|and)\b", text):
+        return ""
+    what, _, role = re.sub(r"\s+as\s+", "\n", m.group("what"), flags=re.I).partition("\n")
+    suite = "-".join(_OWN_FILLER.sub(" ", what).strip(" .!?").split())
+    who = _OWN_FILLER.sub(" ", role).strip(" .!?") if role else ""
+    if not suite:
+        return "/automation"  # which one? shows the suites
+    return f"/automation run {suite}" + (f" as {' '.join(who.split())}" if who else "")
+
+
 # "write the test plan", also with the facts in the same breath ("... for Bills, Meera approves").
 _PLAN = re.compile(
     r"^\W*(?:(?:ok(?:ay)?|now|then|please|pls|can\s+you|could\s+you|i\s+(?:want|need)(?:\s+you)?(?:\s+to)?|"
@@ -435,7 +484,11 @@ def plain_command(text: str, projects: Iterable[str] = ()) -> str:
     """The /command a short request in words means, or "" when it means none.
     ``projects``: the saved project names, for "open saucedemo"."""
     text = text.strip()
-    if not text or text.startswith("/") or len(text) > 120:
+    if text.startswith("/"):
+        return ""
+    if len(text) <= 400 and (own := _own_framework(text)):
+        return own
+    if not text or len(text) > 120:
         return ""
     for pattern, command in _ROUTES:
         if m := pattern.match(text):

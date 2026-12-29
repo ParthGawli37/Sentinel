@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Literal
@@ -20,11 +21,13 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from sentinel.adapters.android.apk import ApkInfo, read_apk
+from sentinel.adapters.frameworks.maven_testng import Framework
 from sentinel.analysis.case_review import CaseReview
 from sentinel.core.errors import ConfigError, NotFoundError, ProviderError, SentinelError
 from sentinel.core.ids import new_id
 from sentinel.core.plain import clean_text, speakable
 from sentinel.history.auto import JobStatus
+from sentinel.history.automation import TestStatus
 from sentinel.history.cases import CaseStatus, CaseStore, ChatMessage, Priority, TestCase
 from sentinel.history.discussion import DiscussionStore, Topic
 from sentinel.history.ideas import Idea, IdeaKind, IdeaStore
@@ -50,6 +53,7 @@ from sentinel.reporting.recommendations import SOURCES
 from sentinel.runtime.cancellation import CancellationToken, StoppedError, wait_for
 from sentinel.runtime.demo_server import DemoServer
 from sentinel.services.auto import AutoService, split_features, summary
+from sentinel.services.automation import AutomationResult, AutomationService, outcome_line
 from sentinel.services.brain import QualityPicture, Rank, picture
 from sentinel.services.demo import DemoService
 from sentinel.services.devices import DeviceService
@@ -256,11 +260,14 @@ from "Noted so far", use its number: "NOTE 3: schedule | release on Monday". To 
   /login Tenant; "show me the site guide" -> /guide; "explore the menu again"
   -> /explore remap; "start exploring over" -> /explore restart; "run TC-02" ->
   /runcases TC-02; "test login and cart on autopilot" -> /auto login, cart (only when
-  they say autopilot, hands-off or on its own; never for steps to do now).
+  they say autopilot, hands-off or on its own; never for steps to do now); "run my
+  selenium regression as Admin" -> /automation run regression as Admin; "how did the
+  automation go" -> /automation results. /automation is the person's own test framework.
   Allowed: /suite, /import, /runfile, /runcases, /runall, /browser, /explore, /workflows,
   /auto, /export, /findings, /cases, /status, /report, /summary, /approve, /guide,
   /login, /open, /projects, /demo, /verify, /reject, /recheck, /suggest, /models, /same,
-  /severity, /fix, /testplan, /notes, /recommend, /ideas. When they
+  /severity, /fix, /testplan, /notes, /recommend, /ideas,
+  /automation. When they
   ask what to add or improve in the app (new features, better ones), never make ideas up
   yourself: use /recommend followed by their words. "show the recommendations" -> /ideas;
   "write the recommendations document" -> /ideas write. "write the test plan for
@@ -495,7 +502,7 @@ SAID_COMMANDS = {
     "workflows", "auto", "export", "findings", "cases", "status", "report", "summary",
     "approve", "guide", "login", "do", "show", "steps", "guideme", "open", "projects",
     "demo", "verify", "reject", "recheck", "suggest", "models", "same", "severity", "fix", "keys",
-    "testplan", "notes", "recommend", "ideas",
+    "testplan", "notes", "recommend", "ideas", "automation",
 }  # fmt: skip
 SAID_NEEDS_YES = {"runcases", "runall", "explore", "same"}
 
@@ -737,6 +744,8 @@ HELP_WORDS = """Just tell me in your own words. For example:
   Test        "write test cases for Bills", "run all the cases", "run TC-02 and TC-05",
               "use my file C:\\QA\\cases.xlsx", "lock these cases as Release 1.4",
               "test Bills and Complaints on autopilot"
+  Automation  "connect my framework at C:\\path\\to\\framework", "run my automation smoke
+              tests as Society Manager": your own test code, so no tokens are used
   Plan        "test the Bills module properly", "how would you test this?": I propose a
               plan. Say what to change, then "go". "show the plan", "continue the plan"
   Code, team  "explain this error: ...", "write a selenium test for the login", "review this
@@ -790,6 +799,9 @@ Commands:
   /suite run NAME [MODULES|IDS]  run a suite in order: all, some modules or some cases
   /suite [show NAME]  list suites, or one suite's run order
   /suite export NAME excel|word  the suite with its results as a QA document
+  /automation connect FOLDER  use your own test framework (Java, Maven, TestNG)
+  /automation run SUITE [as ROLE]  run one of its suites: no model, no tokens
+  /automation [results]  its suites, or how the last run went
   /run TEXT           run a task now
   /qa AREA            plan scenarios and write test cases for an area
   /explore [AREA]     read the menu, then explore it in order (resumes; remap, restart)
@@ -1510,9 +1522,11 @@ class ChatService:
         investigate: InvestigateService | None = None,
         guide: GuideService | None = None,
         research: ResearchService | None = None,
+        automation: AutomationService | None = None,
         documents: DocumentService | None = None,
         recommend: RecommendService | None = None,
     ) -> None:
+        self._automation = automation
         self._recommend = recommend
         self._documents = documents
         self._guide = guide
@@ -1589,6 +1603,8 @@ class ChatService:
             else:
                 cannot.append('No test login saved: pages behind the login are out of reach '
                               '(say "save a login")')  # fmt: skip
+            if self._automation is not None and (folder := self._automation.connected(project)):
+                can.append(f"Your own automation framework: {folder} (runs without a model)")
         else:
             cannot.append("No project open: paste a site URL or name one")
         live = "shown live" if self.show_browser() else "hidden, in the background"
@@ -2384,6 +2400,7 @@ class ChatService:
             jobs = [j for j in JOBS if j in _ANYWHERE]
             return TypeAhead([*projects, *jobs], [], starters=[p for p in picks if p] or projects)
         roles = self.roles(session.project)
+        automation = self._automation.suite_names(session.project) if self._automation else []
 
         def build(p: Project) -> TypeAhead:
             store, cases = KnowledgeStore(p.db), CaseStore(p.db)
@@ -2405,6 +2422,7 @@ class ChatService:
                 *(f"how do I use {x}?" for x in pages),
                 *(f"run {c.id}" for c in tests),
                 *(f"run the {s} suite" for s in suites),
+                *(f"run my automation {s} tests" for s in automation),
                 "check whether the site works",
                 *JOBS,
                 *(f"save a login for {r}" for r in roles),
@@ -4730,6 +4748,45 @@ class ChatService:
         ]  # fmt: skip
         return self._next(session, sink, out)
 
+    def _automation_command(
+        self,
+        session: ChatSession,
+        arg: str,
+        approvals: ApprovalPort,
+        sink: ProgressSink,
+        grants: list[Permission],
+        cancel: CancellationToken | None,
+    ) -> ChatReply:
+        """/automation [connect FOLDER|run SUITE [as ROLE]|results] (ADR-051)."""
+        if self._automation is None:
+            raise ConfigError("Automation frameworks are not available here.")
+        project, service = session.project, self._automation
+        verb, _, rest = arg.strip().partition(" ")
+        verb, rest = verb.lower(), rest.strip()
+        if verb == "connect":
+            fw = service.connect(project, rest)
+            return ChatReply(kind="command", text="Connected. " + _framework_text(fw),
+                             options=_suite_options(fw), choose=True)  # fmt: skip
+        if verb == "results":
+            return _automation_reply(service.latest(project), ran=False)
+        fw = service.framework(project)
+        if verb != "run" or not rest:
+            return ChatReply(kind="command", text=_framework_text(fw),
+                             options=_suite_options(fw), choose=True)  # fmt: skip
+        suite, _, who = re.sub(r"\s+as\s+(?:the\s+|an?\s+)?", "\n", rest, flags=re.I).partition(
+            "\n"
+        )
+        role = ""
+        if who:
+            role = self.match_role(project, who)
+            if not role:
+                return self._no_login(session, who.strip(" .\"'"), "")
+        done = service.run(
+            project, suite.strip(" \"'"), role=role, approvals=approvals, sink=sink,
+            grants=grants, cancel=cancel,
+        )  # fmt: skip
+        return _automation_reply(done, ran=True)
+
     def _import_choices(self, project: str) -> ChatReply:
         files = self._qa.case_files(project)
         inbox = self._qa.inbox(project)
@@ -5004,7 +5061,9 @@ class ChatService:
                 self.welcome(session).options,
             )
         project = session.project
-        runs = name in _RUN_COMMANDS or (name in ("suite", "suites") and arg.startswith("run"))
+        runs = name in _RUN_COMMANDS or (
+            name in ("suite", "suites", "automation") and arg.startswith("run")
+        )
         if runs and not self._kind_known(project):
             return self._kind_question(session, text)
         match name:
@@ -5219,6 +5278,8 @@ class ChatService:
                 return done("\n".join(head) + "\n\n".join(f.markdown() for f in flows))
             case "recheck":
                 return self._recheck(session, need("BUG_ID|all"), approvals, sink, grants, cancel)
+            case "automation":
+                return self._automation_command(session, arg, approvals, sink, grants, cancel)
             case "auto":
                 return self._run_auto(session, need("FEATURES"), approvals, sink, grants, cancel)
             case _:
@@ -5541,6 +5602,61 @@ def _run_choices(file: str = "") -> list[ChatOption]:
         ChatOption(label="Run as written", command=f"/runfile asis{tail}"),
         ChatOption(label="Show the steps first", command="/cases steps"),
     ]  # fmt: skip
+
+
+def _framework_text(fw: Framework) -> str:
+    """What the connected framework offers, in a few lines."""
+    lines = [f"Your framework has {fw.tests} test methods in these suites:"]
+    lines += [
+        f"  {s.name}: {s.title}" + (" (Android, not from here yet)" if s.mobile else "")
+        for s in fw.suites
+    ]
+    sites = list(fw.sites.get(fw.environment, {}).values())
+    if sites:
+        lines.append(f"It tests {sites[0]}.")
+    if fw.accounts:
+        lines.append("It signs in as: " + ", ".join(a.title for a in fw.accounts) + ".")
+    lines.append("Running a suite uses no AI model, so no tokens.")
+    return "\n".join(lines)
+
+
+def _suite_options(fw: Framework) -> list[ChatOption]:
+    web = [s for s in fw.suites if not s.mobile]
+    web.sort(key=lambda s: ("smoke" not in s.name.lower(), s.name))
+    return [
+        ChatOption(label=f"Run {s.name}", command=f"/automation run {s.name}", recommended=not i)
+        for i, s in enumerate(web[:4])
+    ]
+
+
+def _automation_reply(done: AutomationResult, *, ran: bool) -> ChatReply:
+    run = done.run
+    lines = [f"{outcome_line(run)}. 0 tokens."]
+    if run.compared and (run.new_problems or run.fixed):
+        lines.append(f"Since the run before: {len(run.new_problems)} new, {len(run.fixed)} fixed.")
+    bad = run.problems
+    for r in bad[:8]:
+        what = "check failed" if r.status is TestStatus.FAILED else "could not finish"
+        lines.append(f"  {r.case_id or r.name}: {r.title}. {what.capitalize()}: {r.reason[:160]}")
+    if len(bad) > 8:
+        lines.append(f"  ... and {len(bad) - 8} more in the report.")
+    reasons = Counter(r.reason for r in run.results if r.status is TestStatus.SKIPPED)
+    for reason, n in reasons.most_common(2):
+        lines.append(f"  {n} skipped: {reason[:160] or 'no reason given'}")
+    if run.no_login:
+        lines.append(f"No saved login for: {', '.join(run.no_login)}.")
+    if bad:
+        lines.append(
+            "These are not bugs yet. A check that failed may be the site or an outdated test; "
+            "one that could not finish is often a button that was not found."
+        )
+    again = f"/automation run {run.suite}"
+    if len(run.roles) == 1:
+        again += f" as {run.roles[0]}"
+    return ChatReply(
+        kind="command", text="\n".join(lines), report=done.report, task_id=run.task_id, ran=ran,
+        options=[ChatOption(label=f"Run {run.suite} again", command=again)] if bad else [],
+    )  # fmt: skip
 
 
 def _import_reply(got: ImportSummary, review: CaseReview) -> ChatReply:

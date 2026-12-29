@@ -265,6 +265,8 @@ class ConsoleProgressSink:
                 self._detail(event.message.replace("\n", "\n  "))
             case "qa.suite":
                 self._heading("Suite", event.message)
+            case "automation.step":
+                self._heading("Automation", event.message)
             case "qa.case":
                 self._heading("Test case", event.message)
             case "qa.recheck":

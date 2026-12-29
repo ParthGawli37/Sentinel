@@ -199,6 +199,12 @@ CREATE TABLE IF NOT EXISTS suite_runs (
     scope TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS automation_runs (
+    task_id TEXT PRIMARY KEY,
+    suite TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS auto_jobs (
     id TEXT PRIMARY KEY,
     status TEXT NOT NULL,

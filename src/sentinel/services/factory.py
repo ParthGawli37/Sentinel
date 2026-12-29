@@ -14,12 +14,14 @@ from sentinel.adapters.android.bluestacks import BlueStacks, find_bluestacks
 from sentinel.adapters.android.emulator import AndroidEmulator
 from sentinel.adapters.api.http import HttpAdapter
 from sentinel.adapters.browser.playwright_adapter import BrowserSession, print_pdf
+from sentinel.adapters.frameworks.maven_testng import MavenRunner
 from sentinel.core.errors import SentinelError
 from sentinel.core.paths import sentinel_home
 from sentinel.llm.client import LLMClient
 from sentinel.ports.contracts import ProgressEvent, ProgressSink
 from sentinel.reporting.findings import FindingStore
 from sentinel.services.auto import AutoService
+from sentinel.services.automation import AutomationService
 from sentinel.services.chat import ChatService
 from sentinel.services.demo import DemoService
 from sentinel.services.devices import DeviceService, connect_bluestacks
@@ -72,6 +74,7 @@ class Services:
     resume: ResumeService
     guide: GuideService
     settings: SettingsService
+    automation: AutomationService
 
 
 def build_services(
@@ -239,6 +242,12 @@ def build_services(
             *(v for got in saved if got is not None for v in (got.username, got.password)),
         ]
 
+    automation = AutomationService(
+        home,
+        logins=logins,
+        runner=MavenRunner(env),
+        secrets=lambda name: [*providers.secrets(), *logins.passwords(name, _roles(home, name))],
+    )
     research = ResearchService(home, search=providers.web_search, private=private)
     documents = DocumentService(home, llm=planner, reader=quick, qa=qa, research=research)
     recommend = RecommendService(home, llm=planner, guide=guide, research=research)
@@ -261,6 +270,7 @@ def build_services(
         devices=devices,
         investigate=investigate,
         guide=guide,
+        automation=automation,
     )
 
     def all_secrets() -> list[str]:
@@ -288,6 +298,7 @@ def build_services(
         resume=ResumeService(home),
         guide=guide,
         settings=SettingsService(home, providers, chat, all_secrets, logs),
+        automation=automation,
     )
 
 

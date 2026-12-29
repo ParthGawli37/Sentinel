@@ -8,6 +8,7 @@ from pathlib import Path
 from jinja2 import Environment, PackageLoader, select_autoescape
 
 from sentinel.evidence.store import EvidenceItem
+from sentinel.history.automation import AutomationRun
 from sentinel.reporting.model import (
     OUTCOME_COLORS,
     SEVERITY_COLORS,
@@ -63,4 +64,15 @@ def render_qa(report: QaReport, out_dir: Path, read_blob: ReadBlob) -> Path:
             (ev_dir / evidence_filename(row.shot)).write_bytes(read_blob(row.shot))
     index = out_dir / "index.html"
     index.write_text(_env().get_template("qa_report.html.j2").render(q=report), encoding="utf-8")
+    return index
+
+
+def render_automation(run: AutomationRun, project: str, line: str, out_dir: Path) -> Path:
+    """One run of the person's own framework (ADR-051)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    index = out_dir / "index.html"
+    page = (
+        _env().get_template("automation_report.html.j2").render(r=run, project=project, line=line)
+    )
+    index.write_text(page, encoding="utf-8")
     return index

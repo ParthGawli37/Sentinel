@@ -1,5 +1,6 @@
 """Application services: the only API an interface may call (ADR-001)."""
 
+from sentinel.services.automation import AutomationResult, AutomationService
 from sentinel.services.chat import ChatReply, ChatService, ChatSession
 from sentinel.services.demo import DemoService
 from sentinel.services.devices import DeviceService
@@ -18,6 +19,8 @@ from sentinel.services.schedules import ScheduledRun, ScheduleService
 from sentinel.services.tasks import TaskDetail, TaskResult, TaskService
 
 __all__ = [
+    "AutomationResult",
+    "AutomationService",
     "ChatReply",
     "ChatService",
     "ChatSession",

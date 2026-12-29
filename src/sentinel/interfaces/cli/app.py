@@ -60,6 +60,7 @@ from sentinel.services import (
     build_services,
 )
 from sentinel.services.auto import summary as auto_summary
+from sentinel.services.automation import AutomationResult
 from sentinel.services.chat import (
     ChatOption,
     ChatReply,
@@ -103,6 +104,10 @@ app.add_typer(schedule_app, name="schedule")
 app.add_typer(qa_app, name="qa")
 app.add_typer(cases_app, name="cases")
 app.add_typer(suite_app, name="suite")
+automation_app = typer.Typer(
+    help="Your own test framework (Java, Maven, TestNG): run it, no model."
+)
+app.add_typer(automation_app, name="automation")
 look.wake_colours()
 # No emoji: model names like "nim:a:b" are not emoji codes.
 console = Console(emoji=False, highlight=False, theme=look.THEME)
@@ -1108,6 +1113,77 @@ def suite_export(
     except SentinelError as exc:
         raise _fail(exc) from exc
     console.print(f"Saved: {path}")
+
+
+@automation_app.command("connect")
+def automation_connect(
+    folder: Annotated[str, typer.Argument(help="The folder that holds pom.xml.")],
+    project: ProjectOpt,
+) -> None:
+    """Remember where your framework is. Nothing in it is changed."""
+    try:
+        fw = _services().automation.connect(project, folder)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    console.print(f"Connected {escape_markup(fw.root)}: {len(fw.suites)} suites.")
+
+
+@automation_app.command("suites")
+def automation_suites(project: ProjectOpt) -> None:
+    """The suites of your framework."""
+    try:
+        fw = _services().automation.framework(project)
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+    table = look.table("Suite", "Title", "What it is")
+    for s in fw.suites:
+        table.add_row(
+            s.name, escape_markup(s.title), "Android" if s.mobile else escape_markup(s.about)
+        )
+    console.print(table)
+
+
+@automation_app.command("run")
+def automation_run(
+    suite: Annotated[str, typer.Argument(help="Suite name, e.g. smoke.")],
+    project: ProjectOpt,
+    role: Annotated[str, typer.Option("--as", help="Only this saved role login.")] = "",
+    allow: AllowOpt = None,
+    no_input: Annotated[bool, typer.Option(help="Deny every approval prompt.")] = False,
+) -> None:
+    """Run one suite with the saved logins. Exit code 1 when a test failed."""
+    services = _services()
+    done = _background(
+        lambda cancel: services.automation.run(
+            project,
+            suite,
+            role=role,
+            approvals=ConsoleApprovalPort(console, assume_no=no_input),
+            sink=ConsoleProgressSink(console),
+            grants=allow or [],
+            cancel=cancel,
+        )
+    )
+    _print_automation(done)
+    if done.run.problems:
+        raise typer.Exit(code=1)
+
+
+@automation_app.command("results")
+def automation_results(project: ProjectOpt, suite: str = "") -> None:
+    """How the last run went."""
+    try:
+        _print_automation(_services().automation.latest(project, suite))
+    except SentinelError as exc:
+        raise _fail(exc) from exc
+
+
+def _print_automation(done: AutomationResult) -> None:
+    console.print(f"[bold]{escape_markup(done.line)}[/] 0 tokens.")
+    for r in done.run.problems:
+        said = escape_markup(f"{r.title}: {r.reason}")
+        console.print(f"  [red]{escape_markup(r.case_id or r.name)}[/] {said}")
+    console.print(f"Report: [link=file:///{done.report}]{done.report}[/link]")
 
 
 def _print_suite(suite: Suite) -> None:
