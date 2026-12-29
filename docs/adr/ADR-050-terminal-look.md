@@ -49,3 +49,14 @@ and results came as lists of text.
 - Models, keys and the browser are no longer on the start screen; they are in `/settings`, and
   a missing key or model is still asked for at the start.
 - `/cases` shows a table; "show the steps" (`/cases steps`) shows every step.
+
+## Update, 29 Dec 2026
+
+- Parth: "remove the green robot face at the start". The start screen shows only the SENTINEL
+  lettering. The face stays in `docs/brand/` for other uses.
+- Steps that Sentinel has just read back ("Shall I go on with what you asked? ...") and that got
+  a yes are not asked about a second time in the OK box (ADR-036: one yes).
+- What kind of site it is (test, live, on this PC) is set only by an answer to that question, never
+  by the words "test", "QA" or "on my" inside another request.
+- The report of a job without bugs, but with steps that had a problem, says so in amber. It no
+  longer says "No issues found" in green.
