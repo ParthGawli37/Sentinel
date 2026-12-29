@@ -129,7 +129,7 @@ def test_sentinel_workbook_round_trip_and_chat(shop: Path) -> None:
                                   steps=["a", "b"], expected="ok", scenario=scenario)  # fmt: skip
     project.close()
     exported = Path(qa.export_cases("shop", "excel"))
-    got = read_cases(exported)
+    got = read_cases(exported)  # the results by module are not read as more cases
     assert [(c.scenario, c.title) for c in got.cases] == store_cases
     assert got.cases[0].steps == ["a", "b"]
 
@@ -142,7 +142,7 @@ def test_sentinel_workbook_round_trip_and_chat(shop: Path) -> None:
     assert reply.text.startswith("Read 3 test cases in 2 scenarios")
     assert "Senior QA review before running" in reply.text  # read first, never run blindly
     assert "only positive cases" in reply.text and not reply.ran
-    assert reply.options[0].command == "/runfile asis"
+    assert reply.next_command == "/runfile asis"
 
 
 def test_results_go_into_copies_of_csv_and_word_files(tmp_path: Path) -> None:
@@ -290,7 +290,7 @@ def test_import_without_a_path_offers_files_and_runfile_asks_how(
     )
     offer = say("/import")
     assert "drag the file into this window" in offer.text and "inbox" in offer.text
-    assert [o.label for o in offer.options] == ["pack.xlsx (Downloads)"]
+    assert [o.label for o in offer.options] == ["pack.xlsx"]
     assert (shop / "projects" / "shop" / "inbox").is_dir()
     reviewed = say(offer.options[0].command)
     assert reviewed.text.startswith("Read 2 test cases")

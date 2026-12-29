@@ -67,6 +67,7 @@ def test_connect_run_and_read_in_plain_words(tmp_path: Path) -> None:
     reply = w.say(f"connect my selenium framework at {w.root}")
     assert "6 test methods" in reply.text and "no tokens" in reply.text
     assert reply.options[0].command == "/automation run smoke"
+    assert "no AI model" in reply.options[0].about
     assert not w.asked.requests and w.maven.seen() is None  # looking needs no yes
 
     reply = w.say("run my automation smoke tests as shop manager")

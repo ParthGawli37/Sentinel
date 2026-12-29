@@ -19,8 +19,12 @@ def test_projects_service(tmp_path: Path) -> None:
     assert [x.name for x in s.projects.list()] == ["shop"]
 
 
-def test_provider_status_routes_and_secrets(tmp_path: Path) -> None:
+def test_provider_status_routes_and_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     s = build_services(tmp_path, {"NVIDIA_API_KEY": "nvapi-abcdefghijk"})
+    offers_nothing: list[str] = []  # no live call to look for models (ADR-054)
+    monkeypatch.setattr(s.providers, "list_models", lambda _name: offers_nothing)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     status = {p.name: p.configured for p in s.providers.status()}
     assert status == {"nim": True, "groq": False, "openrouter": False, "ollama": True}
     assert s.providers.secrets() == ["nvapi-abcdefghijk"]

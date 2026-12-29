@@ -9,7 +9,7 @@ never decides what is shown first here.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from enum import IntEnum
 
@@ -105,8 +105,10 @@ def picture(
     *,
     has_login: bool = True,
     now: datetime | None = None,
+    aside: Callable[[str], bool] = lambda _title: False,
 ) -> QualityPicture:
-    """The quality picture of one project, from its records."""
+    """The quality picture of one project, from its records. ``aside``: titles the person
+    asked to leave alone; they are counted, never suggested."""
     now = now or datetime.now(UTC)
     tasks = HistoryStore(project.db, project.log_dir).list(200)
     findings = [f for f in FindingStore(project.db).bugs() if f.status is Verification.UNVERIFIED]
@@ -162,27 +164,30 @@ def picture(
         )
     title = {c.id: c.title for c in cases}
     last = {c: rs[-1] for c, rs in by_case.items()}
-    for case_id in failing[:2]:
+    for case_id in [c for c in failing if not aside(title.get(c, ""))][:2]:
         run = last[case_id]
         out.append(
             Suggestion(
                 rank=Rank.BROKEN,
-                label=f"Run {case_id} again ({_short(title.get(case_id, ''), 40)})",
-                why=f"it {run.status.value} {_ago(run.created_at, now)}: {_short(run.actual, 60)}",
+                label=f"Run {case_id} again",
+                why=f"{_short(title.get(case_id, ''), 40)}. It {run.status.value} "
+                f"{_ago(run.created_at, now)}, {_short(run.actual, 60)}",
                 command=f"/runcases {case_id}",
             )
         )
     serious = (Severity.CRITICAL, Severity.HIGH)
-    for f in sorted(findings, key=lambda f: (f.severity not in serious, f.created_at)):
+    wanted = [f for f in findings if not aside(f.title)]
+    for f in sorted(wanted, key=lambda f: (f.severity not in serious, f.created_at)):
         out.append(
             Suggestion(
                 rank=Rank.BROKEN if f.severity in serious else Rank.NOT_RECHECKED,
-                label=f"Check {f.code} again: {_short(f.title, 50)}",
-                why=f"{f.severity.value} bug found {_ago(f.created_at, now)}, not re-checked yet",
+                label=f"Check {f.code} again",
+                why=f"{_short(f.title, 60)}. {f.severity.value.capitalize()} bug, "
+                "not checked again yet",
                 command=f"/recheck {f.code}",
             )
         )
-    for case_id in flaky[:1]:
+    for case_id in [c for c in flaky if not aside(title.get(c, ""))][:1]:
         out.append(
             Suggestion(
                 rank=Rank.FLAKY,
@@ -204,8 +209,9 @@ def picture(
         out.append(
             Suggestion(
                 rank=Rank.NEVER_TESTED,
-                label=f"Run the {len(never_run)} approved case(s) never run",
-                why=f"{', '.join(never_run[:3])} approved but never run",
+                label="Run the new cases",
+                why=f"Approved but never run: {', '.join(never_run[:3])}"
+                + (f" and {len(never_run) - 3} more" if len(never_run) > 3 else ""),
                 command="/runcases " + " ".join(never_run[:10]),
             )
         )
@@ -213,8 +219,8 @@ def picture(
         out.append(
             Suggestion(
                 rank=Rank.NEVER_TESTED,
-                label=f"Approve and run the {pic.drafts} draft case(s)",
-                why="written but not run yet",
+                label="Run the draft cases",
+                why=f"{pic.drafts} written but not run yet; a run approves them",
                 command="/runall",
             )
         )
@@ -231,8 +237,8 @@ def picture(
         out.append(
             Suggestion(
                 rank=Rank.NEVER_TESTED,
-                label="Learn the next part of the menu",
-                why=f"{menu_left} menu item(s) not explored yet",
+                label="Learn more of the menu",
+                why=f"{menu_left} not explored yet",
                 command="/explore",
             )
         )

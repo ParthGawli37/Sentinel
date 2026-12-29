@@ -56,8 +56,12 @@ def render_summary(summary: ProjectSummary, out_dir: Path) -> Path:
     return index
 
 
-def render_qa(report: QaReport, out_dir: Path) -> Path:
-    out_dir.mkdir(parents=True, exist_ok=True)
+def render_qa(report: QaReport, out_dir: Path, read_blob: ReadBlob) -> Path:
+    ev_dir = out_dir / "evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    for row in report.rows:
+        if row.shot is not None:
+            (ev_dir / evidence_filename(row.shot)).write_bytes(read_blob(row.shot))
     index = out_dir / "index.html"
     index.write_text(_env().get_template("qa_report.html.j2").render(q=report), encoding="utf-8")
     return index

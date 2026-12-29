@@ -13,6 +13,7 @@ from sentinel.policy import EnvClass, Permission
 from sentinel.ports import ApprovalDecision, ApprovalRequest, ProgressSink, RecordingProgressSink
 from sentinel.reporting.findings import FindingStore
 from sentinel.services import ChatService, FindingsService, QAService, ReportService, TaskService
+from sentinel.services.auto import AutoService
 from sentinel.services.chat import LoginAsk, mask_inline_login, parse_inline_login
 from sentinel.services.guide import GuideService
 from sentinel.services.investigate import InvestigateService
@@ -86,6 +87,7 @@ def _build(home: Path, llm: LLMClient, keys: MemoryKeyStore, seen: list[str]) ->
         logins=logins,
         investigate=InvestigateService(home, tasks, qa, guide=guide.build),
         guide=guide,
+        auto=AutoService(home, tasks, qa, wait_seconds=0),
     )
 
 
@@ -280,8 +282,7 @@ def test_the_start_screen_offers_one_best_step(tmp_path: Path) -> None:
     chat = _build(tmp_path, FakeLLM([]), MemoryKeyStore(), [])
     chat.save_login("shop", "t@shop.test", "pw-1234", "Tenant")
     first = chat.welcome(chat.start("shop"))
-    assert first.options[0].command == "/investigate Tenant"
-    assert sum(o.recommended for o in first.options) == 1
+    assert first.next_command == "/investigate Tenant" and first.options == []
 
 
 def test_check_as_one_role_in_words(tmp_path: Path) -> None:

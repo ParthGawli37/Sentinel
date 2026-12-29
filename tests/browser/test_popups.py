@@ -6,11 +6,15 @@ from __future__ import annotations
 
 import functools
 import threading
+import time
 from collections.abc import Iterator
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import Locator
 
 from sentinel.adapters.browser import BrowserSession, Element
 from sentinel.adapters.browser.playwright_adapter import ClickBlockedError
@@ -245,3 +249,53 @@ def test_target_blank_link_opens_and_is_followed(session: BrowserSession, widget
     s = session.goto(widgets_url)
     s = session.click(_by(s.elements, "Open other page").id)
     assert s.title == "Other" and "new browser window" in s.action
+
+
+class _Slow(SimpleHTTPRequestHandler):
+    """A page with one link to a file the server takes a moment to send."""
+
+    def do_GET(self) -> None:
+        late = self.path == "/slow.txt"
+        if late:
+            time.sleep(1.0)
+        body = b"late" if late else b'<title>Files</title><a href="slow.txt" download>Slow file</a>'
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain" if late else "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+def test_a_slow_download_is_waited_for(session: BrowserSession) -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Slow)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        s = session.goto(f"http://127.0.0.1:{server.server_port}/")
+        s = session.click(_by(s.elements, "Slow file").id)
+        assert s.downloads and "'slow.txt' (4 bytes)" in s.downloads[0]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_window_gone_before_its_click_is_confirmed_is_no_error(
+    session: BrowserSession, page_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = session.goto(page_url)
+    s = session.click(_by(s.elements, "Open approval window").id)
+    real = Locator.click
+
+    def closes(self: Locator, **kw: Any) -> None:
+        real(self, **kw)
+        self.page.close()
+        raise PlaywrightError(
+            "Locator.click: Target page, context or browser has been closed\n"
+            "Call log:\n  - performing click action"
+        )
+
+    monkeypatch.setattr(Locator, "click", closes)
+    s = session.click(_by(s.elements, "Approve request").id)
+    assert s.title == "Console" and "closed" in s.action

@@ -122,6 +122,10 @@ def test_saved_login_is_typed_without_the_model_seeing_it(
     assert "Login: typed the saved user" in text and "/account.html" in text
     steps = services.tasks.detail("demo-site", result.task_id).steps
     assert next(s for s in steps if s.tool == "browser_login").ok  # signed in = ok
+    again = services.tasks.replay(  # a re-check signs in the same way first (ADR-061)
+        "demo-site", result.task_id, approvals=HeadlessApprovalPort(), sink=sink
+    )
+    assert again.completed and "Replayed 3" in again.summary, again.summary
     assert password not in text
     assert not any(password in (m.content or "") for r in llm.requests for m in r)
     assert result.report

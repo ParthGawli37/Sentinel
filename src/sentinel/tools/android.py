@@ -16,6 +16,7 @@ from sentinel.policy.engine import Permission
 from sentinel.policy.risk import assess
 from sentinel.tools.common import ScreenTracker
 from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
+from sentinel.tools.intent import UNNAMED, Aimed, names
 from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.locators import LocatorStore, best, clean, find, heal_note, used_line
 from sentinel.workspace.profiles import Target
@@ -28,11 +29,11 @@ class AppArgs(BaseModel):
     )
 
 
-class TapArgs(BaseModel):
+class TapArgs(Aimed):
     element: str = Field(description="Element ID from the latest screen, e.g. a3.")
 
 
-class TypeArgs(BaseModel):
+class TypeArgs(Aimed):
     element: str = Field(description="Element ID of a text field, e.g. a2.")
     text: str = Field(description="Text to type. Use only test data.")
 
@@ -43,6 +44,9 @@ class KeyArgs(BaseModel):
 
 class SwipeArgs(BaseModel):
     direction: str = Field(description="up (scroll down the page) or down.")
+
+
+UNNAMED_TAP = "Tap an unnamed control"
 
 
 class NoArgs(BaseModel):
@@ -61,9 +65,11 @@ def android_tools(
     *,
     settle: Callable[[], None] = lambda: time.sleep(0.8),
     locators: LocatorStore | None = None,
+    refresh: Callable[[str], str] = lambda _apk: "",
 ) -> list[ToolSpec]:
     apps = [t for t in targets if t.url.startswith("android://")]
     state = {"package": ""}
+    adb.app = package_of(apps[0]) if len(apps) == 1 else ""
 
     def app(name: str) -> Target:
         for t in apps:
@@ -127,11 +133,17 @@ def android_tools(
         return ToolOutput(observation=f"Installed {Path(t.apk).name}: {result[-200:]}")
 
     def launch(a: AppArgs, ctx: ToolContext) -> ToolOutput:
-        pkg = package_of(app(a.app))
+        t = app(a.app)
+        pkg = package_of(t)
+        adb.device()  # starts Sentinel's own phone when that is the one in use (ADR-048)
+        note = refresh(t.apk or "")
         adb.clear_logs()
         adb.launch(pkg)
         state["package"] = pkg
-        return after(ctx, f"launched {pkg}")
+        out = after(ctx, f"launched {pkg}")
+        if note:
+            out.observation = f"{note}\n{out.observation}"
+        return out
 
     def read(_a: NoArgs, ctx: ToolContext) -> ToolOutput:
         return screen_output(adb.screen(), ctx, "screen")
@@ -142,8 +154,8 @@ def android_tools(
             el = adb.element(a.element)
         except AdbError:
             return f"Tap {a.element}", ""
-        label = el.text or el.desc or el.resource_id.rsplit("/", 1)[-1]
-        return f'Tap "{label}"', state.get("package", "")
+        where = " | ".join(t for t in (state["package"], a.why and f"Why: {a.why}") if t)
+        return (f'Tap "{_label(el)}"' if _label(el) else UNNAMED_TAP), where
 
     def risky(a: TapArgs) -> tuple[Permission, str] | None:
         """A tap that deletes, pays or sends needs more than Execute (ADR-024)."""
@@ -196,7 +208,8 @@ def android_tools(
         ),
         ToolSpec(
             "android_tap",
-            "Tap an element by its ID from the latest screen.",
+            "Tap one element the task needs, by its ID and name from the latest screen, with "
+            "the reason. One tap at a time: the IDs change after each.",
             TapArgs,
             Permission.EXECUTE,
             here,
@@ -230,6 +243,20 @@ def android_tools(
         ),
     ]
     return [_with_locators(spec, adb, locators) for spec in specs]
+
+
+def _label(e: UiElement) -> str:
+    return e.text or e.desc or e.resource_id.rsplit("/", 1)[-1]
+
+
+def _check_aim(adb: AdbClient, a: Aimed, element: str) -> None:
+    """The ID must still be the element that was meant: IDs change with every screen."""
+    label = _label(adb.element(element))
+    if not names(a.label, label):
+        raise AdbError(
+            f"Not touched: {element} is now '{label or UNNAMED}', not '{a.label}'. Read the "
+            "screen again and pick the element the task needs."
+        )
 
 
 AtMap = dict[str, dict[str, str]]
@@ -284,6 +311,8 @@ def _with_locators(spec: ToolSpec, adb: AdbClient, store: LocatorStore | None) -
                 notes.append(note)
                 if store is not None:
                     store.healed(page, _name(elements[hit[0]]), note)
+        elif getattr(a, "at", None) is None:
+            _check_aim(adb, a, str(a.element))
         used: AtMap = {}
         try:
             el = adb.element(str(a.element))

@@ -2,7 +2,7 @@
 
 Status: Accepted (23 Dec 2026). Parth: "can we have sentinel build a automation framework as well so
 repeated tests don't need token usage", then chose "Grow my Selenium framework". This is step 1 of
-`docs/plan-automation-framework.md`. (048 to 050 are left to the open pull requests beside this one.)
+`docs/plan-automation-framework.md`.
 
 ## Decision
 
