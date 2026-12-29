@@ -59,11 +59,14 @@ class AutoJob(BaseModel):
     id: str
     features: list[str]
     every_minutes: int = 0
+    said: str = ""  # the job in the person's own words
     status: JobStatus = JobStatus.RUNNING
     reason: str = ""
     stages: list[AutoStage]
     rounds: list[AutoRound] = Field(default_factory=list[AutoRound])
     last: dict[str, str] = Field(default_factory=dict[str, str])  # case ID -> last status
+    pid: int = 0  # the Sentinel process driving it, to tell a crash from another window
+    left: bool = False  # the person chose "leave it" at start-up: do not offer it again
     created_at: str
     updated_at: str
 
@@ -83,12 +86,13 @@ class AutoJobStore:
     def __init__(self, db: Database) -> None:
         self._db = db
 
-    def create(self, features: list[str], every_minutes: int = 0) -> AutoJob:
+    def create(self, features: list[str], every_minutes: int = 0, said: str = "") -> AutoJob:
         now = _now()
         job = AutoJob(
             id=new_id("auto"),
             features=features,
             every_minutes=every_minutes,
+            said=said,
             stages=[AutoStage(feature=f, stage=s) for f in features for s in STAGES],
             created_at=now,
             updated_at=now,

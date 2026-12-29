@@ -122,6 +122,10 @@ def test_saved_login_is_typed_without_the_model_seeing_it(
     assert "Login: typed the saved user" in text and "/account.html" in text
     steps = services.tasks.detail("demo-site", result.task_id).steps
     assert next(s for s in steps if s.tool == "browser_login").ok  # signed in = ok
+    again = services.tasks.replay(  # a re-check signs in the same way first (ADR-061)
+        "demo-site", result.task_id, approvals=HeadlessApprovalPort(), sink=sink
+    )
+    assert again.completed and "Replayed 3" in again.summary, again.summary
     assert password not in text
     assert not any(password in (m.content or "") for r in llm.requests for m in r)
     assert result.report
@@ -129,3 +133,51 @@ def test_saved_login_is_typed_without_the_model_seeing_it(
         if f.is_file() and f.suffix in (".json", ".html", ".txt", ".log"):
             assert password not in f.read_text(encoding="utf-8", errors="ignore"), f
     assert services.chat.forget_login("demo-site") and not services.chat.has_login("demo-site")
+
+
+def test_role_login_picks_the_role_in_the_login_form(
+    tmp_path: Path, channel: str, site: str
+) -> None:
+    """ADR-033: a role login picks its role in the form's dropdown before signing in."""
+    from sentinel.adapters.browser import BrowserSession
+    from sentinel.workspace.keys import MemoryKeyStore
+
+    probe = BrowserSession(channel=channel)
+    try:
+        page = probe.goto(site + "/login.html")
+    finally:
+        probe.close()
+    email = next(e.id for e in page.elements if e.label == "Email")
+    secret = next(e.id for e in page.elements if e.label == "Password")
+    role = next(e.id for e in page.elements if e.tag == "select")
+    submit = next(e.id for e in page.elements if e.type == "submit")
+    services = build_services(tmp_path, {"SENTINEL_BROWSER": channel}, keys=MemoryKeyStore())
+    services.demo.server(port=0)
+    services.projects.add_target("demo-site", name="demo", url=site, env=_local())
+    llm = FakeLLM(
+        [
+            "1. Log in as the manager",
+            call("browser_open", url=site + "/login.html"),
+            call(
+                "browser_login",
+                username_element=email,
+                password_element=secret,
+                submit_element=submit,
+                role_element=role,
+            ),
+            call("finish", summary="Logged in.", passed=True),
+        ]
+    )
+    services.tasks._llm = lambda _s: llm  # type: ignore[attr-defined]
+    services.tasks._planner = None  # type: ignore[attr-defined]
+    password = "demo123"  # noqa: S105 - the demo site's built-in test account
+    services.chat.save_login("demo-site", "demo@example.com", password, "Manager", "Shop manager")
+    sink = RecordingProgressSink()
+    result = services.tasks.run(
+        "demo-site", "Log in", approvals=HeadlessApprovalPort(), sink=sink, role="Manager"
+    )
+    text = "\n".join(e.message for e in sink.events)
+    assert 'picked the role "Shop manager"' in text
+    assert "account.html?as=Shop%20manager" in text
+    assert services.tasks.list("demo-site")[0].instruction.startswith("[as Manager] ")
+    assert result.steps and password not in text

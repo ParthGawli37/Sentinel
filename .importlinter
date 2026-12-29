@@ -21,6 +21,7 @@ source_modules =
     sentinel.runtime
     sentinel.reporting
     sentinel.storage
+    sentinel.playbooks
 forbidden_modules =
     sentinel.interfaces
     typer
@@ -36,7 +37,7 @@ layers =
     sentinel.orchestrator
     sentinel.tools
     sentinel.llm | sentinel.adapters
-    sentinel.policy : sentinel.evidence : sentinel.reporting : sentinel.analysis : sentinel.history : sentinel.workspace
+    sentinel.policy : sentinel.evidence : sentinel.reporting : sentinel.analysis : sentinel.history : sentinel.workspace : sentinel.playbooks
     sentinel.runtime : sentinel.storage
     sentinel.ports
     sentinel.core

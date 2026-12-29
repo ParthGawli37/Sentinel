@@ -33,10 +33,12 @@ class ToolOutput:
 
 @dataclass
 class Toolkit:
-    """The tools for one task, plus anything to clean up when the task ends."""
+    """The tools for one task, plus anything to clean up when the task ends. ``capture``
+    takes a picture of the page or phone in use; None while nothing is open."""
 
     specs: list[ToolSpec]
     closers: list[Callable[[], None]] = field(default_factory=list[Callable[[], None]])
+    capture: Callable[[], tuple[str, bytes] | None] | None = None
 
     def close(self) -> None:
         for close in self.closers:
@@ -60,3 +62,8 @@ class ToolSpec:
     # A stronger permission this call needs, with the reason (ADR-024): e.g. a click on
     # a "Delete" button needs Delete, not just Execute. None: ``permission`` is enough.
     risk: Callable[[Any], tuple[Permission, str] | None] | None = None
+    # What this call does in plain words, and where (page address, element locator), for
+    # the screen and approvals (ADR-026). None: the wording table in ``tools.wording``.
+    describe: Callable[[Any], tuple[str, str]] | None = None
+    # Keep a picture of the screen with this call although it is no step on the page.
+    picture: bool = False

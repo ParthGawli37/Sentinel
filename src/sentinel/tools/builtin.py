@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from pydantic import BaseModel, Field, HttpUrl
 
 from sentinel.adapters.api.http import HttpAdapter
@@ -56,6 +58,36 @@ def http_get_tool(adapter: HttpAdapter) -> ToolSpec:
         target=lambda a: str(a.url),
         handler=handle,
         risk=lambda a: assess_url(str(a.url)),
+    )
+
+
+class AskPersonArgs(BaseModel):
+    question: str = Field(
+        description="One short question in plain words, with the choices you see when there "
+        "are some: Which society should I use: Green Park or QA Test?"
+    )
+
+
+def ask_person_tool(ask: Callable[[str], str | None]) -> ToolSpec:
+    """The work can ask its person something and go on with the answer (ADR-061)."""
+
+    def handle(args: AskPersonArgs, ctx: ToolContext) -> ToolOutput:
+        answer = (ask(args.question) or "").strip()
+        if answer:
+            return ToolOutput(observation=f"The person answered: {answer}")
+        return ToolOutput(
+            observation="The person gave no answer. Choose the safest way yourself, say in the "
+            "summary what you chose, and do not ask this again."
+        )
+
+    return ToolSpec(
+        name="ask_person",
+        description="Ask the person one short question and wait for the answer. Only when you "
+        "are stuck on something they alone know or may decide.",
+        input_model=AskPersonArgs,
+        permission=Permission.OBSERVE,
+        target=lambda _a: "sentinel:person",
+        handler=handle,
     )
 
 

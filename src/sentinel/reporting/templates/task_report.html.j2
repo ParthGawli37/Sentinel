@@ -13,7 +13,7 @@
 <header class="hero">
   <div class="wrap">
     <div class="brand">Sentinel · QA report</div>
-    <h1>{{ r.task.instruction }}</h1>
+    <h1>{{ r.title }}</h1>
     <div>
       <span class="pill pill-{{ r.verdict_tone }}">{{ '✔' if r.verdict_tone == 'ok' else ('✖' if r.verdict_tone == 'bad' else '!') }} {{ r.verdict }}</span>
       <span class="meta">Project <b>{{ r.project }}</b> · task <b>{{ r.task.id }}</b> · generated {{ r.generated_at[:16].replace('T',' ') }} UTC</span>
@@ -22,14 +22,139 @@
 </header>
 
 <main class="wrap">
+  {% set problems = r.pages | sum(attribute='problems') %}
   <div class="kpis">
-    <div class="kpi"><div class="v">{{ c.steps }}</div><div class="l">steps run</div></div>
-    <div class="kpi{{ ' alert' if c.findings else '' }}"><div class="v">{{ c.findings }}</div><div class="l">findings</div></div>
-    <div class="kpi{{ ' alert' if (c.by_severity.critical + c.by_severity.high) else '' }}"><div class="v">{{ c.by_severity.critical + c.by_severity.high }}</div><div class="l">critical or high</div></div>
-    <div class="kpi"><div class="v">{{ c.screenshots }}</div><div class="l">screenshots ({{ c.evidence }} evidence items)</div></div>
-    <div class="kpi"><div class="v">{{ c.steps_denied }}</div><div class="l">actions blocked by policy</div></div>
+    <div class="kpi"><div class="v">{{ r.pages | length }}</div><div class="l">pages visited</div></div>
+    <div class="kpi"><div class="v">{{ c.steps }}</div><div class="l">steps done</div></div>
+    <div class="kpi"><div class="v">{{ problems }}</div><div class="l">steps with a problem</div></div>
+    <div class="kpi{{ ' alert' if c.findings else '' }}"><div class="v">{{ c.findings }}</div><div class="l">bugs written down</div></div>
+    <div class="kpi"><div class="v">{{ c.steps_denied }}</div><div class="l">actions not allowed</div></div>
   </div>
 
+  <section class="card">
+    <h2>{{ 'Not finished' if r.stopped else 'Summary' }}</h2>
+    {% if r.stopped %}
+    <p style="margin:0 0 8px">This job ended before it was done: {{ (r.task.summary or r.task.status.value).rstrip('.') }}. Until then Sentinel did {{ c.steps }} step{{ '' if c.steps == 1 else 's' }} on {{ r.pages | length }} page{{ '' if r.pages | length == 1 else 's' }}, listed below. {{ 'No bug was written down, but that does not mean everything works: the rest was not checked.' if not c.findings else 'The rest was not checked.' }}</p>
+    {% else %}
+    <p style="white-space:pre-line;margin:0">{{ r.task.summary or "No summary." }}</p>
+    <p class="muted small" style="margin-bottom:0">These are the agent's own words. Everything else in this report comes from the stored records.</p>
+    {% endif %}
+  </section>
+
+  {% if r.modules %}
+  <section class="card">
+    <h2>Modules and pages</h2>
+    <table>
+      <thead><tr><th>Module</th><th>Page</th><th>Steps</th><th>With a problem</th><th>Bugs</th></tr></thead>
+      <tbody>
+      {% for m in r.modules %}{% set mi = loop.index %}{% for p in m.pages %}
+      <tr>
+        <td>{% if loop.first %}<a href="#m{{ mi }}"><b>{{ m.name }}</b></a>{% endif %}</td>
+        <td><a href="#m{{ mi }}-p{{ loop.index }}">{{ p.place.name }}</a></td>
+        <td class="num">{{ p.steps | length }}</td>
+        <td class="num {{ 'res-problem' if p.problems else '' }}">{{ p.problems }}</td>
+        <td class="num {{ 'res-problem' if p.findings else '' }}">{{ p.findings | length }}</td>
+      </tr>
+      {% endfor %}{% endfor %}
+      </tbody>
+    </table>
+  </section>
+  {% endif %}
+
+  <section class="card">
+    <h2>Bugs <span class="count">({{ c.findings }})</span></h2>
+    {% if not r.findings %}<p class="muted">No bugs were written down.</p>{% else %}
+    <table>
+      <thead><tr><th>#</th><th>Severity</th><th>Bug</th><th>Status</th><th>Page</th><th>Evidence</th></tr></thead>
+      <tbody>
+      {% for f in r.findings %}
+      <tr>
+        <td class="num">{{ loop.index }}</td>
+        <td><span class="sev sev-{{ f.severity.value }}">{{ f.severity.value }}</span></td>
+        <td><a href="#{{ f.id }}">{{ f.code }} {{ f.title }}</a></td>
+        <td><span class="status status-{{ f.status.value }}">{{ f.status.value }}</span></td>
+        {% set page = r.finding_page(f) %}<td class="small">{% if page %}<a href="{{ page }}">{{ page.rstrip('/').split('/')[-1] or page }}</a>{% else %}<span class="muted">-</span>{% endif %}</td>
+        <td class="num">{{ f.evidence_ids | length }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </section>
+
+  {% for f in r.findings %}{% set shots = r.finding_shots(f) %}
+  <section class="card finding" id="{{ f.id }}">
+    <div>
+      <span class="sev sev-{{ f.severity.value }}">{{ f.severity.value }}</span>
+      <span class="status status-{{ f.status.value }}">{{ f.status.value }}</span>
+      <h3>{{ loop.index }}. {{ f.title }}</h3>
+      {% set page = r.finding_page(f) %}<div class="muted small">{{ f.code }}{% if page %} · <a href="{{ page }}">{{ page }}</a>{% endif %}</div>
+      <dl>
+        <dt>What</dt><dd>{{ f.description }}</dd>
+        <dt>Expected</dt><dd>{{ f.expected }}</dd>
+        <dt>Actual</dt><dd>{{ f.actual }}</dd>
+        <dt>Evidence</dt><dd class="ev">
+          {% for eid in f.evidence_ids %}{% set e = r.evidence_by_id.get(eid) %}{% if e %}<a href="evidence/{{ e | evfile }}">{{ eid }}</a> <span class="muted">({{ e.kind }})</span>{% else %}<span class="res-problem">{{ eid }} (missing)</span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
+        </dd>
+        {% if f.status_note %}<dt>Review note</dt><dd>{{ f.status_note }}</dd>{% endif %}
+      </dl>
+    </div>
+    <div>
+      {% if shots %}
+      <a class="shot-main" href="evidence/{{ shots[0] | evfile }}"><img src="evidence/{{ shots[0] | evfile }}" alt="{{ shots[0].note }}"></a>
+      <div class="muted small" style="margin-top:4px">{{ shots[0].note }}</div>
+      {% if shots | length > 1 %}<div class="shot-more">{% for e in shots[1:] %}<a href="evidence/{{ e | evfile }}"><img class="thumb" src="evidence/{{ e | evfile }}" alt="{{ e.note }}"></a>{% endfor %}</div>{% endif %}
+      {% else %}<div class="noshot">No screenshot cited</div>{% endif %}
+    </div>
+  </section>
+  {% endfor %}
+
+  {% for m in r.modules %}{% set mi = loop.index %}
+  <section class="card module" id="m{{ mi }}">
+    <h2>{{ m.name }}</h2>
+    {% for p in m.pages %}
+    <h3 class="page" id="m{{ mi }}-p{{ loop.index }}">{{ p.place.name }} <span class="count">{{ p.said }}</span></h3>
+    {% for f in p.findings %}
+    <p style="margin:6px 0"><span class="sev sev-{{ f.severity.value }}">{{ f.severity.value }}</span> <a href="#{{ f.id }}">{{ f.code }} {{ f.title }}</a></p>
+    {% endfor %}
+    {% if p.steps %}
+    <table>
+      <colgroup>{% for w in (6, 40, 30, 24) %}<col style="width:{{ w }}%">{% endfor %}</colgroup>
+      <thead><tr><th>Step</th><th>What was done</th><th>Result</th><th>Screen</th></tr></thead>
+      <tbody>
+      {% for d in p.steps %}{% set s = d.step %}{% set o = s | outcome %}
+      <tr id="step-{{ s.seq }}">
+        <td class="num">{{ s.seq }}</td>
+        <td>{{ d.words.what }}{% if d.words.why %}<div class="muted small">{{ d.words.why }}</div>{% endif %}</td>
+        <td><span class="res res-{{ o }}">{{ {'ok':'✔','problem':'✖','denied':'⛔'}[o] }} {{ d.words.result }}</span>
+          <details><summary>details</summary><p class="small"><code>{{ s.tool }} {{ s.arguments[:160] }}</code></p><pre>{{ s.observation[:2500] }}</pre></details></td>
+        <td>{% if d.shot %}<a href="evidence/{{ d.shot | evfile }}"><img class="{{ 'failshot' if o == 'problem' else 'stepshot' }}" src="evidence/{{ d.shot | evfile }}" alt="{{ d.shot.note }}" loading="lazy"></a>{% elif o == 'denied' %}<span class="muted small">not done</span>{% endif %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+    {% endfor %}
+  </section>
+  {% endfor %}
+
+  <section class="card">
+    <details>
+      <summary style="font-size:15px;color:var(--ink);font-weight:600">What was asked, in full</summary>
+      <pre style="margin-top:12px">{{ r.task.instruction }}</pre>
+    </details>
+  </section>
+
+  <section class="card">
+    <details>
+      <summary style="font-size:15px;color:var(--ink);font-weight:600">Plan</summary>
+      <pre style="margin-top:12px">{{ r.task.plan or "No plan recorded." }}</pre>
+    </details>
+  </section>
+
+  <section class="card">
+    <details>
+      <summary style="font-size:15px;color:var(--ink);font-weight:600">Charts and run timeline</summary>
   <section class="charts">
     <div class="card chart">
       <h3>Findings by severity</h3>
@@ -84,98 +209,7 @@
     </div>
   </section>
 
-  <section class="card">
-    <h2>Summary from the agent</h2>
-    <p style="white-space:pre-line;margin:0">{{ r.task.summary or "No summary." }}</p>
-    <p class="muted small" style="margin-bottom:0">This is the agent's own wording. All counts, charts and tables in this report come from stored records.</p>
-  </section>
-
-  <section class="card">
-    <h2>Findings <span class="count">({{ c.findings }})</span></h2>
-    {% if not r.findings %}<p class="muted">No findings were recorded.</p>{% else %}
-    <table>
-      <thead><tr><th>#</th><th>Severity</th><th>Finding</th><th>Status</th><th>Page</th><th>Evidence</th></tr></thead>
-      <tbody>
-      {% for f in r.findings %}
-      <tr>
-        <td class="num">{{ loop.index }}</td>
-        <td><span class="sev sev-{{ f.severity.value }}">{{ f.severity.value }}</span></td>
-        <td><a href="#{{ f.id }}">{{ f.title }}</a></td>
-        <td><span class="status status-{{ f.status.value }}">{{ f.status.value }}</span></td>
-        {% set page = r.finding_page(f) %}<td class="small">{% if page %}<a href="{{ page }}">{{ page.rstrip('/').split('/')[-1] or page }}</a>{% else %}<span class="muted">-</span>{% endif %}</td>
-        <td class="num">{{ f.evidence_ids | length }}</td>
-      </tr>
-      {% endfor %}
-      </tbody>
-    </table>
-    {% endif %}
-  </section>
-
-  {% for f in r.findings %}{% set shots = r.finding_shots(f) %}
-  <section class="card finding" id="{{ f.id }}">
-    <div>
-      <span class="sev sev-{{ f.severity.value }}">{{ f.severity.value }}</span>
-      <span class="status status-{{ f.status.value }}">{{ f.status.value }}</span>
-      <h3>{{ loop.index }}. {{ f.title }}</h3>
-      {% set page = r.finding_page(f) %}<div class="muted small">{{ f.id }}{% if page %} · <a href="{{ page }}">{{ page }}</a>{% endif %}</div>
-      <dl>
-        <dt>What</dt><dd>{{ f.description }}</dd>
-        <dt>Expected</dt><dd>{{ f.expected }}</dd>
-        <dt>Actual</dt><dd>{{ f.actual }}</dd>
-        <dt>Evidence</dt><dd class="ev">
-          {% for eid in f.evidence_ids %}{% set e = r.evidence_by_id.get(eid) %}{% if e %}<a href="evidence/{{ e | evfile }}">{{ eid }}</a> <span class="muted">({{ e.kind }})</span>{% else %}<span class="res-problem">{{ eid }} (missing)</span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
-        </dd>
-        {% if f.status_note %}<dt>Review note</dt><dd>{{ f.status_note }}</dd>{% endif %}
-      </dl>
-    </div>
-    <div>
-      {% if shots %}
-      <a class="shot-main" href="evidence/{{ shots[0] | evfile }}"><img src="evidence/{{ shots[0] | evfile }}" alt="{{ shots[0].note }}"></a>
-      <div class="muted small" style="margin-top:4px">{{ shots[0].note }}</div>
-      {% if shots | length > 1 %}<div class="shot-more">{% for e in shots[1:] %}<a href="evidence/{{ e | evfile }}"><img class="thumb" src="evidence/{{ e | evfile }}" alt="{{ e.note }}"></a>{% endfor %}</div>{% endif %}
-      {% else %}<div class="noshot">No screenshot cited</div>{% endif %}
-    </div>
-  </section>
-  {% endfor %}
-
-  {% if r.shots %}
-  <section class="card">
-    <h2>Screenshots <span class="count">({{ r.shots | length }})</span></h2>
-    <div class="gallery">
-      {% for s in r.shots %}
-      <a class="shot" href="evidence/{{ s.evidence | evfile }}" style="color:inherit">
-        <img src="evidence/{{ s.evidence | evfile }}" alt="{{ s.caption }}" loading="lazy">
-        <div class="cap"><b>{% if s.step is not none %}Step {{ s.step }} · {% endif %}<code>{{ s.tool }}</code></b><span class="u">{{ s.caption }}</span></div>
-      </a>
-      {% endfor %}
-    </div>
-  </section>
-  {% endif %}
-
-  <section class="card">
-    <h2>Plan</h2>
-    <pre>{{ r.task.plan or "No plan recorded." }}</pre>
-  </section>
-
-  <section class="card">
-    <h2>Steps <span class="count">({{ c.steps }})</span></h2>
-    <table>
-      <thead><tr><th>#</th><th>Screen</th><th>Tool</th><th>Arguments</th><th>Result</th><th>Evidence</th></tr></thead>
-      <tbody>
-      {% set step_shot = r.step_shot %}
-      {% for s in r.steps %}{% set o = s | outcome %}
-      <tr id="step-{{ s.seq }}">
-        <td class="num">{{ s.seq }}</td>
-        <td>{% set e = step_shot.get(s.seq) %}{% if e %}<a href="evidence/{{ e | evfile }}"><img class="thumb" src="evidence/{{ e | evfile }}" alt="{{ e.note }}" loading="lazy"></a>{% endif %}</td>
-        <td><code>{{ s.tool }}</code></td>
-        <td><code>{{ s.arguments[:160] }}</code></td>
-        <td><span class="res res-{{ o }}">{{ {'ok':'✔ ok','problem':'✖ problem','denied':'⛔ denied'}[o] }}</span>
-          <details><summary>observation</summary><pre>{{ s.observation[:2500] }}</pre></details></td>
-        <td class="small">{% for eid in s.evidence_ids %}{% set e = r.evidence_by_id.get(eid) %}{% if e %}<a href="evidence/{{ e | evfile }}">{{ e.kind }}</a>{% if not loop.last %}<br>{% endif %}{% endif %}{% endfor %}</td>
-      </tr>
-      {% endfor %}
-      </tbody>
-    </table>
+    </details>
   </section>
 
   <section class="card">

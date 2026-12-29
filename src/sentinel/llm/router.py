@@ -18,6 +18,7 @@ Switching is meant to go unnoticed:
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -29,6 +30,8 @@ from sentinel.llm.client import AbandonedError, LLMClient, StopSignal
 from sentinel.llm.exam import usable
 from sentinel.llm.stats import ModelStats
 from sentinel.llm.types import Completion, Message, ToolSchema
+
+log = logging.getLogger(__name__)
 
 FallbackHook = Callable[[str, str], None]
 
@@ -109,7 +112,10 @@ class Router:
         health: RouteHealth | None = None,
         hedge_after: float = HEDGE_AFTER,
         tier: Callable[[str], int | None] | None = None,
+        patience: float | None = None,
     ) -> None:
+        """``patience``: never wait longer than this for a first word before asking the
+        next route too, however slow the model usually is (quick replies, ADR-054)."""
         if not chain:
             raise ValueError("a router needs at least one route")
         self._chain = chain
@@ -117,14 +123,25 @@ class Router:
         self._on_backup = on_backup  # (primary, the backup that answered)
         self._health = health or RouteHealth()
         self._hedge_after = hedge_after
+        self._patience = patience
         self._tier: Callable[[str], int | None] = tier or _no_tier
         self.answered = ""
+        self.spoke = ""
 
     @property
     def labels(self) -> list[str]:
         return [label for label, _ in self._chain]
 
-    def complete(self, messages: list[Message], tools: list[ToolSchema]) -> Completion:
+    def complete(
+        self,
+        messages: list[Message],
+        tools: list[ToolSchema],
+        on_text: Callable[[str], None] | None = None,
+    ) -> Completion:
+        """``on_text``: called with the answer's text as it is written, from the first
+        route that starts writing; ``spoke`` names that route (ADR-040)."""
+        self.spoke = ""
+        speaking = threading.Lock()
         up = [r for r in self._chain if not self._health.is_down(r[0])]
         order = up + [r for r in self._chain if r not in up]
         errors: list[str] = []
@@ -133,6 +150,7 @@ class Router:
         nxt = 0
         held: tuple[_Request, Completion] | None = None  # a weaker answer, kept in reserve
         stats = self._health.stats
+        began_all = time.monotonic()
 
         def better(a: str, b: str) -> bool:
             ta, tb = self._tier(a), self._tier(b)
@@ -150,7 +168,16 @@ class Router:
                     stats.record(label, time.monotonic() - began)
                 req.first.set()
 
-            running[pool.submit(req.call, messages, tools, on_first)] = req
+            def heard(text: str, label: str = label) -> None:
+                with speaking:
+                    if not self.spoke:
+                        self.spoke = label  # the first route to write is the one shown
+                    if self.spoke != label or on_text is None:
+                        return
+                on_text(text)
+
+            live = heard if on_text is not None else None
+            running[pool.submit(req.call, messages, tools, on_first, live)] = req
 
         def drop(fut: Future[Completion]) -> None:
             running.pop(fut).abandon()
@@ -164,6 +191,8 @@ class Router:
                 hedge = held is None and nxt < len(order) and not newest.first.is_set()
                 # Wait about as long as this model usually takes to start answering.
                 patience = stats.wait_for(newest.label, self._hedge_after)
+                if self._patience is not None:
+                    patience = min(patience, self._patience)
                 done, _ = wait(
                     list(running),
                     timeout=patience if hedge else None,
@@ -174,6 +203,10 @@ class Router:
                         continue  # it started answering meanwhile: let it finish
                     # Silent for too long: skip it for a while and ask the next one too.
                     self._health.mark_down(newest.label, newest.client)
+                    log.warning(
+                        "Model %s silent for %.0f s; also asking %s",
+                        newest.label, patience, order[nxt][0],
+                    )  # fmt: skip
                     self._fallback(newest.label, order[nxt][0])
                     start()
                     continue
@@ -183,6 +216,7 @@ class Router:
                         result = fut.result()
                     except ProviderError as exc:
                         errors.append(str(exc))
+                        log.warning("Model %s failed: %s", req.label, exc)
                         self._health.mark_down(req.label, req.client)
                         if not running and held is None and nxt < len(order):
                             self._fallback(req.label, order[nxt][0])
@@ -203,17 +237,30 @@ class Router:
                     if held is not None:
                         held[0].settle(used=False)  # the better model's answer is used
                     req.settle(used=True)
-                    return self._won(req.label, result, tools)
+                    return self._won(req.label, result, tools, began_all)
             if held is not None:
                 held[0].settle(used=True)
-                return self._won(held[0].label, held[1], tools)
+                return self._won(held[0].label, held[1], tools, began_all)
         finally:
             for fut in list(running):
                 drop(fut)  # nobody needs these answers any more: stop paying for them
             pool.shutdown(wait=False, cancel_futures=True)
+        log.error("Every model route failed: %s", " | ".join(errors))
         raise ProviderError("every model route failed: " + " | ".join(errors))
 
-    def _won(self, label: str, result: Completion, tools: list[ToolSchema]) -> Completion:
+    def _won(
+        self, label: str, result: Completion, tools: list[ToolSchema], began: float = 0.0
+    ) -> Completion:
+        u = result.usage
+        log.info(
+            "Model %s answered in %.1f s (%d tokens in, %d out%s)%s",
+            label,
+            time.monotonic() - began if began else 0.0,
+            u.input_tokens,
+            u.output_tokens,
+            ", estimated" if u.estimated else "",
+            " [backup]" if label != self._chain[0][0] else "",
+        )
         good = usable(result, tools)
         if good is not None:  # how usable its answers are counts in its skill score
             self._health.stats.record_quality(label, good)
@@ -245,10 +292,14 @@ class _Request:
         self._counted = False
 
     def call(
-        self, messages: list[Message], tools: list[ToolSchema], on_first: Callable[[], None]
+        self,
+        messages: list[Message],
+        tools: list[ToolSchema],
+        on_first: Callable[[], None],
+        on_text: Callable[[str], None] | None = None,
     ) -> Completion:
         try:
-            result = _call(self.client, messages, tools, on_first, self.stop)
+            result = _call(self.client, messages, tools, on_first, self.stop, on_text)
         except AbandonedError as exc:
             with self._lock:
                 self._count(exc.usage.input_tokens, exc.usage.output_tokens, True,
@@ -290,10 +341,15 @@ def _call(
     tools: list[ToolSchema],
     on_first: Callable[[], None],
     stop: StopSignal,
+    on_text: Callable[[str], None] | None = None,
 ) -> Completion:
     stream: Any = getattr(client, "complete_streaming", None)
     if callable(stream):
-        return cast(Completion, stream(messages, tools, on_first, stop))
+        if on_text is None:
+            return cast(Completion, stream(messages, tools, on_first, stop))
+        return cast(Completion, stream(messages, tools, on_first, stop, on_text))
     result = client.complete(messages, tools)  # cannot be stopped; counted when it ends
     on_first()
+    if on_text is not None and result.message.content:
+        on_text(result.message.content)
     return result

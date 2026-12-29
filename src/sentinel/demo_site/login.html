@@ -4,6 +4,7 @@
 <form id="f" onsubmit="return login()">
 <div><input id="email" type="email" placeholder="Email" aria-label="Email"></div>
 <div><input id="password" type="password" placeholder="Password" aria-label="Password"></div>
+<div><select id="role" aria-label="Sign in as"><option>Customer</option><option>Shop manager</option></select></div>
 <button type="submit">Log in</button>
 </form>
 <p id="msg"></p>
@@ -13,7 +14,7 @@ function login(){
   const e=document.getElementById("email").value, p=document.getElementById("password").value;
   const m=document.getElementById("msg");
   if(!e||!p){m.className="error";m.textContent=messages.empty;return false;}
-  if(e==="demo@example.com"&&p==="demo123"){location.href="account.html";return false;}
+  if(e==="demo@example.com"&&p==="demo123"){location.href="account.html?as="+encodeURIComponent(document.getElementById("role").value);return false;}
   // Planted bug: the wrong-password message key does not exist, so users see "undefined".
   m.className="error";m.textContent="Login failed: "+messages.wrongPassword;return false;
 }

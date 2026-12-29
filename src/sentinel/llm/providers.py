@@ -15,6 +15,10 @@ class ProviderConfig(BaseModel):
     base_url: str
     key_env: str | None
     local: bool = False
+    # A web search the provider runs itself (ADR-042): the built-in tool's type, and which
+    # of its models can use it (a pattern matched against the provider's own list).
+    search_tool: str = ""
+    search_models: str = ""
 
 
 PROVIDERS: dict[str, ProviderConfig] = {
@@ -31,6 +35,8 @@ PROVIDERS: dict[str, ProviderConfig] = {
             label="Groq",
             base_url="https://api.groq.com/openai/v1",
             key_env="GROQ_API_KEY",
+            search_tool="browser_search",
+            search_models=r"gpt-oss-\d+b$",
         ),
         ProviderConfig(
             name="openrouter",
