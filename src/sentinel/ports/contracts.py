@@ -26,6 +26,12 @@ class ApprovalRequest(BaseModel):
     plain: str = ""
     effect: str = ""
     where: str = ""
+    detail: str = ""  # what exactly, when the action has parts: the steps, the bugs
+    size: str = ""  # how much it is: "8 cases, about 12 min"
+    site: str = ""  # the kind of site it is on, in words: "test", "live" or "local"
+    # Filled in by the port: what the person said on top of yes or no ("yes, pick a
+    # society first").
+    added: str = ""
 
 
 class ProgressEvent(BaseModel):

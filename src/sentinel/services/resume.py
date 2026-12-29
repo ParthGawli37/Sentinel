@@ -18,6 +18,7 @@ from sentinel.core.errors import NotFoundError
 from sentinel.history.auto import AutoJob, AutoJobStore, JobStatus, StageStatus
 from sentinel.runtime.processes import is_alive
 from sentinel.services.auto import summary
+from sentinel.storage.db import Database
 from sentinel.workspace.profiles import ProjectStore
 
 log = logging.getLogger(__name__)
@@ -40,6 +41,16 @@ def _done_features(job: AutoJob) -> int:
     )
 
 
+def stopped_job(db: Database, alive: Callable[[int], bool] = is_alive) -> AutoJob | None:
+    """The newest hands-off run, when it was cut off and nobody left it or drives it."""
+    job = AutoJobStore(db).latest(unfinished=True)
+    if job is None or job.left:
+        return None
+    if job.status is JobStatus.RUNNING and job.pid and alive(job.pid):
+        return None  # another Sentinel window is driving it right now
+    return job
+
+
 class ResumeService:
     def __init__(self, home: Path, alive: Callable[[int], bool] = is_alive) -> None:
         self._projects = ProjectStore(home)
@@ -50,13 +61,11 @@ class ResumeService:
         for profile in self._projects.list():
             project = self._projects.open(profile.name)
             try:
-                job = AutoJobStore(project.db).latest(unfinished=True)
+                job = stopped_job(project.db, self._alive)
             finally:
                 project.close()
-            if job is None or job.left:
+            if job is None:
                 continue
-            if job.status is JobStatus.RUNNING and job.pid and self._alive(job.pid):
-                continue  # another Sentinel window is driving it right now
             done = _done_features(job)
             state = "stopped halfway" if job.status is JobStatus.RUNNING else job.status.value
             found.append(

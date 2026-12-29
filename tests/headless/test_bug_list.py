@@ -182,7 +182,7 @@ def test_fix_the_bugs_says_plainly_what_sentinel_can_do(
     chat = _build(tmp_path, FakeLLM([]), MemoryKeyStore(), [])  # no model needed
     reply = _say(chat, text)
     assert "can't change the app's code" in reply.text and "BUG-01" in reply.text
-    assert [o.command for o in reply.options] == ["/recheck all", "/export excel"]
+    assert reply.options == [] and reply.next_command == "/recheck all"
 
 
 @pytest.mark.parametrize(

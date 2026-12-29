@@ -274,6 +274,31 @@ class CaseStore:
         )
         return [ChatMessage.model_validate(r) for r in reversed(rows)]
 
+    def earlier(self, session: str, skip: int, limit: int = 30) -> list[ChatMessage]:
+        """What the person said in this chat before its newest ``skip`` messages."""
+        rows = self._db.query(
+            "SELECT * FROM chat_messages WHERE session = ? AND role = 'user' AND seq NOT IN"
+            " (SELECT seq FROM chat_messages WHERE session = ? ORDER BY seq DESC LIMIT ?)"
+            " ORDER BY seq DESC LIMIT ?",
+            (session, session, skip, limit),
+        )
+        return [ChatMessage.model_validate(r) for r in reversed(rows)]
+
+    def other_chats(self, session: str, limit: int = 20) -> list[ChatMessage]:
+        """The newest messages of the chats before this one."""
+        rows = self._db.query(
+            "SELECT * FROM chat_messages WHERE session != ? ORDER BY seq DESC LIMIT ?",
+            (session, limit),
+        )
+        return [ChatMessage.model_validate(r) for r in reversed(rows)]
+
+    def said(self, limit: int = 200) -> list[ChatMessage]:
+        """The person's newest messages about this project, in any chat."""
+        rows = self._db.query(
+            "SELECT * FROM chat_messages WHERE role = 'user' ORDER BY seq DESC LIMIT ?", (limit,)
+        )
+        return [ChatMessage.model_validate(r) for r in reversed(rows)]
+
     def last_session(self) -> str:
         rows = self._db.query("SELECT session FROM chat_messages ORDER BY seq DESC LIMIT 1")
         return str(rows[0]["session"]) if rows else ""

@@ -23,6 +23,9 @@ JOBS = (
     "how did the last run go",
     "make the report",
     "what workflows have you learned?",
+    "what have you noted?",
+    "write the test plan",
+    "what features should we add or improve?",
     "show me the browser",
     "hide the browser",
     "use the built-in phone",
@@ -50,22 +53,22 @@ answer approve approved attach automatically autopilot background boundary broke
 cancel case cases change changed check checked checkbox clear click close column command compare
 complete confirm console continue control correct create crash critical dashboard data date delete
 description detail details different disabled display download dropdown duplicate edit element
-email empty enter error errors evidence excel execute expected explain explore export failed
-feature field fields file filter filters finish first folder follow form forget found function
-generate getting guide high image import incorrect input instead instruction invalid issue issues
-keyboard label language last learn learned like link list loading login logout manager mandatory
-menu message missing mobile module modules navigation negative network next notification number
-open option options order page pages password paste payment perform permission phone picture plan
-please popup positive practice print priority problem profile project projects question reason
-recheck record records refresh regression reject remember remove repeat replace report reports
-request required resident response result results return review right role roles save scenario
-scenarios schedule screen screenshot search section security select sentence sentinel settings
-severity should show similar simple site sites smoke society something sort spelling staging start
-status step steps still stop submit suggest suggestion suite summary switch table teach tell
-template tenant test tested testing tests text then these thing things think through today together
-total type understand unique update upload user username using valid validation value verify version
-view wait website what when where which window with without word work workflow workflows working
-works write wrong yesterday your
+email empty enter error errors everything evidence excel execute expected explain explore export
+failed feature field fields file filter filters finish first folder follow form forget found
+function generate getting guide high image import incorrect input instead instruction invalid
+issue issues keyboard label language last learn learned like link list loading login logout
+manager mandatory menu message missing mobile module modules navigation negative network next
+notification number open option options order page pages password paste payment perform permission
+phone picture plan please popup positive practice print priority problem profile project projects
+question reason recheck record records refresh regression reject remember remove repeat replace
+report reports request required resident response result results return review right role roles
+save scenario scenarios schedule screen screenshot search section security select sentence
+sentinel settings severity should show similar simple site sites smoke society something sort
+spelling staging start status step steps still stop submit suggest suggestion suite summary switch
+table teach tell template tenant test tested testing tests text then these thing things think
+through today together total type understand unique understanding whole update upload user
+username using valid validation value verify version view wait website what when where which
+window with without word work workflow workflows working works write wrong yesterday your
 """
 
 # Other everyday words: never "fixed", because they are fine as they are.
@@ -214,6 +217,9 @@ class TypeAhead:
         hits = [right for d, right in near if d == best]
         # Swapped letters say more than a changed one: "tets" is "test", not "text".
         hits = [h for h in hits if sorted(h) == sorted(low)] or hits
+        if len(hits) == 2 and hits[1].rstrip("s") == hits[0].rstrip("s"):
+            # One word and its plural ("featurs"): the ending that was typed decides.
+            hits = [h for h in hits if h.endswith("s") == low.endswith("s")]
         return self._fixes[hits[0]] if len(hits) == 1 else ""
 
     def _ending_known(self, low: str) -> bool:
@@ -222,7 +228,8 @@ class TypeAhead:
             return True
         for end in ("s", "es", "ed", "d", "ing", "er", "ly"):
             stem = low.removesuffix(end)
-            if stem != low and len(stem) >= 3 and (stem in self._good or stem + "e" in self._good):
+            silent = end in ("es", "ed", "ing", "er") and stem + "e" in self._good  # "closing"
+            if stem != low and len(stem) >= 3 and (stem in self._good or silent):
                 return True
         return False
 
@@ -232,3 +239,15 @@ class TypeAhead:
             if " " in name:
                 line = re.sub(rf"\b{re.escape(name)}\b", lambda _m, n=name: n, line, flags=re.I)
         return line
+
+
+_SPELLING = TypeAhead(
+    JOBS,
+    ["recommend suggest improve improvement improvements features ideas test plan write"],
+)
+
+
+def spelled_right(text: str) -> str:
+    """``text`` with misspelled everyday testing words put right: to understand a request
+    ("wirte a test paln"), never to change what the person said."""
+    return _SPELLING.fixed(text + " ").strip() or text

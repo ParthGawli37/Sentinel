@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from sentinel.evidence.store import EvidenceItem
 from sentinel.history.store import StepRecord, TaskRecord
 from sentinel.reporting.findings import Finding, Severity, Verification
+from sentinel.reporting.places import Place, Places, grouped
 
 _EXT = {
     "image/png": ".png",
@@ -59,6 +60,22 @@ def finding_shots(finding: Finding, by_id: dict[str, EvidenceItem]) -> list[Evid
     return sorted(shots, key=lambda e: e.note.startswith("finding:"))
 
 
+def case_shot(
+    cited: list[str], findings: list[Finding], evidence: list[EvidenceItem]
+) -> EvidenceItem | None:
+    """The picture that shows a test case's result: the one cited for the result, else the
+    one of the bug it found, else the last thing on screen."""
+    shots = [e for e in evidence if e.kind == "screenshot"]
+    by_id = {e.id: e for e in shots}
+    for eid in cited:
+        if eid in by_id:
+            return by_id[eid]
+    for f in findings:
+        if found := finding_shots(f, by_id):
+            return found[0]
+    return shots[-1] if shots else None
+
+
 def finding_page(finding: Finding, by_id: dict[str, EvidenceItem]) -> str:
     """The page a finding is about: the URL in its first cited screenshot's note,
     else where the browser was when it was recorded."""
@@ -84,6 +101,120 @@ class Shot(BaseModel):
     caption: str
 
 
+class StepWords(BaseModel):
+    """A step in plain words: what was done, why, and how it went."""
+
+    what: str
+    why: str = ""
+    result: str = "done"
+
+
+class DoneStep(BaseModel):
+    """One step under the page it was on."""
+
+    step: StepRecord
+    words: StepWords
+    shot: EvidenceItem | None = None
+
+
+class PageSteps(BaseModel):
+    """What was done on one page of the app, and the bugs seen there."""
+
+    place: Place
+    steps: list[DoneStep] = []
+    findings: list[Finding] = []
+
+    @property
+    def problems(self) -> int:
+        return sum(step_outcome(s.step) == "problem" for s in self.steps)
+
+    @property
+    def said(self) -> str:
+        """``8 steps, 1 with a problem, 2 bugs``."""
+        parts = [_n(len(self.steps), "step")] if self.steps else []
+        if self.problems:
+            parts.append(f"{self.problems} with a problem")
+        if self.findings:
+            parts.append(_n(len(self.findings), "bug"))
+        return ", ".join(parts)
+
+
+class ModulePages(BaseModel):
+    name: str
+    pages: list[PageSteps]
+
+
+def _n(count: int, what: str) -> str:
+    return f"{count} {what}{'' if count == 1 else 's'}"
+
+
+_PART = re.compile(r"^Do this part now, and only this part: (.+?)(?=\n\n|\Z)", re.M | re.S)
+_ADDED = re.compile(r"\n\s*\nThe person's own words were: .*", re.S)  # what the chat adds
+TITLE_ROOM = 110
+
+
+def job_title(instruction: str) -> str:
+    """A short title for a job: its own words without what the chat added, cut after a
+    sentence. The whole request is further down in the report."""
+    part = _PART.search(instruction)
+    text = part.group(1) if part else _ADDED.sub("", instruction)
+    text = next((" ".join(x.split()) for x in text.splitlines() if x.strip()), "Job")
+    if len(text) <= TITLE_ROOM:
+        return text
+    end = text.rfind(". ", 20, TITLE_ROOM)
+    if end > 0:
+        return re.sub(r"\s+\d+\.$", "", text[: end + 1])  # not the number of the next point
+    return text[:TITLE_ROOM].rsplit(" ", 1)[0].rstrip(",;:") + " ..."
+
+
+def page_steps(
+    steps: list[StepRecord],
+    findings: list[Finding],
+    evidence: list[EvidenceItem],
+    places: Places,
+    words: dict[int, StepWords] | None = None,
+) -> list[ModulePages]:
+    """The steps of a job by module and page, in the order the pages were reached. A step
+    is on the page its evidence shows; one that shows none is on the page before it."""
+    by_id = {e.id: e for e in evidence}
+    words = words or {}
+
+    def place_of(note: str) -> Place | None:
+        if found := _URL.search(note):
+            return places.of_url(found.group(0)) or Place("Start page")
+        return Place("App screens") if "android://" in note else None
+
+    at: list[Place | None] = []
+    now: Place | None = None
+    for s in steps:
+        items = [by_id[i] for i in s.evidence_ids if i in by_id]
+        items.sort(key=lambda e: e.kind != "screenshot")
+        now = next((p for e in items if (p := place_of(e.note)) is not None), now)
+        at.append(now)
+    first = next((p for p in at if p is not None), Place("General"))
+    pages: dict[Place, PageSteps] = {}
+    step_place: dict[str, Place] = {}
+    for s, found in zip(steps, at, strict=True):
+        place = found or first
+        shot = next(
+            (by_id[i] for i in s.evidence_ids if i in by_id and by_id[i].kind == "screenshot"),
+            None,
+        )
+        said = words.get(s.seq) or StepWords(what=s.tool.replace("_", " ").capitalize())
+        pages.setdefault(place, PageSteps(place=place)).steps.append(
+            DoneStep(step=s, words=said, shot=shot)
+        )
+        step_place.update(dict.fromkeys(s.evidence_ids, place))
+    for f in findings:
+        seen = next((step_place[i] for i in f.evidence_ids if i in step_place), None)
+        place = place_of(finding_page(f, by_id)) or seen or first
+        pages.setdefault(place, PageSteps(place=place)).findings.append(f)
+    return [
+        ModulePages(name=name, pages=[p for g in groups for p in g.items])
+        for name, groups in grouped(pages.values(), lambda p: p.place)
+    ]
+
+
 class ReportCounts(BaseModel):
     steps: int
     steps_failed: int
@@ -103,6 +234,20 @@ class TaskReport(BaseModel):
     findings: list[Finding]
     evidence: list[EvidenceItem]
     counts: ReportCounts
+    modules: list[ModulePages] = []
+
+    @property
+    def title(self) -> str:
+        return job_title(self.task.instruction)
+
+    @property
+    def pages(self) -> list[PageSteps]:
+        return [p for m in self.modules for p in m.pages]
+
+    @property
+    def stopped(self) -> bool:
+        """Ended before the job was done: what it did says nothing about the rest."""
+        return self.task.status.value != "done"
 
     @property
     def evidence_by_id(self) -> dict[str, EvidenceItem]:
@@ -173,6 +318,8 @@ def build_task_report(
     steps: list[StepRecord],
     findings: list[Finding],
     evidence: list[EvidenceItem],
+    places: Places | None = None,
+    words: dict[int, StepWords] | None = None,
 ) -> TaskReport:
     sev = Counter(f.severity.value for f in findings)
     status = Counter(f.status.value for f in findings)
@@ -195,4 +342,5 @@ def build_task_report(
         findings=sorted(findings, key=lambda f: order[f.severity]),
         evidence=evidence,
         counts=counts,
+        modules=page_steps(steps, findings, evidence, places or Places([]), words),
     )

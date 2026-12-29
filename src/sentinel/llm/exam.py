@@ -158,6 +158,9 @@ QUESTIONS = [
 ]  # fmt: skip
 
 
+GIVE_UP = 2  # questions without any answer before the test is stopped
+
+
 class ExamResult(BaseModel):
     route: str
     score: float  # 0-100
@@ -179,6 +182,8 @@ def run_exam(route: str, client: LLMClient) -> ExamResult:
         except ProviderError as exc:
             points[q.name] = 0.0
             error = str(exc)
+            if not times and len(points) >= GIVE_UP:
+                break  # it is not there: do not wait for it seven times
             continue
         times.append(time.monotonic() - began)
         points[q.name] = q.check(answer)

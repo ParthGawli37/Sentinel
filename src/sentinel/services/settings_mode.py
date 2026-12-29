@@ -69,12 +69,17 @@ class SettingsService:
         saved = self._store.load()
         routes = self._providers.routes()
         keys = [p.label for p in self._providers.status() if p.key_env and p.configured]
-        actor = _models(routes["actor"]) or "not chosen yet"
+        by_hand = self._providers.by_hand()
+
+        def job(role: str, unset: str) -> str:
+            return (_models(routes[role]) or unset) + (" (your choice)" if role in by_hand else "")
+
         models = [
-            f"steps: {actor}",
-            f"planning: {_models(routes['planner']) or 'same as steps'}",
-            f"chat: {_models(routes['chat']) or 'same as planning'}",
-            f"spare: {_models(routes['backup']) or 'none'}",
+            "picked by Sentinel" if not by_hand else "partly picked by you",
+            f"quick replies: {job('chat', 'same as demanding work')}",
+            f"demanding work: {job('planner', 'same as steps')}",
+            f"steps: {job('actor', 'not chosen yet')}",
+            f"spare: {job('backup', 'none')}",
         ]
         values = [
             ("keys", "API keys", ", ".join(keys) or "none yet"),
@@ -130,7 +135,7 @@ class SettingsService:
         return {"browser": saved.show_browser, "details": saved.details, "debug": saved.debug}[name]
 
     def use_model(self, role: str, provider: str = "", model: str = "") -> None:
-        """The model for one job; no model puts the job back on the one it follows."""
+        """The model for one job; with no model, Sentinel picks it again (ADR-054)."""
         self._providers.set_routes(role, [f"{provider}:{model}"] if model else [])
 
     def stamp(self, project: str) -> str:
