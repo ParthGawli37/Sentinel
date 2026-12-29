@@ -242,3 +242,42 @@ def test_a_run_reads_plainly_on_screen(make_tasks: MakeTasks) -> None:
         screen.publish(event)
     text = out.getvalue()
     assert "http_get" not in text and "ev_" not in text and "{" not in text
+
+
+def test_esc_during_a_batch_of_calls_stops_before_the_next_one(make_tasks: MakeTasks) -> None:
+    """The model may send many calls at once; Esc after the first stops the rest."""
+    from sentinel.ports import ProgressEvent
+
+    token = CancellationToken()
+
+    class _EscAfterFirst(RecordingProgressSink):
+        def publish(self, event: ProgressEvent) -> None:
+            super().publish(event)
+            if event.kind == "step.finished":
+                token.cancel("stopped by a person (Esc)")
+
+    batch = [call("http_get", url="https://demo.test/") for _ in range(3)]
+    tasks = make_tasks(FakeLLM(["plan", batch, call("finish", summary="s", passed=True)]))
+    result = tasks.run(
+        "demo",
+        "Check it",
+        approvals=HeadlessApprovalPort(),
+        sink=_EscAfterFirst(),
+        cancel=token,
+    )
+    assert result.status is TaskStatus.CANCELLED
+    assert [s.tool for s in tasks.detail("demo", result.task_id).steps] == ["http_get"]
+
+
+def test_a_reworded_reason_does_not_hide_a_repeated_action(make_tasks: MakeTasks) -> None:
+    """ADR-049: the reason is not part of the loop check, and the model cannot aim by saved
+    locators (that is for replays)."""
+    again = [
+        call("http_get", url="https://demo.test/", why=f"reason {n}", at={}) for n in range(12)
+    ]
+    llm = FakeLLM(["1. Open the home page", *again, call("finish", summary="Done.", passed=True)])
+    tasks, result, sink = _run(make_tasks, llm)
+    assert any("skipped: tried the same thing" in str(e.data) for e in sink.events)
+    steps = tasks.detail("demo", result.task_id).steps
+    assert len([s for s in steps if s.tool == "http_get"]) < 12
+    assert not any('"at"' in s.arguments for s in steps)

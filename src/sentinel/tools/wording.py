@@ -27,6 +27,8 @@ PLAIN: dict[str, str] = {
     "browser_scroll": "Scroll the page",
     "browser_upload": "Upload a file",
     "browser_dialogs": "Set how pop-up dialogs are answered",
+    "browser_windows": "Switch browser window",
+    "browser_right_click": "Right-click to open a menu",
     "browser_login": "Log in with the saved test account",
     "android_install": "Install the app",
     "android_launch": "Start the app",
@@ -36,6 +38,7 @@ PLAIN: dict[str, str] = {
     "android_key": "Press {key} on the phone",
     "android_swipe": "Swipe {direction}",
     "http_get": "Fetch {url}",
+    "web_search": "Look up online: {question}",
     "remember": "Note for next time: {text}",
     "save_workflow": "Write down the workflow of {module}",
     "save_navigation": "Save the navigation map in order",
@@ -43,6 +46,7 @@ PLAIN: dict[str, str] = {
     "record_finding": "Problem found: {title}",
     "save_test_case": "Write test case: {title}",
     "case_result": "Test case result: {status}",
+    "ask_person": "Ask you: {question}",
     "finish": "Finish and report",
 }
 

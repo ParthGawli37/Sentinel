@@ -2,7 +2,7 @@
 
 Models do not always follow style rules, so the screen gets a deterministic clean-up:
 JSON tool calls become nothing, tool names become plain verbs, element numbers and
-evidence IDs go (they stay in logs and reports). URLs, finding IDs (fd_...), test case
+evidence IDs go (they stay in logs and reports). URLs, bug codes (BUG-01), test case
 IDs (TC-..) and task IDs stay, because people type them.
 """
 
@@ -11,6 +11,9 @@ from __future__ import annotations
 import re
 
 _FENCED_JSON = re.compile(r"```(?:json)?\s*\{.*?\}\s*```", re.DOTALL)
+_CODE = re.compile(
+    r"(^[ \t]*```(?!(?:json)?\s*\{)[^\n]*\n.*?^[ \t]*```[ \t]*$)", re.DOTALL | re.MULTILINE
+)
 _TOOL_JSON_LINE = re.compile(
     r"^\s*\{\s*\"(?:tool|name|function|arguments|args)\".*\}\s*,?\s*$", re.MULTILINE
 )
@@ -35,6 +38,8 @@ _TOOL_WORDS = {
     "browser_scroll": "scroll",
     "browser_upload": "upload",
     "browser_dialogs": "answer dialogs",
+    "browser_windows": "switch window",
+    "browser_right_click": "right-click",
     "browser_login": "log in",
     "android_tap": "tap",
     "android_type": "type",
@@ -62,6 +67,12 @@ def clean_text(text: str) -> str:
     evidence IDs. Leaves URLs and the IDs people type alone."""
     if not text:
         return text
+    # Code to copy stays exactly as it was written (ADR-060).
+    parts = _CODE.split(text)
+    if len(parts) > 1:
+        return "\n".join(
+            p.strip("\n") if n % 2 else clean_text(p) for n, p in enumerate(parts) if p.strip()
+        )
     out = _FENCED_JSON.sub("", text)
     out = _TOOL_JSON_LINE.sub("", out)
     out = _EVIDENCE_LIST.sub("", out)
@@ -73,3 +84,44 @@ def clean_text(text: str) -> str:
     out = re.sub(r" +([.,;:])", r"\1", out)
     out = re.sub(r"(?<!\.)\.\.(?!\.)", ".", out)
     return _BLANKS.sub("\n\n", out).strip()
+
+
+_RULE_ROW = re.compile(r"^\|?[\s:|-]*-[\s:|-]*\|?$")
+
+
+def speakable(text: str, *, done: bool = True) -> str:
+    """Chat prose that also reads well aloud (ADR-041): a table becomes one line per row
+    ("0: below the minimum, should reject"), a heading becomes a line that ends with ":",
+    and bold marks go. With
+    ``done=False`` the text is still being written: whatever could still change (the last
+    word, an unfinished table row) is held back, so each result starts with the last."""
+    if not done:
+        text = text[: max(text.rfind(" "), text.rfind("\n")) + 1]
+    lines = text.split("\n")
+    out: list[str] = []
+    code = False
+    for i, line in enumerate(lines):
+        row = line.strip()
+        if row.startswith("```") or code:  # code to copy: not a sign is changed
+            code = code != row.startswith("```")
+            out.append(line)
+            continue
+        if not row.startswith("|"):
+            words = re.sub(r"^\s*#+\s+", "", line).replace("**", "")
+            if words != line.replace("**", "") and (done or i + 1 < len(lines)):
+                words = words.rstrip(" :") + ":"
+            out.append(words)
+            continue
+        ended = done or i + 1 < len(lines)  # this row is complete
+        after = lines[i + 1].strip() if i + 1 < len(lines) else ""
+        after_known = done or i + 2 < len(lines)
+        if not ended or not after_known:
+            break
+        if _RULE_ROW.match(row) or (after.startswith("|") and _RULE_ROW.match(after)):
+            continue  # the ruler, and the header above it
+        cells = [c.strip().replace("**", "") for c in row.strip("|").split("|")]
+        cells = [c for c in cells if c]
+        out.append(
+            cells[0] + (": " + ", ".join(cells[1:]) if len(cells) > 1 else "") if cells else ""
+        )
+    return "\n".join(out)

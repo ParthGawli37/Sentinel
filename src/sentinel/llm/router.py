@@ -112,7 +112,10 @@ class Router:
         health: RouteHealth | None = None,
         hedge_after: float = HEDGE_AFTER,
         tier: Callable[[str], int | None] | None = None,
+        patience: float | None = None,
     ) -> None:
+        """``patience``: never wait longer than this for a first word before asking the
+        next route too, however slow the model usually is (quick replies, ADR-054)."""
         if not chain:
             raise ValueError("a router needs at least one route")
         self._chain = chain
@@ -120,14 +123,25 @@ class Router:
         self._on_backup = on_backup  # (primary, the backup that answered)
         self._health = health or RouteHealth()
         self._hedge_after = hedge_after
+        self._patience = patience
         self._tier: Callable[[str], int | None] = tier or _no_tier
         self.answered = ""
+        self.spoke = ""
 
     @property
     def labels(self) -> list[str]:
         return [label for label, _ in self._chain]
 
-    def complete(self, messages: list[Message], tools: list[ToolSchema]) -> Completion:
+    def complete(
+        self,
+        messages: list[Message],
+        tools: list[ToolSchema],
+        on_text: Callable[[str], None] | None = None,
+    ) -> Completion:
+        """``on_text``: called with the answer's text as it is written, from the first
+        route that starts writing; ``spoke`` names that route (ADR-040)."""
+        self.spoke = ""
+        speaking = threading.Lock()
         up = [r for r in self._chain if not self._health.is_down(r[0])]
         order = up + [r for r in self._chain if r not in up]
         errors: list[str] = []
@@ -154,7 +168,16 @@ class Router:
                     stats.record(label, time.monotonic() - began)
                 req.first.set()
 
-            running[pool.submit(req.call, messages, tools, on_first)] = req
+            def heard(text: str, label: str = label) -> None:
+                with speaking:
+                    if not self.spoke:
+                        self.spoke = label  # the first route to write is the one shown
+                    if self.spoke != label or on_text is None:
+                        return
+                on_text(text)
+
+            live = heard if on_text is not None else None
+            running[pool.submit(req.call, messages, tools, on_first, live)] = req
 
         def drop(fut: Future[Completion]) -> None:
             running.pop(fut).abandon()
@@ -168,6 +191,8 @@ class Router:
                 hedge = held is None and nxt < len(order) and not newest.first.is_set()
                 # Wait about as long as this model usually takes to start answering.
                 patience = stats.wait_for(newest.label, self._hedge_after)
+                if self._patience is not None:
+                    patience = min(patience, self._patience)
                 done, _ = wait(
                     list(running),
                     timeout=patience if hedge else None,
@@ -267,10 +292,14 @@ class _Request:
         self._counted = False
 
     def call(
-        self, messages: list[Message], tools: list[ToolSchema], on_first: Callable[[], None]
+        self,
+        messages: list[Message],
+        tools: list[ToolSchema],
+        on_first: Callable[[], None],
+        on_text: Callable[[str], None] | None = None,
     ) -> Completion:
         try:
-            result = _call(self.client, messages, tools, on_first, self.stop)
+            result = _call(self.client, messages, tools, on_first, self.stop, on_text)
         except AbandonedError as exc:
             with self._lock:
                 self._count(exc.usage.input_tokens, exc.usage.output_tokens, True,
@@ -312,10 +341,15 @@ def _call(
     tools: list[ToolSchema],
     on_first: Callable[[], None],
     stop: StopSignal,
+    on_text: Callable[[str], None] | None = None,
 ) -> Completion:
     stream: Any = getattr(client, "complete_streaming", None)
     if callable(stream):
-        return cast(Completion, stream(messages, tools, on_first, stop))
+        if on_text is None:
+            return cast(Completion, stream(messages, tools, on_first, stop))
+        return cast(Completion, stream(messages, tools, on_first, stop, on_text))
     result = client.complete(messages, tools)  # cannot be stopped; counted when it ends
     on_first()
+    if on_text is not None and result.message.content:
+        on_text(result.message.content)
     return result

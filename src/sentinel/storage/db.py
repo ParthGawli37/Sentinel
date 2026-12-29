@@ -124,6 +124,32 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     text TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS talk_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic TEXT NOT NULL,
+    text TEXT NOT NULL,
+    state TEXT NOT NULL,
+    message INTEGER NOT NULL,
+    said TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    ended INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS talk_read (
+    id INTEGER PRIMARY KEY,
+    seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ideas (
+    number INTEGER PRIMARY KEY,
+    data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS documents (
+    kind TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    change TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (kind, version)
+);
 CREATE TABLE IF NOT EXISTS workflows (
     module TEXT PRIMARY KEY,
     url TEXT NOT NULL,
@@ -134,6 +160,17 @@ CREATE TABLE IF NOT EXISTS workflows (
     actions TEXT NOT NULL,
     task_id TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS locators (
+    page TEXT NOT NULL,
+    name TEXT NOT NULL,
+    locators TEXT NOT NULL,
+    strength TEXT NOT NULL,
+    uses INTEGER NOT NULL DEFAULT 0,
+    healed TEXT NOT NULL DEFAULT '',
+    last_task TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (page, name)
 );
 CREATE TABLE IF NOT EXISTS nav_items (
     seq INTEGER PRIMARY KEY,
@@ -186,6 +223,13 @@ CREATE TABLE IF NOT EXISTS audit (
 ADDED_COLUMNS = [
     ("test_cases", "scenario", "TEXT NOT NULL DEFAULT ''"),
     ("test_cases", "ref", "TEXT NOT NULL DEFAULT ''"),
+    ("test_cases", "role", "TEXT NOT NULL DEFAULT ''"),  # the role login it runs as
+    ("workflows", "roles", "TEXT NOT NULL DEFAULT '[]'"),  # ADR-033: whom
+    ("workflows", "rules", "TEXT NOT NULL DEFAULT '[]'"),  # rules and messages seen
+    ("workflows", "handoffs", "TEXT NOT NULL DEFAULT '[]'"),  # ADR-056: who acts next
+    ("workflows", "usage", "TEXT NOT NULL DEFAULT '[]'"),  # when, why and how, per role
+    ("findings", "number", "INTEGER NOT NULL DEFAULT 0"),  # ADR-044: BUG-01
+    ("findings", "same_as", "TEXT NOT NULL DEFAULT ''"),  # the first record of the same bug
 ]
 
 
@@ -212,6 +256,13 @@ class Database:
     def execute(self, sql: str, params: Sequence[Any] = ()) -> None:
         with self._cursor() as cur:
             cur.execute(sql, params)
+
+    def execute_many(self, sql: str, rows: Sequence[Sequence[Any]]) -> None:
+        """One statement for many rows, in one transaction."""
+        if not rows:
+            return
+        with self._cursor() as cur:
+            cur.executemany(sql, rows)
 
     def query(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
         with self._cursor() as cur:

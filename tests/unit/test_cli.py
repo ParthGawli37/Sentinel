@@ -11,7 +11,14 @@ from sentinel.interfaces.cli import app as cli
 from sentinel.llm import FakeLLM, LLMClient
 from sentinel.llm.fake import call
 from sentinel.ports import ProgressSink
-from sentinel.services import ChatService, QAService, ScheduleService, TaskService, build_services
+from sentinel.services import (
+    ChatService,
+    QAService,
+    ScheduleService,
+    Services,
+    TaskService,
+    build_services,
+)
 from sentinel.tools import Toolkit, finish_tool, http_get_tool
 from sentinel.workspace.keys import MemoryKeyStore
 from sentinel.workspace.logins import LoginStore
@@ -75,6 +82,22 @@ def test_chat_login_is_asked_hidden_and_never_echoed(
     assert "Login saved." in out.output and "fake-pass-9" not in out.output
     assert "Saved login removed." in out.output and "No saved login" in out.output
     assert "Both a user name and a password are needed." in out.output
+
+
+def test_chat_login_role_keeps_the_login_saved_before(
+    home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
+    _with_fake(monkeypatch, home, http, FakeLLM([]))
+    out = runner.invoke(
+        cli.app,
+        ["chat", "-p", "demo"],
+        input="/login\nroot\nfake-pass-7\n/login Super Admin\n\n\n/logout Super Admin\n/exit\n",
+    )
+    assert out.exit_code == 0, out.output
+    assert "Use the login already saved (root) as Super Admin?" in out.output
+    assert "Kept as the Super Admin login." in out.output and "fake-pass-7" not in out.output
+    assert "Super Admin: root" in " ".join(out.output.split())
 
 
 def test_version() -> None:
@@ -284,7 +307,7 @@ def test_chat_command(home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyP
     )
     assert out.exit_code == 0, out.output
     assert "No runs yet" in out.output and "passed: Home page loads." in out.output
-    assert "[done]" in out.output and "Bye." in out.output
+    assert "√ done" in out.output and "Bye." in out.output
     again = runner.invoke(cli.app, ["chat", "-p", "demo", "--resume"], input="")
     assert "check home" in again.output and "Bye." in again.output
 
@@ -294,42 +317,154 @@ def test_bare_sentinel_start_screen_setup_and_numbers(
 ) -> None:
     runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
     _with_fake(monkeypatch, home, http, FakeLLM([]))
-    # provider 1, empty key (skipped), then pick option 1 (open demo), then 2 (status)
-    out = runner.invoke(cli.app, [], input="1\n\n1\n2\n9\n/exit\n")
+    # provider 1, empty key (skipped), then pick option 1 (open demo), then /status
+    out = runner.invoke(cli.app, [], input="1\n\n1\n/status\n9\n/exit\n")
     assert out.exit_code == 0, out.output
-    assert "███" in out.output and "No model key is saved" in out.output
+    assert "▀▀▀▀" in out.output and "No model key is saved" in out.output
     assert "Skipped" in out.output and "Add a key first" in out.output
-    assert "-> Open demo (https://demo.test)" in out.output
-    assert "Project demo. No saved login yet" in out.output and "What should I do?" in out.output
+    assert "-> Open demo" in out.output
+    assert "Ready" in out.output and "Project" in out.output  # the start box (ADR-050)
+    assert "Save a test login?" in out.output and "1) Save a test login" not in out.output
     assert "No runs yet." in out.output
-    assert "★ recommended" in out.output and "Bye." in out.output
+    assert "(my pick)" in out.output and "Bye." in out.output
 
 
 def test_setup_saves_key_and_models(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     services = build_services(home, {})
     monkeypatch.setattr(cli, "_services", lambda headless=True: services)
-    monkeypatch.setattr(services.providers, "list_models", lambda _p: ["x/nemotron-a", "y/b"])
-    out = runner.invoke(cli.app, [], input="2\ngsk-abcdefghijklmnop\n\n7\n1\n1\n/exit\n")
+    monkeypatch.setattr(services.providers, "list_models", lambda _p: ["x/big-300b", "y/quick-20b"])
+    out = runner.invoke(cli.app, [], input="2\ngsk-abcdefghijklmnop\n/exit\n")
     assert out.exit_code == 0, out.output
-    assert "Saved in the OS keyring" in out.output and "1) x/nemotron-a" in out.output
-    assert "Type a number from 1 to 2" in out.output
-    assert services.providers.routes() == {
-        "planner": ["groq:x/nemotron-a"],
-        "actor": ["groq:x/nemotron-a"],
-        "backup": [],
-    }
+    assert "Saved in the OS keyring" in out.output
+    assert "I picked these models for you" in out.output  # nobody is asked for a model
+    assert services.providers.routes()["planner"] == ["groq:x/big-300b"]
+    assert services.providers.routes()["chat"] == ["groq:y/quick-20b"]
 
 
-def test_logo_face_beside_the_word_or_above_it(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_key_is_added_and_removed_in_the_chat(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keys = MemoryKeyStore({"nim": "nvapi-first-key-0001"})
+    services = build_services(home, {}, keys=keys)
+    services.providers.set_routes("actor", ["nim:a"])
+    services.providers.set_routes("planner", ["nim:a"])
+    monkeypatch.setattr(cli, "_services", lambda headless=True: services)
+    monkeypatch.setattr(services.providers, "list_models", lambda _p: ["m1", "m2"])
+    typed = [
+        "add a groq key", "gsk_abcdefgh12345678",
+        "/keys", "3", "",  # looked, then nothing typed
+        "/keys nosuch",
+        "remove the nvidia key",
+        "bye",
+    ]  # fmt: skip
+    out = runner.invoke(cli.app, [], input="\n".join(typed) + "\n")
+    assert out.exit_code == 0, out.output
+    assert "groq answered: 2 models" in out.output and "Nothing changed." in out.output
+    assert "Unknown provider" in out.output and "Key removed." in out.output
+    assert keys.values == {"groq": "gsk_abcdefgh12345678"}
+    assert "gsk_abcdefgh12345678" not in out.output
+
+
+def test_settings_mode_changes_then_restarts_into_the_same_chat(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keys = MemoryKeyStore({"nim": "nvapi-first-key-0001"})
+    starts: list[Services] = []
+
+    def fresh(headless: bool | None = True) -> Services:
+        services = build_services(home, {}, keys=keys)
+        monkeypatch.setattr(services.providers, "list_models", lambda _p: ["m1", "m2"])
+        starts.append(services)
+        return services
+
+    monkeypatch.setattr(cli, "_services", fresh)
+    fresh().providers.set_routes("actor", ["nim:a"])
+    runner.invoke(cli.app, ["project", "create", "demo", "--url", "https://demo.test"])
+    typed = [
+        "open demo",
+        "/settings",
+        "test the login page",  # work is for the chat
+        "4",  # browser: flip it
+        "2", "3", "", "2",  # the chat's model: any name, the second one
+        "my groq key is gsk_abcdefgh12345678",
+        "turn on technical details",
+        "done",
+        "/exit",
+    ]  # fmt: skip
+    starts.clear()
+    out = runner.invoke(cli.app, [], input="\n".join(typed) + "\n")
+    assert out.exit_code == 0, out.output
+    assert "Settings mode" in out.output and "That is work for the chat" in out.output
+    assert "Restarting Sentinel" in out.output and out.output.count("▀▀▀▀") >= 2
+    before, after = out.output.split("Restarting Sentinel")
+    assert "Browser window" in before and "Browser window" not in after
+    home_now = starts[-1].chat.home()
+    assert home_now.show_browser and home_now.routes["chat"][0] == "nim:m2"
+    assert home_now.keys == ["nim", "groq"]
+    assert "you (demo) >" in after  # the same project, the same chat
+    assert "Bye." in after and "gsk_abcdefgh12345678" not in out.output
+    assert len(starts) == 3  # the log at start-up, the chat, the restarted chat
+    assert cli.DETAILS.is_set()
+    cli.DETAILS.clear()
+
+
+def test_several_role_logins_are_added_in_settings_and_picked_by_name(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keys = MemoryKeyStore({"nim": "nvapi-first-key-0001"})
+    build_services(home, {}, keys=keys).providers.set_routes("actor", ["nim:a"])
+    monkeypatch.setattr(cli, "_services", lambda headless=True: build_services(home, {}, keys=keys))
+    runner.invoke(
+        cli.app, ["project", "create", "demo", "--url", "https://demo.test", "--env", "staging"]
+    )
+    typed = [
+        "/settings",
+        "3", "1",  # logins; no site is open, so it asks which one
+        "Super Admin", "root@demo.test", "pw-root-1", "",
+        "Society Manager", "asha@demo.test", "pw-asha-1", "",
+        "",  # no more roles
+        "done",
+        "open demo",
+        "login as tenant", "tim@demo.test", "pw-tim-1", "",
+        "n",  # it went on by itself and asked before logging in
+        "/exit",
+    ]  # fmt: skip
+    out = runner.invoke(cli.app, [], input="\n".join(typed) + "\n")
+    assert out.exit_code == 0, out.output
+    logins = LoginStore(keys)
+    saved = [logins.get("demo", r) for r in ("Super Admin", "Society Manager", "Tenant")]
+    users = [got.username for got in saved if got]
+    assert users == ["root@demo.test", "asha@demo.test", "tim@demo.test"]
+    assert "in order as Tenant" in " ".join(out.output.split())
+    assert "pw-asha-1" not in out.output and "Bye." in out.output
+
+
+def test_leaving_settings_with_nothing_changed_goes_straight_back(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    services = build_services(home, {}, keys=MemoryKeyStore({"nim": "nvapi-first-key-0001"}))
+    services.providers.set_routes("actor", ["nim:a"])
+    monkeypatch.setattr(cli, "_services", lambda headless=True: services)
+    out = runner.invoke(cli.app, [], input="/settings\n1\n\ndone\n/exit\n")
+    assert out.exit_code == 0, out.output
+    assert "Nothing changed. Back to the chat." in out.output
+    assert "Restarting" not in out.output and "Bye." in out.output
+
+
+def test_logo_face_only_when_there_is_room() -> None:
     from rich.console import Console
 
-    for width, beside in ((120, True), (80, False)):
-        out = Console(width=width, record=True, file=io.StringIO())
-        monkeypatch.setattr(cli, "console", out)
-        cli._logo()  # type: ignore[attr-defined]
-        lines = out.export_text().splitlines()
-        assert len(lines) == (10 if beside else 15)
-        assert "▄▄▄▄▀▀▀▄▄▄▄" in lines[4] and (("██████" in lines[2]) is beside)
+    from sentinel.interfaces.cli import logo
+
+    for art in (logo.FACE, logo.WORDMARK):  # a crooked row would bend the drawing
+        assert len({len(row) for row in art.strip("\n").splitlines()}) == 1
+    for width, rows in ((120, 13), (80, 5), (40, 1)):
+        out = io.StringIO()
+        logo.show(Console(file=out, width=width))
+        lines = out.getvalue().rstrip("\n").splitlines()
+        assert len(lines) == rows and max(map(len, lines)) <= width
+        # only signs the usual Windows cmd fonts have
+        assert set("".join(lines)) <= set(" █▀▄SENTIL")
 
 
 def test_several_picks_in_one_line() -> None:
@@ -342,37 +477,49 @@ def test_several_picks_in_one_line() -> None:
     assert picks("run 2", 3) == []
 
 
-def test_start_screen_lists_the_skills() -> None:
-    from rich.console import Console
-
-    out = Console(width=120, record=True, file=io.StringIO())
-    out.print(cli._skills_panel())  # type: ignore[attr-defined]
-    text = out.export_text()
-    assert "Skills: type one instead of a long message" in text
-    for command in ("/auto A, B", "/qa AREA", "/export excel|word", "/login", "/explore"):
-        assert command in text
-
-
-def test_typing_a_slash_suggests_the_skills() -> None:
+def test_a_slash_lists_only_the_settings() -> None:
     from prompt_toolkit.completion import CompleteEvent
     from prompt_toolkit.document import Document
 
-    completer = cli.SkillCompleter()  # type: ignore[attr-defined]
+    from sentinel.services.typeahead import TypeAhead
 
-    def shown(text: str) -> list[tuple[str, str]]:
-        found = completer.get_completions(Document(text), CompleteEvent())
-        return [(c.text, c.display_text) for c in found]
+    helper = cli.LineHelper()
+    helper.ahead = TypeAhead(["verify them", "make the report"], [])
 
-    everything = shown("/")
-    assert len(everything) > 20 and ("/qa ", "/qa AREA") in everything
-    assert shown("/a") == [
-        ("/approve ", "/approve IDS|all"),
-        ("/auto ", "/auto A, B [--every MIN]"),
-        ("/auto resume", "/auto resume"),
-    ]
-    assert [t for t, _ in shown("/ex")] == ["/export ", "/explore ", "/exit"]
-    assert shown("/qa login") == [] and shown("hello") == []
-    assert cli._prompt_session() is None  # type: ignore[attr-defined]  # not a terminal in tests
+    def shown(text: str) -> list[str]:
+        return [c.text for c in helper.get_completions(Document(text), CompleteEvent())]
+
+    assert shown("/") == [
+        "/settings", "/login ", "/logout ", "/keys ", "/models", "/browser ", "/open ",
+        "/details ", "/debug ",
+    ]  # fmt: skip
+    assert shown("/lo") == ["/login ", "/logout "] and shown("/qa") == []  # testing is words
+    assert shown("") == ["verify them", "make the report"]  # ideas, with the down arrow
+    assert shown("hello") == []
+    assert cli._line_reader() is None  # type: ignore[attr-defined]  # not a terminal in tests
+
+
+@pytest.mark.parametrize(
+    ("keys", "sent"),
+    [
+        ("ver\t\r", "verify them"),  # Tab takes the grey text
+        ("ver\r", "ver"),  # Enter sends only what was typed
+        ("verfiy them\t\r", "verify them"),  # Tab takes the corrected line
+        ("verfiy them\r", "verfiy them"),
+        ("make the report\t\r", "make the report"),
+    ],
+)
+def test_tab_takes_the_guess_and_enter_never_does(keys: str, sent: str) -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from sentinel.services.typeahead import TypeAhead
+
+    ahead = TypeAhead(["verify them", "make the report"], [])
+    with create_pipe_input() as typed, create_app_session(input=typed, output=DummyOutput()):
+        typed.send_text(keys)
+        assert cli._read_line("you", cli.LineReader(), ahead) == sent  # type: ignore[attr-defined]
 
 
 def test_suite_commands(home: Path) -> None:
@@ -446,7 +593,7 @@ def test_a_run_that_breaks_does_not_close_the_chat(
     monkeypatch.setattr(real.chat, "turn", boom)
     out = runner.invoke(cli.app, ["chat", "-p", "demo"], input="/status\n/exit\n")
     assert "Something went wrong inside Sentinel (RuntimeError)" in out.output
-    assert "/logs" in out.output and "browser driver went away" not in out.output
+    assert "show me the logs" in out.output and "browser driver went away" not in out.output
     assert "You are still in the chat" in out.output and "Bye." in out.output
 
 
@@ -455,8 +602,8 @@ def test_esc_stops_a_run_after_the_current_step(monkeypatch: pytest.MonkeyPatch)
 
     from sentinel.runtime.cancellation import CancellationToken
 
-    presses = iter([False, True])
-    monkeypatch.setattr(cli, "_esc_pressed", lambda: next(presses, False))
+    presses = iter(["", "esc"])
+    monkeypatch.setattr(cli, "_keys_during_run", lambda: next(presses, ""))
     seen = threading.Event()
 
     def work(cancel: CancellationToken) -> str:
@@ -477,3 +624,49 @@ def test_the_esc_watcher_leaves_keys_alone_while_a_question_is_asked() -> None:
         assert cli._esc_pressed() is False
     finally:
         ASKING.clear()
+
+
+def test_a_line_typed_during_a_run_steers_it_and_does_not_stop_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sentinel.runtime.cancellation import CancellationToken
+
+    keys = iter(["", "typed", "said"])
+    monkeypatch.setattr(cli, "_keys_during_run", lambda: next(keys, ""))
+    token = CancellationToken()
+    cli.TYPED_AHEAD[:] = list("pick a society first")
+
+    def work(cancel: CancellationToken) -> list[str]:
+        while not cancel.waiting(0):
+            cancel.wait(0.02)
+        return cancel.hear()
+
+    def overhear(said: str) -> str:
+        token.say(said)
+        return ""
+
+    assert cli._background(work, cancel=token, overhear=overhear) == ["pick a society first"]
+    assert not token.cancelled and cli.TYPED_AHEAD == []
+
+
+def test_a_run_that_breaks_off_leaves_the_chat_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The browser died on Ctrl+C and took the run with it (28 Dec)."""
+    import asyncio
+
+    def boom(_cancel: object) -> None:
+        raise asyncio.CancelledError
+
+    with pytest.raises(cli.typer.Exit):
+        cli._background(boom)
+
+
+def test_keys_typed_during_a_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    cli.TYPED_AHEAD.clear()
+    for key in "wait\bt, check bills":
+        cli._take_key(key)  # type: ignore[attr-defined]
+    assert cli._take_key(cli.ESC) == "esc" and cli._take_key("\xe0") == ""  # type: ignore[attr-defined]
+    assert cli._take_key("\r") == "said"  # type: ignore[attr-defined]
+    assert "".join(cli.TYPED_AHEAD) == "wait, check bills"
+    monkeypatch.setattr(cli.console, "input", lambda _prompt: " now")
+    assert cli._read_line("you", None) == "wait, check bills now"  # type: ignore[attr-defined]
+    assert cli.TYPED_AHEAD == []

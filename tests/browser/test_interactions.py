@@ -70,7 +70,8 @@ def test_new_actions(session: BrowserSession, page_url: str, tmp_path: Path) -> 
     s = session.upload(_id(s.elements, "Upload"), [f])
     assert "a.txt" in s.text
     assert "scrolled to" in session.scroll(_id(s.elements, "Far away")).action
-    assert "200 pixels" in session.scroll(None, 200).action
+    assert "Nothing moved" in session.scroll(None, 200).action  # it is at the end already
+    assert "scrolled up 200 pixels" in session.scroll(None, -200).action
 
 
 def test_wrong_or_stale_ids_are_refused(session: BrowserSession, page_url: str) -> None:

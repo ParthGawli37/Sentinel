@@ -175,7 +175,7 @@ def test_nothing_can_go_on_then_resume(shop: Path) -> None:
     resumed = auto.resume("shop", sink=RecordingProgressSink())
     assert resumed.id == job.id and resumed.status is JobStatus.DONE
     assert qa.runs == 1  # design was not repeated
-    with pytest.raises(Exception, match="No stopped autonomous job"):
+    with pytest.raises(Exception, match="No stopped autopilot run"):
         auto.resume("shop", sink=RecordingProgressSink())
 
 

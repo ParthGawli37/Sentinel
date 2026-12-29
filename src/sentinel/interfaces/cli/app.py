@@ -2,55 +2,80 @@
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import re
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Iterator
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime
-from html import escape
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Annotated
 
 import typer
 from prompt_toolkit import PromptSession
-from prompt_toolkit import prompt as pt_prompt
+from prompt_toolkit.application.current import get_app
+from prompt_toolkit.auto_suggest import AutoSuggest, Suggestion
+from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion
 from prompt_toolkit.document import Document
-from prompt_toolkit.formatted_text import HTML
+from prompt_toolkit.filters import Condition
+from prompt_toolkit.formatted_text import StyleAndTextTuples
+from prompt_toolkit.history import InMemoryHistory
+from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
+from prompt_toolkit.output import ColorDepth
+from prompt_toolkit.styles import Style
 from rich.console import Console
-from rich.markdown import Markdown
 from rich.markup import escape as escape_markup
-from rich.panel import Panel
-from rich.table import Table
 
 from sentinel import __version__
 from sentinel.core.errors import SentinelError
-from sentinel.history.cases import CaseStatus, TestCase
+from sentinel.history.cases import CaseStatus, ChatMessage, TestCase
 from sentinel.history.suites import Suite
+from sentinel.interfaces.cli import logo, look
+from sentinel.interfaces.cli.look import WORKING, speaker
 from sentinel.interfaces.cli.ports import (
     ASKING,
     DETAILS,
     ConsoleApprovalPort,
     ConsoleProgressSink,
 )
+from sentinel.interfaces.cli.typed import CopyKey, typed
+from sentinel.interfaces.cli.writer import AnswerWriter
+from sentinel.llm.providers import get_provider
 from sentinel.policy import EnvClass, Permission
 from sentinel.reporting import Verification
 from sentinel.runtime.cancellation import CancellationToken
+from sentinel.runtime.quiet_keys import no_ctrl_c
 from sentinel.services import (
     CheckStatus,
     DoctorService,
     LogView,
     Services,
-    TaskResult,
     build_services,
 )
 from sentinel.services.auto import summary as auto_summary
-from sentinel.services.chat import SKILLS, ChatOption, ChatReply, command_hints
+from sentinel.services.chat import (
+    ChatOption,
+    ChatReply,
+    ChatSession,
+    Turn,
+    command_hints,
+    mask_inline_login,
+    parse_inline_login,
+    split_pick,
+)
+from sentinel.services.providers import hide_keys, provider_name, typed_keys
 from sentinel.services.qa import QaRunResult
-from sentinel.services.resume import Unfinished
+from sentinel.services.settings_mode import Switch
+from sentinel.services.typeahead import TypeAhead
+from sentinel.services.typed_login import mask_typed_password
+from sentinel.services.view import Standing, View
 
 log = logging.getLogger("sentinel.cli")
 
@@ -78,15 +103,19 @@ app.add_typer(schedule_app, name="schedule")
 app.add_typer(qa_app, name="qa")
 app.add_typer(cases_app, name="cases")
 app.add_typer(suite_app, name="suite")
-console = Console(emoji=False)  # model names like "nim:a:b" are not emoji codes
+look.wake_colours()
+# No emoji: model names like "nim:a:b" are not emoji codes.
+console = Console(emoji=False, highlight=False, theme=look.THEME)
 
 _STYLE = {CheckStatus.OK: "green", CheckStatus.WARN: "yellow", CheckStatus.MISSING: "red"}
 ProjectOpt = Annotated[str, typer.Option("--project", "-p", help="Project name.")]
 
 
-def _services(headless: bool | None = None) -> Services:
+def _services(headless: bool | None = None, *, unattended: bool = False) -> Services:
     """``headless`` None follows the saved /browser setting."""
-    return build_services(headless=headless)
+    services = build_services(headless=headless, unattended=unattended)
+    atexit.register(services.devices.close)  # the phone it opened closes with it (ADR-048)
+    return services
 
 
 def _fail(exc: SentinelError) -> typer.Exit:
@@ -102,28 +131,84 @@ HeadedOpt = Annotated[bool, typer.Option(help="Show the browser window.")]
 
 
 ESC = "\x1b"
+STOP_HINT = ("Esc" if sys.platform == "win32" else "Ctrl+C") + " stops"
+STEER_HINT = "Type to steer me  " + STOP_HINT if sys.platform == "win32" else STOP_HINT
+
+
+TYPED_AHEAD: list[str] = []  # what the person typed while a run worked (ADR-040)
+
+
+def _keys_during_run() -> str:
+    """Windows: "esc" when Esc was pressed during a run, "said" when the person finished a
+    line, "typed" while they are typing it (kept in TYPED_AHEAD), else "". While a
+    question is on screen the keys are left alone."""
+    if sys.platform != "win32" or ASKING.is_set():
+        return ""
+    import msvcrt
+
+    got = ""
+    while msvcrt.kbhit():
+        key = msvcrt.getwch()
+        if key in "\r\n" and _more_keys(msvcrt.kbhit):  # inside pasted text, not its end
+            TYPED_AHEAD.append("\n")
+            got = "typed"
+            continue
+        got = _take_key(key) or got
+        if got in ("esc", "said"):
+            break
+    return got
+
+
+def _more_keys(waiting: Callable[[], bool]) -> bool:
+    """Whether more keys follow at once: pasted text comes in one go, a person does not."""
+    if not waiting():
+        time.sleep(0.03)
+    return bool(waiting())
+
+
+def _take_key(key: str) -> str:
+    if key == ESC:
+        return "esc"
+    if key in ("\x00", "\xe0"):  # arrows and function keys come as two codes: skip
+        return ""
+    if key in "\r\n":
+        return "said" if "".join(TYPED_AHEAD).strip() else ""
+    if key == "\b":
+        if TYPED_AHEAD:
+            TYPED_AHEAD.pop()
+        return "typed"
+    if key.isprintable():
+        TYPED_AHEAD.append(key)
+        return "typed"
+    return ""
 
 
 def _esc_pressed() -> bool:
-    """Windows: was Esc pressed during a run? Keys typed while nothing is being asked are
-    read and dropped; while an approval question is on screen the keys are left alone."""
-    if sys.platform != "win32" or ASKING.is_set():
-        return False
-    import msvcrt
-
-    hit = False
-    while msvcrt.kbhit():
-        hit = msvcrt.getwch() == ESC or hit
-    return hit
+    return _keys_during_run() == "esc"
 
 
-def _background[T](work: Callable[[CancellationToken], T]) -> T:
-    """Run ``work`` in a thread. Esc (Windows) or Ctrl+C stops it after the current step.
+@contextmanager
+def _ctrl_c_copies() -> Iterator[None]:
+    """At a Windows keyboard Ctrl+C is for copying and never stops or closes anything
+    (ADR-063): Esc and "stop" do. Elsewhere it stays the key that stops a run."""
+    if not sys.stdin.isatty():
+        yield
+        return
+    with no_ctrl_c():
+        yield
 
-    Esc is the gentle stop: only Sentinel sees it. Ctrl+C reaches every program in the
-    window (the browser driver and the launcher too), so on Windows it is the "quit now"
-    key; Esc keeps the browser and the chat alive."""
-    cancel = CancellationToken()
+
+def _background[T](
+    work: Callable[[CancellationToken], T],
+    *,
+    cancel: CancellationToken | None = None,
+    overhear: Callable[[str], str] | None = None,
+) -> T:
+    """Run ``work`` in a thread. Esc (Windows) or Ctrl+C (elsewhere) stops it: at once while a model
+    is thinking, else after the current step. ``overhear`` gets each line the person types
+    meanwhile and returns what to tell them (ADR-061); without it the line waits for the
+    next prompt."""
+    cancel = cancel or CancellationToken()
     outcome: list[T | SentinelError] = []
 
     def target() -> None:
@@ -136,24 +221,50 @@ def _background[T](work: Callable[[CancellationToken], T]) -> T:
             outcome.append(
                 SentinelError(
                     f"Something went wrong inside Sentinel ({type(exc).__name__}). "
-                    "The details are in the log: type /logs to see them."
+                    'The details are in the log: say "show me the logs".'
                 )
             )
+        except BaseException:  # the browser went away in the middle of a step
+            log.exception("A run broke off")
 
-    worker = threading.Thread(target=target, daemon=True)
-    worker.start()
-    if sys.platform == "win32":
-        console.print("[dim]Esc: stop after this step.[/]")
-    try:
-        while worker.is_alive():
-            worker.join(0.2)
-            if not cancel.cancelled and _esc_pressed():
-                console.print("[yellow]Stopping after the current step...[/]")
-                cancel.cancel("stopped by a person (Esc)")
-    except KeyboardInterrupt:
-        console.print("[yellow]Cancelling after the current step... (Ctrl+C again to quit)[/]")
-        cancel.cancel()
-        worker.join()
+    done = threading.Event()
+
+    def until_done() -> None:
+        try:
+            target()
+        finally:
+            done.set()
+
+    # Not worker.join(): on Python 3.12, Ctrl+C during a join marks the thread as ended while
+    # it goes on, so the run kept writing over the prompt of the next message (28 Dec).
+    worker = threading.Thread(target=until_done, daemon=True)
+    with _ctrl_c_copies(), WORKING.on(console, STEER_HINT if overhear else STOP_HINT):
+        worker.start()
+        if sys.platform == "win32" and not WORKING.shown:
+            console.print("[dim]Esc: stop after this step.[/]")
+        try:
+            while not done.wait(0.1):
+                key = "" if cancel.cancelled else _keys_during_run()
+                if key == "esc":
+                    console.print("[yellow]Stopping...[/]")
+                    WORKING.stopping = True
+                    cancel.cancel("stopped by a person (Esc)")
+                elif key == "said" and overhear is not None:
+                    said = "".join(TYPED_AHEAD).strip()
+                    TYPED_AHEAD.clear()
+                    console.print(f"{speaker('you')} {escape_markup(_masked(said))}")
+                    if note := overhear(said):
+                        console.print(f"[yellow]{escape_markup(note)}[/]")
+                    WORKING.stopping = cancel.cancelled
+                if overhear is not None:
+                    WORKING.typing = _masked(" ".join("".join(TYPED_AHEAD).split("\n")))
+        except KeyboardInterrupt:
+            if not ASKING.is_set():  # at a question Ctrl+C is the answer no
+                console.print("[yellow]Stopping... (Ctrl+C again to quit)[/]")
+            WORKING.stopping = True
+            cancel.cancel("stopped by a person (Ctrl+C)")
+            while not done.wait(0.1):  # short waits: Windows hears Ctrl+C only between them
+                pass
     if not outcome:
         raise typer.Exit(code=2)
     result = outcome[0]
@@ -172,7 +283,7 @@ def version() -> None:
 def doctor() -> None:
     """Check this machine for everything Sentinel's capabilities need."""
     report = DoctorService().check()
-    table = Table(title=f"Sentinel doctor ({report.platform})")
+    table = look.table(title=f"Sentinel doctor ({report.platform})")
     for col in ("Check", "Status", "Detail", "Needed for"):
         table.add_column(col)
     for c in report.checks:
@@ -219,7 +330,7 @@ def project_target(
 @project_app.command("list")
 def project_list() -> None:
     """List projects and their targets."""
-    table = Table("Project", "Targets")
+    table = look.table("Project", "Targets")
     for p in _services().projects.list():
         targets = "\n".join(f"{t.name}: {t.url} ({t.env.value})" for t in p.targets)
         table.add_row(p.name, targets or "-")
@@ -229,7 +340,7 @@ def project_list() -> None:
 @app.command()
 def providers() -> None:
     """Show model providers and whether their API key is set."""
-    table = Table("Provider", "Key", "Endpoint")
+    table = look.table("Provider", "Key", "Endpoint")
     for p in _services().providers.status():
         key = (
             f"[green]set[/] ({p.key_source})"
@@ -256,7 +367,7 @@ def keys_set(
 @keys_app.command("list")
 def keys_list() -> None:
     """Show where each provider's key comes from. Never shows the key itself."""
-    table = Table("Provider", "Key from")
+    table = look.table("Provider", "Key from")
     for p in _services().providers.status():
         table.add_row(p.name, p.key_source or "[red]missing[/]")
     console.print(table)
@@ -289,7 +400,7 @@ def models_list(
 
 @models_app.command("use")
 def models_use(
-    role: Annotated[str, typer.Argument(help="planner, actor or backup.")],
+    role: Annotated[str, typer.Argument(help="planner, actor, chat or backup.")],
     routes: Annotated[
         list[str],
         typer.Argument(help="One or more provider:model, in order, separated by spaces."),
@@ -298,8 +409,9 @@ def models_use(
         bool, typer.Option("--add", help="Add to the role's models instead of replacing them.")
     ] = False,
 ) -> None:
-    """Set a role's models, in order. This replaces the role's list, so give every model in
-    one go (e.g. `models use backup nim:ID1 nim:ID2 groq:ID3`), or use --add."""
+    """Set a role's models by hand, in order. Not needed: Sentinel picks the models itself
+    (`sentinel models auto` goes back to that). This replaces the role's list, so give every
+    model in one go (e.g. `models use backup nim:ID1 nim:ID2 groq:ID3`), or use --add."""
     try:
         providers = _services().providers
         saved = providers.set_routes(role, routes, add=add)
@@ -312,6 +424,21 @@ def models_use(
             f"[yellow]Warning: {route} is not in the {provider} model list. "
             f"Check the ID with `sentinel models list {provider}`.[/yellow]"
         )
+
+
+@models_app.command("auto")
+def models_auto() -> None:
+    """Let Sentinel pick the models: it looks up what your keys offer, tests the promising
+    ones and gives each kind of work the model that fits (ADR-054)."""
+    providers = _services().providers
+    providers.pick_for_me()
+    if not providers.discover(force=True):
+        console.print("No models found. Is a key saved? See `sentinel keys set nim`.")
+        raise typer.Exit(code=1)
+    if todo := providers.untested():
+        console.print(f"Testing {len(todo)} model(s). This can take some minutes...")
+        providers.tune()
+    _print_models(_services())
 
 
 @models_app.command("tier")
@@ -330,7 +457,7 @@ def models_tier(
 @models_app.command("rank")
 def models_rank() -> None:
     """Your models by skill tier (measured), with their score, speed and failure rate."""
-    table = Table("Tier", "Score", "Model", "Roles", "Start", "Slow", "Calls", "Fails")
+    table = look.table("Tier", "Score", "Model", "Roles", "Start", "Slow", "Calls", "Fails")
     table.columns[2].overflow = "fold"  # show the whole model name, over two lines if needed
     secs = lambda v: f"{v:.1f} s" if v is not None else "-"  # noqa: E731
     ranked = _services().providers.rank()
@@ -408,39 +535,17 @@ def run(
 ) -> None:
     """Run a QA task: plan, act through tools, collect evidence, report."""
     services = _services(headless=False if headed else None)
-    cancel = CancellationToken()
-    outcome: list[TaskResult | SentinelError] = []
-
-    def work() -> None:
-        try:
-            outcome.append(
-                services.tasks.run(
-                    project,
-                    instruction,
-                    approvals=ConsoleApprovalPort(console, assume_no=no_input),
-                    sink=ConsoleProgressSink(console),
-                    cancel=cancel,
-                    grants=allow or [],
-                    max_steps=max_steps,
-                )
-            )
-        except SentinelError as exc:
-            outcome.append(exc)
-
-    worker = threading.Thread(target=work, daemon=True)
-    worker.start()
-    try:
-        while worker.is_alive():
-            worker.join(0.2)
-    except KeyboardInterrupt:
-        console.print("[yellow]Cancelling after the current step... (Ctrl+C again to quit)[/]")
-        cancel.cancel()
-        worker.join()
-    result = outcome[0] if outcome else None
-    if isinstance(result, SentinelError):
-        raise _fail(result)
-    if result is None:
-        raise typer.Exit(code=2)
+    result = _background(
+        lambda cancel: services.tasks.run(
+            project,
+            instruction,
+            approvals=ConsoleApprovalPort(console, assume_no=no_input),
+            sink=ConsoleProgressSink(console),
+            cancel=cancel,
+            grants=allow or [],
+            max_steps=max_steps,
+        )
+    )
     colour = {"done": "green", "cancelled": "yellow"}.get(result.status.value, "red")
     verdict = "" if result.passed is None else (" PASSED" if result.passed else " FOUND ISSUES")
     console.print(
@@ -461,7 +566,7 @@ def status(project: ProjectOpt, limit: int = 20) -> None:
         tasks = _services().tasks.list(project, limit)
     except SentinelError as exc:
         raise _fail(exc) from exc
-    table = Table("Task", "Status", "Updated", "Instruction")
+    table = look.table("Task", "Status", "Updated", "Instruction")
     for t in tasks:
         table.add_row(t.id, t.status.value, t.updated_at[:19], t.instruction[:60])
     console.print(table)
@@ -477,13 +582,13 @@ def show(task_id: str, project: ProjectOpt) -> None:
     console.print(f"[bold]{d.task.id}[/] {d.task.status.value}: {d.task.instruction}")
     if d.task.plan:
         console.print(f"\n[bold]Plan[/]\n{d.task.plan}")
-    steps = Table("#", "Tool", "Decision", "OK", "Evidence")
+    steps = look.table("#", "Tool", "Decision", "OK", "Evidence")
     for s in d.steps:
         steps.add_row(
             str(s.seq), s.tool, s.decision, "yes" if s.ok else "no", ", ".join(s.evidence_ids)
         )
     console.print(steps)
-    ev = Table("Evidence", "Kind", "Type", "Bytes", "SHA-256")
+    ev = look.table("Evidence", "Kind", "Type", "Bytes", "SHA-256")
     for e in d.evidence:
         ev.add_row(e.id, e.kind, e.media_type, str(e.size), e.sha256[:16])
     console.print(ev)
@@ -559,9 +664,9 @@ def findings_list(
         items = _services().findings.list(project, task)
     except SentinelError as exc:
         raise _fail(exc) from exc
-    table = Table("Finding", "Severity", "Status", "Title", "Evidence")
+    table = look.table("Finding", "Severity", "Status", "Title", "Evidence")
     for f in items:
-        table.add_row(f.id, f.severity.value, f.status.value, f.title, str(len(f.evidence_ids)))
+        table.add_row(f.code, f.severity.value, f.status.value, f.title, str(len(f.evidence_ids)))
     console.print(table)
 
 
@@ -570,7 +675,7 @@ def _set_status(project: str, finding_id: str, status: Verification, note: str) 
         f = _services().findings.set_status(project, finding_id, status, note)
     except SentinelError as exc:
         raise _fail(exc) from exc
-    console.print(f"{f.id}: {f.status.value}")
+    console.print(f"{f.code}: {f.status.value}")
 
 
 @findings_app.command("verify")
@@ -592,7 +697,7 @@ def knowledge_show(project: ProjectOpt) -> None:
         k = _services().knowledge.show(project)
     except SentinelError as exc:
         raise _fail(exc) from exc
-    pages = Table("Page", "Title", "Visits", "Last seen")
+    pages = look.table("Page", "Title", "Visits", "Last seen")
     for p in k.pages:
         pages.add_row(p.url, p.title, str(p.visits), p.last_seen[:19])
     console.print(pages)
@@ -630,11 +735,11 @@ def devices() -> None:
     if not found:
         console.print(
             "No devices. Open BlueStacks (turn on ADB in its Settings > Advanced) or start "
-            "an emulator in Android Studio. Or drag an APK into `sentinel`: it sets "
-            "BlueStacks up for you."
+            "an emulator in Android Studio. Or drag an APK into `sentinel`: it can set up "
+            "its own Android phone."
         )
         return
-    table = Table("Serial", "State", "Model", "Emulator")
+    table = look.table("Serial", "State", "Model", "Emulator")
     for d in found:
         table.add_row(d.serial, d.state, d.model, "yes" if d.emulator else "no")
     console.print(table)
@@ -670,7 +775,7 @@ def schedule_list(
         by_project = _services().schedules.list(project)
     except SentinelError as exc:
         raise _fail(exc) from exc
-    table = Table("Project", "Schedule", "Every", "Next run (UTC)", "Last", "State", "Task")
+    table = look.table("Project", "Schedule", "Every", "Next run (UTC)", "Last", "State", "Task")
     for name, items in by_project.items():
         for s in items:
             state = "on" if s.enabled else ("paused after failures" if s.failures else "paused")
@@ -721,7 +826,7 @@ def watch(
     poll: Annotated[float, typer.Option(help="Seconds between checks for due tasks.")] = 30.0,
 ) -> None:
     """Run scheduled tasks unattended until Ctrl+C. Approval prompts are denied."""
-    services = _services()
+    services = _services(unattended=True)
     stop = threading.Event()
     cancel = CancellationToken()
     console.print(
@@ -772,21 +877,27 @@ def _print_cases(cases: list[TestCase]) -> None:
     if not cases:
         console.print("No test cases yet. Write some with `sentinel qa design AREA`.")
         return
-    table = Table("Case", "Priority", "Status", "Area", "Title")
+    table = look.table("Case", "Priority", "Status", "Area", "Title")
     for c in cases:
         table.add_row(c.id, c.priority.value, c.status.value, c.area[:24], c.title)
     console.print(table)
 
 
 def _print_qa_run(result: QaRunResult) -> None:
-    table = Table("Case", "Result", "Re-check", "Actual")
     colours = {"passed": "green", "failed": "red", "blocked": "yellow", "error": "yellow"}
-    for v in result.runs:
-        st = v.run.status.value
-        table.add_row(
-            v.case.id, f"[{colours[st]}]{st}[/]", v.run.recheck.value or "-", v.run.actual[:80]
-        )
-    console.print(table)
+    for module, pages in result.by_module():
+        console.print(look.module_line(console, module))
+        for page in pages:
+            table = look.table("Case", "Result", "Re-check", "Actual", title=page.place.page)
+            for v in page.items:
+                st = v.run.status.value
+                table.add_row(
+                    v.case.id,
+                    f"[{colours[st]}]{st}[/]",
+                    v.run.recheck.value or "-",
+                    escape_markup(v.run.actual[:80]),
+                )
+            console.print(table)
     passed = sum(1 for v in result.runs if v.run.status.value == "passed")
     console.print(f"[bold]{passed} of {len(result.runs)} passed[/] (run {result.batch})")
     if result.report:
@@ -931,7 +1042,7 @@ def suite_save(
 @suite_app.command("list")
 def suite_list(project: ProjectOpt) -> None:
     """Every suite with its size and last result."""
-    table = Table("Suite", "Cases", "Modules", "Runs", "Last result")
+    table = look.table("Suite", "Cases", "Modules", "Runs", "Last result")
     for v in _services().qa.suites(project):
         last = f"{v.last_passed}/{v.last_total} passed" if v.runs else "-"
         table.add_row(
@@ -1000,7 +1111,7 @@ def suite_export(
 
 
 def _print_suite(suite: Suite) -> None:
-    table = Table("#", "Module", "Scenario", "Case", "Title")
+    table = look.table("#", "Module", "Scenario", "Case", "Title")
     for i, c in enumerate(suite.cases, 1):
         table.add_row(str(i), c.area, c.scenario, c.id, c.title)
     console.print(table)
@@ -1065,7 +1176,7 @@ def qa_recheck(finding_id: str, project: ProjectOpt, allow: AllowOpt = None) -> 
     )
     console.print(
         f"[bold {colour}]{rep.result.verdict.value}[/]: {rep.result.reason}\n"
-        f"{rep.finding.id} is now [bold]{rep.finding.status.value}[/] (replay {rep.replay_task})"
+        f"{rep.finding.code} is now [bold]{rep.finding.status.value}[/] (replay {rep.replay_task})"
     )
 
 
@@ -1162,120 +1273,181 @@ def cases_export(project: ProjectOpt) -> None:
 
 # -- chat --------------------------------------------------------------------------
 
-LOGO = r"""
- ███████ ███████ ███    ██ ████████ ██ ███    ██ ███████ ██
- ██      ██      ████   ██    ██    ██ ████   ██ ██      ██
- ███████ █████   ██ ██  ██    ██    ██ ██ ██  ██ █████   ██
-      ██ ██      ██  ██ ██    ██    ██ ██  ██ ██ ██      ██
- ███████ ███████ ██   ████    ██    ██ ██   ████ ███████ ███████"""
-
-# Sentinel's own guardian face (an original drawing): an armored faceplate with a
-# heavy brow, two glowing slit eyes ({eye} marks them) and a grille for a mouth.
-FACE = r"""
-     ▄▄▄█████████▄▄▄
-   ▄██▀▀▀▀▀▀▀▀▀▀▀▀▀██▄
-  ██  ▄▄▄▄▄▄▄▄▄▄▄▄▄  ██
-██  ██▀▀▀▄▄▄▄▄▄▄▀▀▀██  ██
-██  ██ {eye}▀▀▀{eye} ██  ██
-██  ██      █      ██  ██
-██  ▀█▄    ▐█▌    ▄█▀  ██
- ██   █▄ ▐▌▌▌▌▌▌ ▄█   ██
-  ▀█▄  ▀▀▄▄▄▄▄▄▄▀▀  ▄█▀
-     ▀▀▀▄▄▄▄▄▄▄▄▄▀▀▀"""
-EYE = "▄▄▄▄"
-
 GUIDE = (
-    "[bold]Paste a site URL[/], type a [cyan]number[/] to pick "
-    "([yellow]★[/] = recommended), use a [cyan]/skill[/] below, or just type in plain words.\n"
-    "[cyan]/help[/] every command · [cyan]/exit[/] leave · "
-    "Nothing runs until you pick it or say yes. Esc stops a run (Ctrl+C quits)."
+    "Tell me what to do in your own words, or paste a site address.\n"
+    "Tab takes the grey text. Nothing runs until you say yes."
 )
 
 
-class SkillCompleter(Completer):
-    """Type ``/`` to see every skill, ``/a`` to see the ones starting with a."""
+class LineHelper(Completer, AutoSuggest):
+    """What helps while typing (ADR-046): grey text for the rest of the line, a corrected
+    line under it, the settings after a slash, and a few ideas on an empty line (down)."""
 
     def __init__(self) -> None:
-        self._hints = command_hints()
+        self.ahead = TypeAhead([], [])
+        self._settings = command_hints()
+        self._last = ("", "")
+        self.copy = CopyKey('To close Sentinel, type "exit".')
+        self.standing: Standing | None = None  # what the status bar shows; None = no bar
+
+    def fixed(self, text: str) -> str:
+        if self._last[0] != text:  # the screen asks several times for one key
+            self._last = (text, self.ahead.fixed(text))
+        return self._last[1]
+
+    def get_suggestion(self, buffer: Buffer, document: Document) -> Suggestion | None:
+        rest = "" if document.text_after_cursor else self.ahead.rest(document.text)
+        return Suggestion(rest) if rest else None
 
     def get_completions(
         self, document: Document, complete_event: CompleteEvent
     ) -> Iterator[Completion]:
         text = document.text_before_cursor.lstrip()
+        if not text:
+            for line in self.ahead.starters:
+                yield Completion(line)
         if not text.startswith("/") or " " in text:
             return
-        for usage, what in self._hints:
+        for usage, what in self._settings:
             word, _, args = usage.partition(" ")
-            if not word.startswith(text.lower()):
-                continue
-            literal = bool(args) and args.isalpha() and args.islower()  # "/auto resume"
-            yield Completion(
-                usage if literal else word + (" " if args else ""),
-                start_position=-len(text),
-                display=usage,
-                display_meta=what,
-            )
+            if word.startswith(text.lower()):
+                yield Completion(
+                    word + (" " if args else ""),
+                    start_position=-len(text),
+                    display=usage,
+                    display_meta=what,
+                )
+
+    def under(self) -> StyleAndTextTuples | None:
+        """What is under the line being typed: the corrected line, then the status bar."""
+        app = get_app()
+        out: StyleAndTextTuples = []
+        if better := self.fixed(app.current_buffer.text):
+            out += [
+                ("class:better", "      Did you mean: "),
+                ("bold", better),
+                ("class:quiet", "   Tab = use it"),
+            ]
+        if note := self.copy.note():
+            out += [("", "\n" if better else ""), ("class:quiet", f"      {note}")]
+        if self.standing is not None:
+            left, right = look.standing_parts(self.standing)
+            room = max(20, app.output.get_size().columns - 1)
+            bar = look.bar_text(left, right, min(room, look.WIDEST))
+            out += [("", "\n\n" if better or note else "\n"), ("class:bar", bar)]
+        return out or None
+
+    def keys(self) -> KeyBindings:
+        keys = KeyBindings()
+        self.copy.add_to(keys)
+
+        @keys.add("tab")
+        def _take(event: KeyPressEvent) -> None:  # pyright: ignore[reportUnusedFunction]
+            buffer = event.current_buffer
+            if buffer.complete_state:
+                buffer.complete_next()
+            elif better := self.fixed(buffer.text):
+                buffer.document = Document(better, len(better))
+            elif buffer.document.is_cursor_at_the_end and (
+                rest := self.ahead.rest(buffer.text)
+            ):  # asked anew: the drawn guess can be one key behind
+                buffer.insert_text(rest)
+
+        @keys.add("down", filter=Condition(_empty_line))
+        def _ideas(event: KeyPressEvent) -> None:  # pyright: ignore[reportUnusedFunction]
+            event.current_buffer.start_completion(select_first=False)
+
+        return keys
 
 
-def _read_line(prompt: str, session: PromptSession[str] | None) -> str:
-    """One line from the person: with skill suggestions in a real terminal, plain
-    input otherwise (pipes, tests)."""
-    if session is None:
-        return console.input(f"[bold cyan]{prompt}>[/] ")
-    return session.prompt(HTML(f"<ansicyan><b>{escape(prompt)}&gt;</b></ansicyan> "))
+def _empty_line() -> bool:
+    buffer = get_app().current_buffer
+    return not buffer.text and buffer.complete_state is None
 
 
-def _prompt_session() -> PromptSession[str] | None:
+def _typing_a_setting() -> bool:
+    return get_app().current_buffer.text.lstrip().startswith("/")
+
+
+class LineReader:
+    """The typing line of a real terminal."""
+
+    def __init__(self) -> None:
+        self.help = LineHelper()
+        self.session: PromptSession[str] = PromptSession(
+            completer=self.help,
+            complete_while_typing=Condition(_typing_a_setting),
+            auto_suggest=self.help,
+            bottom_toolbar=self.help.under,
+            key_bindings=self.help.keys(),
+            style=Style.from_dict(
+                {
+                    "auto-suggestion": look.QUIET,
+                    "bottom-toolbar": "noreverse",
+                    "better": look.WARN,
+                    "quiet": look.QUIET,
+                    "bar": f"{look.BAR} bg:{look.BAR_BACK}",
+                    "completion-menu.completion": f"{look.BAR} bg:{look.BAR_BACK}",
+                    "completion-menu.completion.current": f"#0c0c0c bg:{look.GOOD}",
+                    "completion-menu.meta.completion": f"{look.QUIET} bg:{look.BAR_BACK}",
+                    "completion-menu.meta.completion.current": f"#0c0c0c bg:{look.GOOD}",
+                }
+            ),
+            reserve_space_for_menu=8,
+            # the same colours as the rest; prompt-toolkit alone would round them to 256
+            color_depth=ColorDepth.TRUE_COLOR if console.color_system == "truecolor" else None,
+        )
+
+
+def _read_line(prompt: str, reader: LineReader | None, ahead: TypeAhead | None = None) -> str:
+    """One line from the person: with guesses in a real terminal, plain input otherwise
+    (pipes, tests, terminals that cannot draw them)."""
+    started = "".join(TYPED_AHEAD)  # typed while a run worked: carry it on (ADR-040)
+    TYPED_AHEAD.clear()
+    if reader is not None:
+        reader.help.ahead = ahead or TypeAhead([], [])
+        reader.help.copy.forget()
+        return reader.session.prompt(
+            [(f"bold {look.YOU}", f"{prompt} >"), ("", " ")], default=started
+        )
+    text = started + console.input(f"{speaker(prompt)} {escape_markup(started)}")
+    better = ahead.fixed(text) if ahead is not None and sys.stdin.isatty() else ""
+    if better:
+        console.print(f"Did you mean: [bold]{escape_markup(better)}[/]")
+        if console.input("[dim]Enter = yes, n = send it as typed:[/] ").strip().lower() != "n":
+            return better
+    return text
+
+
+def _masked(text: str) -> str:
+    text = hide_keys(text)
+    hidden = mask_inline_login(text)
+    return hidden if hidden != text else mask_typed_password(text)
+
+
+def _hide_typed_password(text: str, prompt: str, reader: LineReader | None) -> None:
+    """A login typed in one line: redraw that line with the password as *, and take it
+    out of the up-arrow history, so it is not on screen or recalled later."""
+    if sys.stdout.isatty():
+        sys.stdout.write("\x1b[1A\x1b[2K")
+        sys.stdout.flush()
+        console.print(f"{speaker(prompt)} {escape_markup(_masked(text))}")
+    if reader is not None:
+        session = reader.session
+        kept = InMemoryHistory()
+        for line in session.history.get_strings():
+            if line.strip() != text:
+                kept.append_string(line)
+        session.history = kept
+
+
+def _line_reader() -> LineReader | None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return None
     try:
-        return PromptSession(
-            completer=SkillCompleter(), complete_while_typing=True, reserve_space_for_menu=8
-        )
+        return LineReader()
     except Exception:  # an odd terminal: fall back to plain input
         return None
-
-
-def _skills_panel() -> Panel:
-    """The /commands ("skills") grouped by job, two groups side by side."""
-    grid = Table.grid(padding=(0, 3))
-    grid.add_column()
-    grid.add_column()
-    blocks: list[str] = []
-    for n, (title, rows) in enumerate(SKILLS):
-        same_column = SKILLS[n % 2 :: 2]  # line up the descriptions in each column
-        width = max(len(c) for _, group in same_column for c, _ in group)
-        body = "\n".join(f"[cyan]{c.ljust(width)}[/]  {what}" for c, what in rows)
-        blocks.append(f"[bold green]{title}[/]\n{body}")
-    for i in range(0, len(blocks), 2):
-        grid.add_row(*blocks[i : i + 2], *([""] if i + 1 >= len(blocks) else []))
-    return Panel(grid, title="Skills: type one instead of a long message", expand=False,
-                 border_style="green")  # fmt: skip
-
-
-def _logo() -> None:
-    """The guardian face beside the word SENTINEL; above it in a narrow window."""
-    eye = f"[bold #e6ffb3]{EYE}[/][#00c853]"
-    face = [f"[#00c853]{f.replace('{eye}', eye)}[/]" for f in FACE.strip("\n").splitlines()]
-    colours = ["#87ff5f", "#5fff5f", "#00e676", "#00c853", "#00a844"]
-    word = [
-        f"[bold {c}]{line}[/]"
-        for line, c in zip(LOGO.strip("\n").splitlines(), colours, strict=False)
-    ]
-    plain = FACE.strip("\n").replace("{eye}", EYE).splitlines()
-    width = max(len(p) for p in plain) + 2
-    if console.width >= width + 4 + max(len(w) for w in LOGO.strip("\n").splitlines()):
-        top = (len(face) - len(word)) // 2
-        for i, line in enumerate(face):
-            pad = " " * (width - len(plain[i]))
-            j = i - top
-            right = word[j] if 0 <= j < len(word) else ""
-            console.print(f"{line}{pad}  {right}", highlight=False)
-        return
-    for line in face:
-        console.print(" " * 20 + line, highlight=False)
-    for line in word:
-        console.print(line, highlight=False)
 
 
 def _print_log(view: LogView) -> None:
@@ -1289,7 +1461,7 @@ def _print_log(view: LogView) -> None:
         console.print(text, soft_wrap=True)  # one log line stays one line
     console.print(
         f"[dim]{view.path}  ·  debug lines {'on' if view.debug else 'off'}"
-        "  ·  /logs open opens the folder[/]"
+        '  ·  say "open the logs folder" to see the files[/]'
     )
 
 
@@ -1308,21 +1480,18 @@ def _logs_command(services: Services, text: str) -> bool:
     words = text.lower().split()
     if words and words[0] == "/details":
         on = len(words) < 2 or words[1] in ("on", "yes", "1")
-        if on:
-            DETAILS.set()
-        else:
-            DETAILS.clear()
+        _set_details(services.settings.switch("details", on))
         console.print(
             "Each step now also shows the technical view (tool, arguments, evidence IDs)."
             if on
-            else "Back to plain words only. The technical view is still in /logs and reports."
+            else "Back to plain words only. The technical view is still in the log and reports."
         )
         return True
     if not words or words[0] not in ("/logs", "/log", "/debug"):
         return False
     if words[0] == "/debug":
         on = len(words) < 2 or words[1] in ("on", "yes", "1")
-        services.logs.set_debug(on)
+        services.settings.switch("debug", on)
         console.print(f"Debug lines in the log are now {'on' if on else 'off'}.")
         return True
     view = services.logs.view()
@@ -1334,59 +1503,55 @@ def _logs_command(services: Services, text: str) -> bool:
     return True
 
 
-def _offer_unfinished(services: Services) -> str:
-    """At start-up: offer each unfinished autonomous run. Returns the project of a run
-    that was continued (the chat then opens on it), else ""."""
-    opened = ""
-    for item in services.resume.unfinished():
-        console.print(f"\n[bold yellow]Unfinished:[/] {item.title}")
-        console.print("  1 Continue  2 Show what was done  3 Leave it")
-        choice = _pick(3, "  Pick", default=1)
-        if choice == 2:
-            console.print(item.details)
-            console.print("  1 Continue  2 Leave it")
-            choice = 1 if _pick(2, "  Pick", default=1) == 1 else 3
-        if choice == 3:
-            services.resume.leave(item.project, item.job_id)
-            console.print("[dim]Left as it is. /auto resume still continues it later.[/]")
-            continue
-        _continue(services, item)
-        opened = item.project
-    return opened
+def _said_before(history: Sequence[ChatMessage]) -> None:
+    """The last things said, each on one line, so the chat is easy to pick up again."""
+    for m in [m for m in history if not m.text.startswith("/")][-4:]:
+        text = " ".join(m.text.split())
+        if len(text) > 160:
+            text = text[:160].rsplit(" ", 1)[0] + " ..."
+        who = speaker("you" if m.role == "user" else "sentinel")
+        console.print(f"{who} [dim]{escape_markup(text)}[/]")
 
 
-def _continue(services: Services, item: Unfinished) -> None:
-    sink = ConsoleProgressSink(console)
-    try:
-        job = _background(lambda cancel: services.auto.resume(item.project, sink=sink,
-                                                              cancel=cancel))  # fmt: skip
-    except typer.Exit:
-        console.print("[yellow]That stopped early. It is still offered next time.[/]")
-        return
-    console.print(auto_summary(job))
+def _print_models(services: Services) -> None:
+    for line in _model_lines(services):
+        console.print(f"  {line}", highlight=False)
+
+
+def _model_lines(services: Services) -> list[str]:
+    """Which model does what, in plain words."""
+    routes, by_hand = services.providers.routes(), services.providers.by_hand()
+
+    def show(role: str, unset: str) -> str:
+        return (", then ".join(routes[role]) or unset) + (" (your choice)" * (role in by_hand))
+
+    return [
+        f"quick replies   {show('chat', 'same as demanding work')}",
+        f"demanding work  {show('planner', 'same as the steps')}",
+        f"doing steps     {show('actor', '[red]not set[/]')}",
+        f"spare           {show('backup', 'the models above')}",
+    ]
+
+
+def _find_models(services: Services) -> bool:
+    """Look up what the saved keys offer and pick a model for each kind of work."""
+    with console.status("Finding the best models for your keys..."):
+        return services.providers.prepare()
 
 
 def _home_screen(services: Services) -> None:
-    home = services.chat.home()
-    routes = home.routes
-    actor = " -> ".join(routes.get("actor") or []) or "[red]not set[/]"
-    planner = " -> ".join(routes.get("planner") or []) or "same as actor"
-    backup = " -> ".join(routes.get("backup") or []) or "the other role's models"
-    keys = ", ".join(home.keys) or "[red]none[/]"
-    browser = "[green]shown live[/]" if home.show_browser else "hidden (background)"
-    _logo()
-    console.print(
-        f"[dim]v{__version__} · QA agent for web and Android · everything stays on this PC[/]\n"
-        f"  models  actor {actor}  ·  planner {planner}  ·  backup {backup}\n"
-        f"  keys    {keys}\n"
-        f"  browser {browser}  ·  /browser show or /browser hide to switch"
-    )
-    console.print(Panel(GUIDE, expand=False, border_style="green"))
-    console.print(_skills_panel())
-    if sys.stdin.isatty():  # a person at the keyboard: rank new models while they type
-        todo = services.providers.test_in_background()
-        if todo:
-            console.print(f"[dim]Ranking {len(todo)} new model(s) in the background.[/]")
+    """The logo and two lines of help. Models, keys and the browser are in /settings; what
+    is missing is asked for right after this."""
+    if sys.stdin.isatty():
+        _find_models(services)
+    logo.show(console)
+    console.print(f"\n[dim]{GUIDE}[/]")
+
+
+def _test_models(services: Services) -> None:
+    """A person at the keyboard: test new models while they type."""
+    if sys.stdin.isatty():
+        services.providers.test_in_background()
 
 
 def _setup(services: Services) -> Services:
@@ -1399,13 +1564,16 @@ def _setup(services: Services) -> Services:
         if need.kind == "key":
             provider = need.provider
             if provider == "nim" and not services.chat.home().routes.get("actor"):
-                choice = typer.prompt(
-                    "  Which provider? 1) NVIDIA NIM  2) Groq  3) OpenRouter", default="1"
+                choice = _ask_line(
+                    "  Which provider? 1) NVIDIA NIM  2) Groq  3) OpenRouter [1]", optional=True
                 )
                 provider = {"2": "groq", "3": "openrouter"}.get(choice.strip(), "nim")
-            value = typer.prompt(
-                f"  Paste your {provider} API key (hidden)", hide_input=True, default=""
-            )
+            try:
+                value = _ask_line(
+                    f"  Paste your {provider} API key (shown as *)", secret=True, optional=True
+                )
+            except typer.Abort:  # Esc
+                value = ""
             if not value.strip():
                 console.print("  Skipped. Add it later with [bold]sentinel keys set[/].")
                 continue
@@ -1422,60 +1590,156 @@ def _setup(services: Services) -> Services:
             if not home.keys:
                 console.print("  Add a key first: [bold]sentinel keys set nim[/], then restart.")
                 continue
-            provider = home.keys[0]
-            hint = "nemotron" if provider == "nim" else ""
-            search = typer.prompt(
-                f"  Search {provider} models (part of a name; empty = all)", default=hint
-            )
-            try:
-                models = services.chat.find_models(provider, search)
-            except SentinelError as exc:
-                console.print(f"  [red]{exc}[/]  Set models later with `sentinel models use`.")
+            if _find_models(services):
+                console.print("  I picked these models for you:")
+                _print_models(services)
+            elif not _choose_models(services, home.keys[0]):
                 continue
-            if not models:
-                console.print("  No models match. Set them later with `sentinel models use`.")
-                continue
-            for i, m in enumerate(models, 1):
-                console.print(f"   {i:>2}) {m}")
-            console.print("  Pick a model that supports tool calling (see its model card).")
-            actor = models[_pick(len(models), "  Model for actions (number)") - 1]
-            planner = models[
-                _pick(
-                    len(models),
-                    "  Model for planning (number)",
-                    default=models.index(actor) + 1,
-                )
-                - 1
-            ]
-            services.chat.set_models(provider, actor, planner)
-            console.print(
-                f"  Using {provider}:{actor} (actions) and {provider}:{planner} (planning)."
-            )
             changed = True
     return _services() if changed else services
 
 
+def _choose_models(services: Services, provider: str) -> bool:
+    """Ask which of a provider's models to use. False when nothing was set."""
+    hint = "nemotron" if provider == "nim" else ""
+    label = f"  Search {provider} models (part of a name)" + (f" [{hint}]" if hint else "")
+    search = _ask_line(label, optional=True).strip() or hint
+    try:
+        models = services.chat.find_models(provider, search)
+    except SentinelError as exc:
+        console.print(f"  [red]{exc}[/]  Set models later with `sentinel models use`.")
+        return False
+    if not models:
+        console.print("  No models match. Set them later with `sentinel models use`.")
+        return False
+    for i, m in enumerate(models, 1):
+        console.print(f"   {i:>2}) {m}")
+    console.print("  Pick a model that supports tool calling (see its model card).")
+    actor = models[_pick(len(models), "  Model for actions (number)") - 1]
+    same = models.index(actor) + 1
+    planner = models[_pick(len(models), "  Model for planning (number)", default=same) - 1]
+    services.chat.set_models(provider, actor, planner)
+    console.print(f"  Using {provider}:{actor} (actions) and {provider}:{planner} (planning).")
+    return True
+
+
+def _keys(services: Services, said: str) -> None:
+    """/keys: show, add, change or remove an API key, typed hidden (ADR-046)."""
+    words = said.lower().split()
+    try:
+        if words[:1] == ["remove"]:
+            name = provider_name(" ".join(words[1:]))
+            gone = services.chat.remove_key(name)
+            console.print("Key removed." if gone else f"No saved key for {name}.")
+            return
+        if not words or words == ["add"]:
+            console.print(services.chat.keys_text(), highlight=False)
+            choice = _ask_line(
+                "Which one? 1 NVIDIA, 2 Groq, 3 OpenRouter (Enter = none)", optional=True
+            ).strip()
+            name = {"1": "nim", "2": "groq", "3": "openrouter"}.get(choice, provider_name(choice))
+            if not name:
+                return
+        else:
+            name = provider_name(" ".join(w for w in words if w != "add"))
+        get_provider(name)  # a wrong name is said before the key is asked for
+        value = _ask_line(f"Paste the {name} API key (shown as *)", secret=True, optional=True)
+        if not value.strip():
+            console.print("Nothing changed.")
+            return
+        services.chat.save_key(name, value)
+    except (typer.Abort, EOFError, KeyboardInterrupt):
+        console.print("\nNothing changed.")
+        return
+    except SentinelError as exc:
+        console.print(f"[red]{exc}[/]")
+        return
+    console.print("[green]Key saved[/] in the OS keyring.")
+    try:
+        count = len(services.providers.list_models(name))
+    except SentinelError as exc:
+        console.print(f"[yellow]But {name} did not accept it or could not be reached:[/] {exc}")
+        return
+    console.print(f"{name} answered: {count} models to choose from.")
+    if _find_models(services):
+        console.print("I pick the models myself, now also from this key:")
+        _print_models(services)
+        _test_models(services)
+    elif not services.chat.home().routes.get("actor"):
+        _choose_models(services, name)
+
+
 def _pick(count: int, question: str, default: int = 1) -> int:
     while True:
-        raw = typer.prompt(question, default=str(default))
+        raw = _ask_line(f"{question} [{default}]", optional=True).strip() or str(default)
         if raw.strip().isdigit() and 1 <= int(raw) <= count:
             return int(raw)
         console.print(f"  Type a number from 1 to {count}.")
 
 
+def _already_shown(reply: ChatReply) -> bool:
+    """The answer was written on screen as it came (ADR-040). If another model's answer
+    was used in the end, it differs, and is shown in full."""
+    if not reply.streamed:
+        return False
+    seen, final = " ".join(reply.streamed.split()), " ".join(reply.text.split())
+    return SequenceMatcher(None, seen, final).quick_ratio() >= 0.9
+
+
+def _say(text: str, *, kind: str = "command") -> None:
+    """Sentinel's words after its name; an answer is laid out by the writer."""
+    name = "[bold red]sentinel >[/]" if kind == "error" else speaker("sentinel")
+    if kind == "answer":
+        console.print(name, end=" ")
+        writer = AnswerWriter(console, len("sentinel > "))
+        writer.feed(text.strip())
+        writer.end()
+        return
+    console.print(name, end=" ")
+    console.print(text, markup=False, highlight=False)
+
+
+def _show_view(reply: ChatReply, view: View, around: tuple[str, str]) -> None:
+    """A box or a table in place of the part of the text it stands for (ADR-050)."""
+    before, after = around
+    if before:
+        _say(before)
+    if view.title:
+        console.print(look.view_box(console, view), soft_wrap=True)
+    if view.lead:
+        _say(view.lead)
+    if view.rows:
+        console.print(look.view_table(console, view), highlight=False)
+    if view.parts:
+        for made in look.view_parts(console, view):
+            console.print(made, highlight=False)
+    if view.after:
+        console.print(f"[dim]{escape_markup(view.after)}[/]")
+    if after:  # mostly the model's "Next: ..."
+        _say(after, kind="answer")
+
+
 def _show_reply(reply: ChatReply) -> list[ChatOption]:
-    style = "red" if reply.kind == "error" else "green"
-    console.print(f"[bold {style}]sentinel>[/]")
-    if reply.kind == "answer":
-        console.print(Markdown(reply.text))
+    console.print()
+    view = reply.view
+    around = view.around(reply.text) if view is not None else None
+    if _already_shown(reply):
+        pass  # it was written on screen as it came; the line is ended above
+    elif view is not None and around is not None:
+        _show_view(reply, view, around)
+        if view.first_only:
+            return reply.options
     else:
-        console.print(reply.text, markup=False, highlight=False)
-    for i, o in enumerate(reply.options, 1):
-        star = " [yellow]★ recommended[/]" if o.recommended else ""
-        console.print(f"  [bold cyan]{i})[/] {o.label}{star}", highlight=False)
+        _say(reply.text, kind=reply.kind)
     if reply.options:
-        console.print("  [dim]Type a number, or type your own idea.[/]")
+        console.print()
+    _show_picks([look.Pick(o.label, o.about, o.size, o.recommended) for o in reply.options])
     return reply.options
+
+
+def _show_picks(picks: Sequence[look.Pick]) -> None:
+    for line in look.pick_lines(console, picks):
+        console.print(line, highlight=False)
 
 
 _PICKS = re.compile(r"^\d+(?:\s*(?:,|;|&|\+|then|and|\s)\s*\d+)*$", re.IGNORECASE)
@@ -1490,42 +1754,266 @@ def _picks(text: str, count: int) -> list[int]:
     return numbers if all(1 <= n <= count for n in numbers) else []
 
 
-def _ask_line(label: str, *, secret: bool = False) -> str:
+def _ask_line(label: str, *, secret: bool = False, optional: bool = False) -> str:
     """One answer typed here. A password shows a * for each character typed, so you can
-    see it is being taken, but never the characters themselves."""
+    see it is being taken, but never the characters themselves. ``optional``: Enter
+    alone is an answer. Esc leaves the question (``typer.Abort``)."""
     if sys.stdin.isatty() and sys.stdout.isatty():
-        return pt_prompt(f"{label}: ", is_password=secret)
+        try:
+            return typed(f"{label}: ", secret=secret)
+        except EOFError:
+            raise typer.Abort from None
+    if optional:
+        return str(typer.prompt(label, default="", show_default=False, hide_input=secret))
     return typer.prompt(label, hide_input=secret)
 
 
-def _login(services: Services, project: str, *, forget: bool) -> None:
-    """Ask for a test login here, so the password never goes through the chat."""
+def _login(services: Services, project: str, *, forget: bool, role: str = "") -> bool:
+    """Ask for a test login here, so the password never goes through the chat.
+    ``/login Tenant`` saves the login for that role (ADR-033). True when a login was saved."""
     if not project:
-        console.print("Paste the site's URL first, then type /login.")
-        return
+        console.print('Paste the site\'s URL first, then say "save a login".')
+        return False
     if forget:
-        done = services.chat.forget_login(project)
+        done = services.chat.forget_login(project, role)
         console.print("Saved login removed." if done else "No saved login for this site.")
-        return
+        return False
+    who = f" as {role}" if role else ""
     console.print(
-        f"[dim]Test account for {project}. It is kept in your OS keyring and only typed "
-        "into the site's login form.[/]"
+        f"[dim]Test account for {project}{who}. It is kept in your OS keyring and only "
+        "typed into the site's login form. For another role, say \"save a login for "
+        'Tenant".[/]'
     )
+    old = services.chat.unnamed_login(project) if role else ""
+    if old and not any(r.lower() == role.lower() for r in services.chat.roles(project)):
+        try:
+            keep = _ask_line(
+                f"Use the login already saved ({old}) as {role}? [Y/n]", optional=True
+            ).strip()
+            if keep.lower() in ("", "y", "yes"):
+                pick = _ask_line(
+                    f"Role to choose in the site's login list (Enter for '{role}')", optional=True
+                ).strip()
+                services.chat.name_login(project, role, pick)
+                console.print(
+                    f"[green]Kept as the {role} login.[/] No password typed again. "
+                    f"{services.chat.login_line(project)}"
+                )
+                return True
+        except (typer.Abort, EOFError, KeyboardInterrupt):
+            console.print("\nNot saved.")
+            return False
     try:
         username = _ask_line("User name (email or mobile number)").strip()
         password = _ask_line("Password (shown as *)", secret=True)
-        services.chat.save_login(project, username, password)
+        pick = ""
+        if role:
+            pick = _ask_line(
+                f"Role to choose in the site's login list (Enter for '{role}')", optional=True
+            ).strip()
+        services.chat.save_login(project, username, password, role, pick)
     except (typer.Abort, EOFError, KeyboardInterrupt):
         console.print("\nNot saved.")
-        return
+        return False
     except SentinelError as exc:
         console.print(f"[red]{exc}[/]")
-        return
+        return False
     console.print(f"[green]Login saved.[/] {services.chat.login_line(project)}")
     console.print(f"[dim]Password: {'*' * len(password)} ({len(password)} characters)[/]")
     console.print("Ask me to log in and test, e.g. 'log in and explore'.")
+    return True
 
 
+def _settings_mode(services: Services, session: ChatSession, typing: LineReader | None) -> bool:
+    """Settings mode (ADR-047): the chat stops, every setting is shown and changed here.
+    True when something changed, so Sentinel has to restart."""
+    before = services.settings.stamp(session.project)
+    _show_settings(services, session.project)
+    if typing is not None:
+        typing.help.standing = None
+    while True:
+        try:
+            console.print()
+            text = _read_line("settings", typing, SETTINGS_AHEAD).strip()
+            if _masked(text) != text:
+                _hide_typed_password(text, "settings", typing)
+        except (EOFError, KeyboardInterrupt):
+            break
+        login = parse_inline_login(text)
+        if typed_keys(text) or (login is not None and session.project):
+            reply = services.chat.turn(  # saved and hidden the way the chat does it
+                session,
+                text,
+                approvals=ConsoleApprovalPort(console),
+                sink=ConsoleProgressSink(console),
+            )
+            console.print(reply.text, markup=False, highlight=False)
+            continue
+        command = services.settings.command(session.project, text)
+        if command == "/done":
+            break
+        if not command:
+            console.print("That is work for the chat. Pick a setting, or say [bold]done[/].")
+            continue
+        try:
+            if command != "/settings":
+                _change_setting(services, session.project, command)
+        except (typer.Abort, EOFError, KeyboardInterrupt):
+            console.print("\nNothing changed.")
+        except SentinelError as exc:
+            console.print(f"[red]{exc}[/]")
+        _show_settings(services, session.project)
+    return services.settings.stamp(session.project) != before
+
+
+SETTINGS_AHEAD = TypeAhead(
+    [
+        "add an API key", "add a Groq key", "change the models", "save a login for",
+        "show me the browser", "hide the browser", "turn on technical details",
+        "turn off technical details", "turn on detailed logging", "turn off detailed logging",
+        "done",
+    ],
+    [],
+    starters=["API keys", "models", "logins", "browser", "done"],
+)  # fmt: skip
+
+
+def _show_settings(services: Services, project: str) -> None:
+    rows = services.settings.lines(project)
+    width = max(len(r.label) for r in rows)
+    body = "\n".join(
+        f"[bold cyan]{n})[/] {r.label:<{width}}  {escape_markup(r.value)}"
+        for n, r in enumerate(rows, 1)
+    )
+    console.print(
+        look.panel(
+            console,
+            f"{body}\n[bold cyan]0)[/] Done: restart Sentinel and go back to the chat",
+            "Settings mode",
+        )
+    )
+    console.print('[dim]Type a number or say it, for example "add a Groq key".[/]')
+
+
+def _change_setting(services: Services, project: str, command: str) -> None:
+    verb, _, rest = command[1:].partition(" ")
+    verb, rest = verb.lower(), rest.strip()
+    if verb == "keys":
+        _keys(services, rest or "add")
+    elif verb == "models":
+        _change_model(services)
+    elif verb in ("login", "logout"):
+        if project := project or _pick_project(services):
+            if verb == "logout" or rest:
+                _login(services, project, forget=verb == "logout", role=rest)
+            else:
+                _add_logins(services, project)
+    else:
+        name: Switch = "browser" if verb == "browser" else "debug"
+        if verb == "details":
+            name = "details"
+        on = services.settings.switch(name, _on_or_off(rest))
+        if name == "details":
+            _set_details(on)
+
+
+def _on_or_off(word: str) -> bool | None:
+    if not word:
+        return None
+    return word.lower() in ("on", "yes", "1", "show", "live", "visible")
+
+
+def _set_details(on: bool) -> None:
+    if on:
+        DETAILS.set()
+    else:
+        DETAILS.clear()
+
+
+def _pick_project(services: Services) -> str:
+    projects = services.chat.projects()
+    if not projects:
+        console.print("No site is saved yet. Paste its URL in the chat first.")
+        return ""
+    console.print("Which site?")
+    _show_picks([look.Pick(p.name, p.url) for p in projects])
+    return projects[_pick(len(projects), "Site (number)") - 1].name
+
+
+def _add_logins(services: Services, project: str) -> None:
+    """One login after another, each for its own role."""
+    users = services.chat.saved_users(project)
+    if users:
+        shown = ", ".join(f"{role or 'no role'}: {user}" for role, user in users)
+        console.print(f"Saved for {project}: {escape_markup(shown)}", highlight=False)
+    ask = "Role for the login, e.g. Super Admin or Tenant (Enter = done)"
+    while said := _ask_line(ask, optional=True).strip():
+        _login(services, project, forget=False, role=services.chat.role_name(project, said))
+        ask = "Another role (Enter = done)"
+
+
+MODEL_JOBS = [
+    ("actor", "doing the steps"),
+    ("planner", "demanding work: plans, documents, hard questions"),
+    ("chat", "quick replies"),
+    ("backup", "spare, when the others do not answer"),
+]
+
+
+def _change_model(services: Services) -> None:
+    """Choose the model for one job by hand, or let Sentinel pick them all (ADR-054)."""
+    keys = services.chat.home().keys
+    if not keys:
+        console.print("Add an API key first (1).")
+        return
+    console.print("Which model do you want to change?")
+    _show_picks([*(look.Pick(what) for _, what in MODEL_JOBS), look.Pick("pick them all for me")])
+    job = _pick(len(MODEL_JOBS) + 1, "Job (number)", default=len(MODEL_JOBS) + 1)
+    if job > len(MODEL_JOBS):
+        services.providers.pick_for_me()
+        services.providers.prepare()
+        console.print("[green]Done.[/] I pick the models myself.")
+        _print_models(services)
+        return
+    role, what = MODEL_JOBS[job - 1]
+    provider = keys[0]
+    if len(keys) > 1:
+        console.print("From which provider?")
+        _show_picks([look.Pick(name) for name in keys])
+        provider = keys[_pick(len(keys), "Provider (number)") - 1]
+    search = _ask_line(f"Part of the {provider} model's name (Enter = all)", optional=True)
+    models = services.chat.find_models(provider, search.strip())
+    if not models:
+        console.print("No models match. Nothing changed.")
+        return
+    _show_picks([look.Pick(m) for m in models])
+    model = models[_pick(len(models), "Model (number)") - 1]
+    services.settings.use_model(role, provider, model)
+    console.print(f"[green]Changed.[/] For {what}: {provider}:{model}", highlight=False)
+
+
+def _restarted(services: Services) -> Services:
+    """Start again after settings mode, in the same window: everything is built anew from
+    the saved settings and keys, as at a normal start (ADR-047)."""
+    console.print("\n[bold green]Restarting Sentinel with your new settings...[/]\n")
+    demo = services.chat.stop_demo()
+    services = _services()
+    _start_log(services, "restart after settings")
+    _home_screen(services)
+    services = _setup(services)
+    _test_models(services)
+    if demo:
+        services.chat.start_demo()
+    return services
+
+
+def _start_log(services: Services, command: str, *, debug: bool = False) -> None:
+    """The log file and the saved screen settings, at every start."""
+    services.logs.start(debug=debug or services.settings.is_on("debug"), command=command)
+    _set_details(services.settings.is_on("details"))
+
+
+@_ctrl_c_copies()
 def _chat_loop(
     project: str, *, resume: bool, allow: list[Permission], headed: bool, start: bool
 ) -> None:
@@ -1535,61 +2023,120 @@ def _chat_loop(
         services = _setup(services)
         if headed:
             services = _services(headless=False)
-        project = _offer_unfinished(services) or project
+        _test_models(services)
     try:
-        session = services.chat.start(project, resume=resume)
+        session = services.chat.reopen(project)  # closing the window ends nothing (ADR-061)
+        if start and not session.project:  # no last site, but a run that was cut off
+            cut_off = next((u.project for u in services.resume.unfinished()), "")
+            session = services.chat.reopen(cut_off) if cut_off else session
     except SentinelError as exc:
         raise _fail(exc) from exc
     if not start:
-        console.print(Panel(GUIDE, title=f"Sentinel chat · {session.project}", expand=False))
-        console.print(_skills_panel())
-    for m in session.history[-6:]:
-        who = "[bold cyan]you[/]" if m.role == "user" else "[bold green]sentinel[/]"
-        console.print(f"[dim]{who}: {m.text[:200]}[/]")
+        console.print(f"[dim]{GUIDE}[/]")
+    _said_before(session.history)
     approvals = ConsoleApprovalPort(console)
     sink = ConsoleProgressSink(console)
     options = _show_reply(services.chat.welcome(session))
-    typing = _prompt_session()
-    if typing is not None:
-        console.print("[dim]Tip: type / to see the skills, /a for those starting with a.[/]")
+    typing = _line_reader()
+    waiting: list[str] = []  # typed during a run, too late for it: the next messages
     try:
         while True:
-            where = f" ({session.project})" if session.project else ""
+            who = ", ".join(x for x in (session.project, session.acting) if x)
+            prompt = f"you ({who})" if who and typing is None else "you"  # else: the bar has it
             try:
                 console.print()
-                text = _read_line(f"you{where}", typing).strip()
+                if typing is not None:
+                    typing.help.standing = services.chat.standing(session)
+                if waiting:
+                    text = waiting.pop(0)
+                    console.print(f"{speaker(prompt)} {escape_markup(text)}")
+                else:
+                    text = _read_line(prompt, typing, services.chat.type_ahead(session)).strip()
+                if _masked(text) != text:
+                    _hide_typed_password(text, prompt, typing)
             except (EOFError, KeyboardInterrupt):
                 console.print("\nBye.")
                 return
             if not text:
                 continue
-            picks = _picks(text, len(options))
-            commands = [options[n - 1].command for n in picks] if picks else [text]
+            picks, said = _picks(text, len(options)), ""
+            if not picks and (both := split_pick(text, len(options))):  # "1, as Tenant"
+                picks, said = both
+            if said:
+                turns = services.chat.plan_pick([options[n - 1] for n in picks], said)
+            elif picks:
+                turns = [Turn(text=options[n - 1].command) for n in picks]
+            else:  # plain words (ADR-037)
+                turns = [Turn(text=services.chat.meant(session, text) or text)]
             for n in picks:
                 console.print(f"[dim]-> {options[n - 1].label}[/]")
-            for command in commands:
-                if command.lower() in ("/login", "/logout"):
-                    _login(services, session.project, forget=command.lower() == "/logout")
+            if any(t.picked for t in turns):
+                console.print(f"[dim]   with: {escape_markup(_masked(said))}[/]")
+            for turn in turns:
+                command, picked = turn.text, turn.picked
+                verb, _, role = command.partition(" ")
+                if verb.lower() in ("/login", "/logout") and parse_inline_login(command) is None:
+                    _login(
+                        services,
+                        session.project,
+                        forget=verb.lower() == "/logout",
+                        role=role.strip().strip("\"'"),
+                    )
+                    continue
+                if verb.lower() == "/settings":
+                    if _settings_mode(services, session, typing):
+                        services = _restarted(services)
+                        if session.project:
+                            console.print(f"You are back in the chat about {session.project}.")
+                        options = _show_reply(services.chat.welcome(session))
+                    else:
+                        console.print("Nothing changed. Back to the chat.")
+                    break
+                if verb.lower() == "/keys" and not typed_keys(command):
+                    _keys(services, role)
                     continue
                 if _logs_command(services, command):
                     continue
+                token = CancellationToken()
                 try:
                     reply = _background(
-                        lambda cancel, text=command: services.chat.turn(
+                        lambda cancel, text=command, picked=picked, chat=services.chat: chat.turn(
                             session, text, approvals=approvals, sink=sink, grants=allow,
-                            cancel=cancel,
-                        )
+                            cancel=cancel, picked=picked,
+                        ),
+                        cancel=token,
+                        overhear=lambda said, token=token, chat=services.chat: chat.overhear(
+                            session, said, token
+                        ),
                     )  # fmt: skip
                 except typer.Exit:  # the error is printed; the chat goes on
                     console.print(
-                        "[yellow]That stopped early. You are still in the chat: "
-                        "/auto resume continues an autonomous run.[/]"
+                        "[yellow]That stopped early. You are still in the chat"
+                        + (
+                            ': say "continue" to go on with it, or tell me what to do '
+                            "differently.[/]"
+                            if session.work is not None
+                            else ".[/]"
+                        )
                     )
+                    waiting += [token.instead] if token.instead else token.unheard()
                     break
+                waiting += [token.instead] if token.instead else token.unheard()
                 if reply.kind == "exit":
                     console.print(reply.text)
                     return
+                cut_off = sink.speaking and not _already_shown(reply)
+                sink.stop_speaking()
+                if cut_off:
+                    console.print("[dim](another model answered; its answer:)[/]")
                 options = _show_reply(reply)
+                if reply.login is not None:  # asked in plain words: ask it here, hidden
+                    ask = reply.login
+                    saved = _login(services, session.project, forget=ask.forget, role=ask.role)
+                    if saved and ask.then:  # go on with what was asked for
+                        turns.append(Turn(text=ask.then))
+                if said and not reply.went_on:  # the first step did not happen
+                    break
     finally:
         services.chat.stop_demo()
 
@@ -1608,7 +2155,7 @@ def start(
     ] = False,
 ) -> None:
     """Sentinel: a local, terminal-first QA agent. Run with no command to start the chat."""
-    _services().logs.start(debug=debug, command=ctx.invoked_subcommand or "chat")
+    _start_log(_services(), ctx.invoked_subcommand or "chat", debug=debug)
     if ctx.invoked_subcommand is None:
         _chat_loop(project, resume=False, allow=allow or [], headed=headed, start=True)
 

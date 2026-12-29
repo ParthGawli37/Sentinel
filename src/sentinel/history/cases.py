@@ -64,6 +64,7 @@ class TestCase(BaseModel):
     status: CaseStatus
     source_task: str = ""
     ref: str = ""  # where an imported case came from (JSON: file, sheet, row, its own ID)
+    role: str = ""  # the saved role login it runs as (ADR-033); "" = the site's login
     created_at: str
     updated_at: str
 
@@ -118,6 +119,7 @@ class CaseStore:
         scenario: str = "",
         ref: str = "",
         status: CaseStatus = CaseStatus.DRAFT,
+        role: str = "",
     ) -> TestCase:
         rows = self._db.query("SELECT COALESCE(MAX(seq), 0) AS n FROM test_cases")
         seq = int(rows[0]["n"]) + 1
@@ -136,17 +138,18 @@ class CaseStore:
             status=status,
             source_task=source_task,
             ref=ref,
+            role=role,
             created_at=now,
             updated_at=now,
         )
         self._db.execute(
             "INSERT INTO test_cases (id, seq, title, area, scenario, priority, preconditions,"
-            " steps, expected, data, status, source_task, ref, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " steps, expected, data, status, source_task, ref, role, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 case.id, seq, title, area, scenario, priority.value, preconditions,
                 json.dumps(steps), expected, data, case.status.value, source_task, ref,
-                now, now,
+                role, now, now,
             ),
         )  # fmt: skip
         return case
@@ -175,9 +178,12 @@ class CaseStore:
         return self.get(case.id)
 
     def update(self, case_id: str, **fields: object) -> TestCase:
-        """Edit a case. Allowed: title, priority, preconditions, steps, expected, data, area."""
+        """Edit a case. Allowed: title, priority, preconditions, steps, expected, data, area,
+        role."""
         case = self.get(case_id)
-        allowed = {"title", "priority", "preconditions", "steps", "expected", "data", "area"}
+        allowed = {
+            "title", "priority", "preconditions", "steps", "expected", "data", "area", "role",
+        }  # fmt: skip
         unknown = set(fields) - allowed
         if unknown:
             raise ValueError(f"cannot edit {', '.join(sorted(unknown))}")
@@ -185,10 +191,11 @@ class CaseStore:
         merged = TestCase.model_validate(merged.model_dump())
         self._db.execute(
             "UPDATE test_cases SET title = ?, area = ?, priority = ?, preconditions = ?,"
-            " steps = ?, expected = ?, data = ?, updated_at = ? WHERE id = ?",
+            " steps = ?, expected = ?, data = ?, role = ?, updated_at = ? WHERE id = ?",
             (
                 merged.title, merged.area, merged.priority.value, merged.preconditions,
-                json.dumps(merged.steps), merged.expected, merged.data, _now(), case.id,
+                json.dumps(merged.steps), merged.expected, merged.data, merged.role, _now(),
+                case.id,
             ),
         )  # fmt: skip
         return self.get(case.id)
@@ -264,6 +271,31 @@ class CaseStore:
         rows = self._db.query(
             "SELECT * FROM chat_messages WHERE session = ? ORDER BY seq DESC LIMIT ?",
             (session, limit),
+        )
+        return [ChatMessage.model_validate(r) for r in reversed(rows)]
+
+    def earlier(self, session: str, skip: int, limit: int = 30) -> list[ChatMessage]:
+        """What the person said in this chat before its newest ``skip`` messages."""
+        rows = self._db.query(
+            "SELECT * FROM chat_messages WHERE session = ? AND role = 'user' AND seq NOT IN"
+            " (SELECT seq FROM chat_messages WHERE session = ? ORDER BY seq DESC LIMIT ?)"
+            " ORDER BY seq DESC LIMIT ?",
+            (session, session, skip, limit),
+        )
+        return [ChatMessage.model_validate(r) for r in reversed(rows)]
+
+    def other_chats(self, session: str, limit: int = 20) -> list[ChatMessage]:
+        """The newest messages of the chats before this one."""
+        rows = self._db.query(
+            "SELECT * FROM chat_messages WHERE session != ? ORDER BY seq DESC LIMIT ?",
+            (session, limit),
+        )
+        return [ChatMessage.model_validate(r) for r in reversed(rows)]
+
+    def said(self, limit: int = 200) -> list[ChatMessage]:
+        """The person's newest messages about this project, in any chat."""
+        rows = self._db.query(
+            "SELECT * FROM chat_messages WHERE role = 'user' ORDER BY seq DESC LIMIT ?", (limit,)
         )
         return [ChatMessage.model_validate(r) for r in reversed(rows)]
 

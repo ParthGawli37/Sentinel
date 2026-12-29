@@ -55,7 +55,7 @@ class FakeAdb:
                 return 0, LOGIN_XML.encode()
             case ["exec-out", "screencap", "-p"]:
                 return 0, PNG
-            case ["shell", "dumpsys", "window", "windows"]:
+            case ["shell", "dumpsys", "window"]:
                 return 0, b"  mCurrentFocus=Window{abc u0 com.example.notes/.LoginActivity}\n"
             case ["logcat", "-c"]:
                 return 0, b""

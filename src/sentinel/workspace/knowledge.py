@@ -38,6 +38,10 @@ class Workflow(BaseModel):
     tabs: list[str] = []
     fields: list[str] = []
     actions: list[str] = []
+    roles: list[str] = []  # whom: roles that use it (ADR-033)
+    rules: list[str] = []  # required fields, limits and messages seen
+    handoffs: list[str] = []  # whose work this becomes next, and where they see it (ADR-056)
+    usage: list[str] = []  # one line per role: "Tenant: when, what for, how"
     task_id: str = ""
     updated_at: str = ""
 
@@ -48,9 +52,13 @@ class Workflow(BaseModel):
         if self.purpose:
             lines.append(f"- Used for: {self.purpose}")
         for title, items in (
+            ("Used by", self.roles),
             ("Tabs and sub-pages", self.tabs),
             ("Fields and filters", self.fields),
             ("Buttons and actions", self.actions),
+            ("Rules seen", self.rules),
+            ("What happens next, and for whom", self.handoffs),
+            ("How each role uses it", self.usage),
         ):
             if items:
                 lines.append(f"- {title}: {', '.join(items)}")
@@ -66,6 +74,7 @@ class NavStatus:
     SKIPPED = "skipped"
 
 
+ENDS_SESSION = "ends the session"  # the note of a menu item that is never opened
 # Menu items that end the session or leave the app: never explored.
 _LEAVE = re.compile(r"^(log ?out|sign ?out|log off|exit)$", re.IGNORECASE)
 
@@ -146,11 +155,26 @@ class KnowledgeStore:
         return [Note.model_validate(r) for r in self._db.query("SELECT * FROM notes ORDER BY seq")]
 
     def save_workflow(self, flow: Workflow) -> Workflow:
-        """Add or replace the workflow of one module (the module name is the key)."""
-        flow = flow.model_copy(update={"updated_at": datetime.now(UTC).isoformat()})
+        """Add or replace the workflow of one module (the module name is the key). The
+        roles that use it add up: a module saved again by another role keeps both, with
+        how each of them uses it."""
+        old = next((f for f in self.workflows() if _key(f.module) == _key(flow.module)), None)
+        roles = list(dict.fromkeys([*(old.roles if old else []), *flow.roles]))
+        usage = {_key(u.partition(":")[0]): u for u in [*(old.usage if old else []), *flow.usage]}
+        # Each role sees another part of what happens next: the newest eight are kept.
+        handoffs = list(dict.fromkeys([*flow.handoffs, *(old.handoffs if old else [])]))[:8]
+        flow = flow.model_copy(
+            update={
+                "updated_at": datetime.now(UTC).isoformat(),
+                "roles": roles,
+                "usage": list(usage.values()),
+                "handoffs": handoffs,
+            }
+        )
         self._db.execute(
             "INSERT OR REPLACE INTO workflows (module, url, purpose, steps, tabs, fields,"
-            " actions, task_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " actions, task_id, updated_at, roles, rules, handoffs, usage)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 flow.module.strip(),
                 flow.url,
@@ -161,6 +185,10 @@ class KnowledgeStore:
                 json.dumps(flow.actions),
                 flow.task_id,
                 flow.updated_at,
+                json.dumps(flow.roles),
+                json.dumps(flow.rules),
+                json.dumps(flow.handoffs),
+                json.dumps(flow.usage),
             ),
         )
         return flow
@@ -168,7 +196,7 @@ class KnowledgeStore:
     def workflows(self) -> list[Workflow]:
         """In navigation-map order when there is a map; others after, oldest first."""
         rows = self._db.query("SELECT * FROM workflows ORDER BY updated_at, module")
-        lists = ("steps", "tabs", "fields", "actions")
+        lists = ("steps", "tabs", "fields", "actions", "roles", "rules", "handoffs", "usage")
         flows = [
             Workflow.model_validate({**r, **{k: json.loads(str(r[k])) for k in lists}})
             for r in rows
@@ -208,7 +236,7 @@ class KnowledgeStore:
             before = old.get(_key(item.path))
             status, note = (before.status, before.note) if before else (NavStatus.PENDING, "")
             if status == NavStatus.PENDING and _LEAVE.match(item.label):
-                status, note = NavStatus.SKIPPED, "ends the session"
+                status, note = NavStatus.SKIPPED, ENDS_SESSION
             self._db.execute(
                 "INSERT INTO nav_items (seq, label, parent, url, status, note, task_id,"
                 " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -245,12 +273,15 @@ class KnowledgeStore:
         )
         return item.model_copy(update={"status": status, "note": note})
 
-    def restart_navigation(self) -> None:
-        """Explore the whole map again from the top (skipped exits stay skipped)."""
-        self._db.execute(
-            "UPDATE nav_items SET status = ?, note = '' WHERE note != 'ends the session'",
-            (NavStatus.PENDING,),
-        )
+    def restart_navigation(self, words: list[str] | None = None) -> None:
+        """Explore the map again from the top, or only the items that match ``words``
+        (skipped exits stay skipped)."""
+        for item in self.navigation():
+            if item.note != ENDS_SESSION and matches(item, words or []):
+                self._db.execute(
+                    "UPDATE nav_items SET status = ?, note = '' WHERE seq = ?",
+                    (NavStatus.PENDING, item.seq),
+                )
 
     def progress(self) -> tuple[int, int]:
         """(items done or skipped, all items) of the navigation map."""
@@ -279,6 +310,7 @@ class KnowledgeStore:
         self._db.execute("DELETE FROM notes")
         self._db.execute("DELETE FROM workflows")
         self._db.execute("DELETE FROM nav_items")
+        self._db.execute("DELETE FROM locators")  # the locator map (ADR-030)
 
     def prompt_context(self, limit: int = 25) -> str:
         """A compact summary for the model's system prompt."""
@@ -299,6 +331,12 @@ class KnowledgeStore:
         if flows:
             lines.append("Workflows already documented (module | page | steps):")
             lines.extend(f"- {f.module} | {f.url} | {len(f.steps)} steps" for f in flows)
+            if passed := [f"- {f.module}: {h}" for f in flows for h in f.handoffs][:40]:
+                lines.append("What one person's work sets off for another:")
+                lines.extend(passed)
+            if used := [f"- {f.module}: {u}" for f in flows for u in f.usage][:60]:
+                lines.append("Who uses what, when and why:")
+                lines.extend(used)
         if pages:
             lines.append("Pages seen before (url | title | visits):")
             lines.extend(f"- {p.url} | {p.title} | {p.visits}" for p in pages)

@@ -32,6 +32,7 @@ from sentinel.ports import (
 from sentinel.reporting import FindingStore
 from sentinel.services import ChatService, FindingsService, QAService, ReportService, TaskService
 from sentinel.services.devices import DeviceService, connect_bluestacks
+from sentinel.services.investigate import InvestigateService
 from sentinel.tools import ScreenTracker, Toolkit, android_tools, common_tools, finish_tool
 from sentinel.workspace import Project
 from sentinel.workspace.knowledge import KnowledgeStore
@@ -276,7 +277,9 @@ def _j(**obj: object) -> str:
     return json.dumps(obj)
 
 
-def _chat(home: Path, llm: FakeLLM, devices: DeviceService, fake: FakeAdb) -> ChatService:
+def _chat(
+    home: Path, llm: FakeLLM, devices: DeviceService, fake: FakeAdb, *, investigate: bool = False
+) -> ChatService:
     def factory(_sink: ProgressSink) -> LLMClient:
         return llm
 
@@ -295,11 +298,13 @@ def _chat(home: Path, llm: FakeLLM, devices: DeviceService, fake: FakeAdb) -> Ch
         )
 
     tasks = TaskService(home, llm=factory, tools=tools)
+    qa = QAService(home, tasks)
     return ChatService(
         home,
         llm=factory,
         tasks=tasks,
-        qa=QAService(home, tasks),
+        qa=qa,
+        investigate=InvestigateService(home, tasks, qa) if investigate else None,
         findings=FindingsService(home),
         reports=ReportService(home),
         routes=lambda: {"planner": [], "actor": ["nim:m"]},
@@ -316,7 +321,9 @@ def test_drop_an_apk_pick_test_build_and_the_app_opens(tmp_path: Path) -> None:
         [
             "1. read the screen",
             call("android_screen"),
-            call("android_tap", element="a4"),  # refused: the first look is read-only
+            call(
+                "android_tap", element="a4", label="LOG IN", why="sign in"
+            ),  # refused: the first look is read-only
             call("finish", summary="A notes app with a sign-in screen.", passed=True),
             _j(
                 type="answer",
@@ -344,7 +351,7 @@ def test_drop_an_apk_pick_test_build_and_the_app_opens(tmp_path: Path) -> None:
     assert opened.project == "notes" and session.project == "notes"
     assert "Notes is installed and open on 127.0.0.1:5555" in opened.text
     assert "A notes app with a sign-in screen." in opened.text
-    assert [o.command for o in opened.options] == ["/qa sign in"]
+    assert opened.next_command == "/qa sign in"
     assert [r.action for r in yes.asked] == ["turn on ADB in BlueStacks"]
     target = ProjectStore(home).get("notes").targets[0]
     assert (target.url, target.env, target.apk) == (
@@ -388,3 +395,47 @@ def test_apk_kind_in_words_and_without_android(tmp_path: Path) -> None:
     s2 = bare.start()
     got = bare.turn(s2, f"/site staging {apk}", approvals=no, sink=RecordingProgressSink())
     assert got.kind == "error" and "Android is not set up" in got.text
+
+
+def test_drop_an_apk_and_it_opens_then_checks_when_picked(tmp_path: Path) -> None:
+    """ADR-032, ADR-045: install and open; the look-only check is one pick away."""
+    home = tmp_path / "home"
+    apk = make_apk(tmp_path)
+    on = CONF.replace('access="0"', 'access="1"')
+    bs, _windows, fake = _bluestacks(tmp_path, running=True, conf=on)
+    devices = DeviceService(AdbClient(adb="adb", run=fake), bs, wait=lambda _s: None)
+    llm = FakeLLM(
+        [
+            "1. read the screen 2. visit each screen",
+            call("android_screen"),
+            call(
+                "android_type", element="a2", label="email", why="sign in", text="me@x.test"
+            ),  # typing: refused
+            call(
+                "android_tap", element="a4", label="LOG IN", why="sign in"
+            ),  # "LOG IN" with empty boxes changes nothing
+            call("finish", summary="Only the sign-in screen; it needs a login.", passed=True),
+        ]
+    )
+    chat = _chat(home, llm, devices, fake, investigate=True)
+    session = chat.start()
+    sink = RecordingProgressSink()
+    yes = _Answer(ApprovalDecision.ALLOW)
+    opened = chat.turn(session, f'"{apk}"', approvals=yes, sink=sink)
+    assert not opened.ran and session.project == "notes" and llm.requests == []
+    assert opened.text.startswith("New app: Notes. Notes is installed and open on 127.0.0.1:5555")
+    got = chat.turn(session, opened.next_command, approvals=yes, sink=sink)
+    assert got.kind == "investigate"
+    # The fake app crashes after LOG IN is tapped: the investigator catches it.
+    assert "It is broken. I checked 1 screen: the app crashed." in got.text
+    assert "what kind of build it is" in got.text
+    assert not yes.asked
+    target = ProjectStore(home).get("notes").targets[0]
+    assert target.env is EnvClass.STAGING and not target.kind_confirmed
+    assert not any(c[:3] == ["shell", "input", "text"] for c in fake.calls)
+    assert sum(c[:3] == ["shell", "input", "tap"] for c in fake.calls) == 1
+    ask = chat.turn(session, "/qa sign in", approvals=yes, sink=sink)
+    assert ask.kind == "site" and session.pending_site == str(apk.resolve())
+    done = chat.turn(session, "a test build", approvals=yes, sink=sink)
+    assert done.next_command == "/qa sign in"
+    assert ProjectStore(home).get("notes").targets[0].kind_confirmed

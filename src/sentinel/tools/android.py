@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, create_model
+from pydantic.json_schema import SkipJsonSchema
 
-from sentinel.adapters.android.adb import AdbClient, AdbError, ScreenState
+from sentinel.adapters.android.adb import AdbClient, AdbError, ScreenState, UiElement
 from sentinel.policy.engine import Permission
 from sentinel.policy.risk import assess
 from sentinel.tools.common import ScreenTracker
 from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
+from sentinel.tools.intent import UNNAMED, Aimed, names
 from sentinel.workspace.knowledge import KnowledgeStore
+from sentinel.workspace.locators import LocatorStore, best, clean, find, heal_note, used_line
 from sentinel.workspace.profiles import Target
 
 
@@ -24,11 +29,11 @@ class AppArgs(BaseModel):
     )
 
 
-class TapArgs(BaseModel):
+class TapArgs(Aimed):
     element: str = Field(description="Element ID from the latest screen, e.g. a3.")
 
 
-class TypeArgs(BaseModel):
+class TypeArgs(Aimed):
     element: str = Field(description="Element ID of a text field, e.g. a2.")
     text: str = Field(description="Text to type. Use only test data.")
 
@@ -39,6 +44,9 @@ class KeyArgs(BaseModel):
 
 class SwipeArgs(BaseModel):
     direction: str = Field(description="up (scroll down the page) or down.")
+
+
+UNNAMED_TAP = "Tap an unnamed control"
 
 
 class NoArgs(BaseModel):
@@ -56,9 +64,12 @@ def android_tools(
     screen: ScreenTracker,
     *,
     settle: Callable[[], None] = lambda: time.sleep(0.8),
+    locators: LocatorStore | None = None,
+    refresh: Callable[[str], str] = lambda _apk: "",
 ) -> list[ToolSpec]:
     apps = [t for t in targets if t.url.startswith("android://")]
     state = {"package": ""}
+    adb.app = package_of(apps[0]) if len(apps) == 1 else ""
 
     def app(name: str) -> Target:
         for t in apps:
@@ -85,6 +96,12 @@ def android_tools(
             state["package"] = s.package
         labels = [e.describe() for e in s.elements]
         title = next((e.text for e in s.elements if e.text), s.package)
+        if locators is not None:  # the locator map (ADR-030)
+            locators.seen(
+                f"android://{s.package}",
+                [(_name(e), ui_locators(e)) for e in s.elements],
+                ctx.task_id,
+            )
         knowledge.record_page(
             url=f"android://{s.package}/{title[:40]}",
             title=title,
@@ -116,14 +133,29 @@ def android_tools(
         return ToolOutput(observation=f"Installed {Path(t.apk).name}: {result[-200:]}")
 
     def launch(a: AppArgs, ctx: ToolContext) -> ToolOutput:
-        pkg = package_of(app(a.app))
+        t = app(a.app)
+        pkg = package_of(t)
+        adb.device()  # starts Sentinel's own phone when that is the one in use (ADR-048)
+        note = refresh(t.apk or "")
         adb.clear_logs()
         adb.launch(pkg)
         state["package"] = pkg
-        return after(ctx, f"launched {pkg}")
+        out = after(ctx, f"launched {pkg}")
+        if note:
+            out.observation = f"{note}\n{out.observation}"
+        return out
 
     def read(_a: NoArgs, ctx: ToolContext) -> ToolOutput:
         return screen_output(adb.screen(), ctx, "screen")
+
+    def tap_words(a: TapArgs) -> tuple[str, str]:
+        """'Tap "Save"': the element's words, so a look-only check can refuse it."""
+        try:
+            el = adb.element(a.element)
+        except AdbError:
+            return f"Tap {a.element}", ""
+        where = " | ".join(t for t in (state["package"], a.why and f"Why: {a.why}") if t)
+        return (f'Tap "{_label(el)}"' if _label(el) else UNNAMED_TAP), where
 
     def risky(a: TapArgs) -> tuple[Permission, str] | None:
         """A tap that deletes, pays or sends needs more than Execute (ADR-024)."""
@@ -149,7 +181,7 @@ def android_tools(
         adb.swipe(a.direction)
         return after(ctx, f"swiped {a.direction}")
 
-    return [
+    specs = [
         ToolSpec(
             "android_install",
             "Install (or update) the project's APK on the connected device or emulator.",
@@ -176,12 +208,14 @@ def android_tools(
         ),
         ToolSpec(
             "android_tap",
-            "Tap an element by its ID from the latest screen.",
+            "Tap one element the task needs, by its ID and name from the latest screen, with "
+            "the reason. One tap at a time: the IDs change after each.",
             TapArgs,
             Permission.EXECUTE,
             here,
             tap,
             risk=risky,
+            describe=tap_words,
         ),
         ToolSpec(
             "android_type",
@@ -208,3 +242,90 @@ def android_tools(
             swipe,
         ),
     ]
+    return [_with_locators(spec, adb, locators) for spec in specs]
+
+
+def _label(e: UiElement) -> str:
+    return e.text or e.desc or e.resource_id.rsplit("/", 1)[-1]
+
+
+def _check_aim(adb: AdbClient, a: Aimed, element: str) -> None:
+    """The ID must still be the element that was meant: IDs change with every screen."""
+    label = _label(adb.element(element))
+    if not names(a.label, label):
+        raise AdbError(
+            f"Not touched: {element} is now '{label or UNNAMED}', not '{a.label}'. Read the "
+            "screen again and pick the element the task needs."
+        )
+
+
+AtMap = dict[str, dict[str, str]]
+
+
+def ui_locators(e: UiElement) -> dict[str, str]:
+    """resource-id, content-desc, text, then class + label (ADR-030)."""
+    rid = e.resource_id.rsplit("/", 1)[-1] if e.resource_id else ""
+    label = e.text or e.desc or rid
+    return clean(
+        {
+            "testid": rid,
+            "desc": e.desc,
+            "text": e.text,
+            "role": f"{e.cls.rsplit('.', 1)[-1]}:{label}" if label else "",
+        }
+    )
+
+
+def _name(e: UiElement) -> str:
+    return f"{e.cls.rsplit('.', 1)[-1]} '{(e.text or e.desc or e.resource_id)[:60]}'"
+
+
+def _with_locators(spec: ToolSpec, adb: AdbClient, store: LocatorStore | None) -> ToolSpec:
+    """Taps and typing: save the element's locators; a replay finds it again by them
+    and reports a healed step (the browser tools do the same)."""
+    if "element" not in spec.input_model.model_fields:
+        return spec
+    model = create_model(
+        spec.input_model.__name__,
+        __base__=spec.input_model,
+        at=(SkipJsonSchema[AtMap | None], None),
+    )
+    inner = spec.handler
+
+    def handler(a: Any, ctx: ToolContext) -> ToolOutput:
+        page = f"android://{adb.last_package}"
+        notes: list[str] = []
+        at: AtMap = getattr(a, "at", None) or {}
+        saved = at.get("element")
+        if saved:
+            elements = adb.elements()
+            hit = find(saved, [ui_locators(e) for e in elements])
+            if hit is None:
+                raise AdbError(
+                    "Could not find the element again: none of its locators matches this "
+                    f"screen (best was {best(saved)})."
+                )
+            a = a.model_copy(update={"element": elements[hit[0]].id})
+            note = heal_note(saved, hit[1])
+            if note:
+                notes.append(note)
+                if store is not None:
+                    store.healed(page, _name(elements[hit[0]]), note)
+        elif getattr(a, "at", None) is None:
+            _check_aim(adb, a, str(a.element))
+        used: AtMap = {}
+        try:
+            el = adb.element(str(a.element))
+        except AdbError:
+            el = None
+        if el is not None and (locs := ui_locators(el)):
+            used["element"] = locs
+            if store is not None:
+                store.used(page, _name(el), locs, ctx.task_id)
+        out = inner(a, ctx)
+        extra = [*notes, used_line(used)] if used else notes
+        if extra:
+            out.observation = out.observation + "\n" + "\n".join(extra)
+        return out
+
+    return replace(spec, input_model=model, handler=handler)

@@ -226,6 +226,8 @@ ADR-029: network-level look-only mode.
 
 ## A4. Locator map with self-heal
 
+Status: built 21 Dec 2026 as ADR-030 (pulled forward in the investigator thread).
+
 From testing-fixes slice 2.
 
 - For every element Sentinel reads, it saves a locator record: page, element name,

@@ -16,6 +16,7 @@ from sentinel.ports.contracts import ProgressEvent, ProgressSink
 from sentinel.runtime.cancellation import CancellationToken
 from sentinel.tools.contract import ToolContext
 from sentinel.tools.pipeline import ToolPipeline
+from sentinel.workspace.locators import HEALED, parse_used
 
 # Actions that touch the system under test. Bookkeeping tools (record_finding,
 # remember, finish, save_test_case, case_result) are never replayed.
@@ -32,7 +33,10 @@ REPLAYABLE = frozenset(
         "browser_scroll",
         "browser_upload",
         "browser_dialogs",
+        "browser_windows",
+        "browser_right_click",
         "browser_read",
+        "browser_login",
         "http_get",
         "android_launch",
         "android_screen",
@@ -49,6 +53,7 @@ class ReplayOutcome:
     completed: bool
     summary: str
     steps: int
+    healed: tuple[str, ...] = ()
 
 
 class Replayer:
@@ -64,14 +69,21 @@ class Replayer:
     ) -> ReplayOutcome:
         ctx = ToolContext(task_id=task_id, cancel=CancellationToken())
         seq = 0
+        healed: list[str] = []
         for step in original:
             if upto_seq is not None and step.seq > upto_seq:
                 break
             if step.tool not in REPLAYABLE or step.decision == "deny":
                 continue
+            if _could_not_act(step.observation):
+                continue  # it touched nothing then, so there is nothing to repeat
             seq += 1
             args: dict[str, object] = json.loads(step.arguments or "{}")
+            used = parse_used(step.observation)
+            args["at"] = used  # find the elements again by their saved locators (ADR-030)
+            args.setdefault("why", "a recorded step, done again")  # recorded before ADR-049
             obs = self._pipeline.invoke(step.tool, args, ctx)
+            healed += [ln for ln in obs.text.splitlines() if ln.startswith(HEALED)]
             self._history.add_step(
                 StepRecord(
                     task_id=task_id,
@@ -88,15 +100,23 @@ class Replayer:
             self._sink.publish(
                 ProgressEvent(
                     kind="replay.step",
-                    message=f"{step.tool} (was step {step.seq})",
+                    message=obs.plain or step.tool.replace("_", " "),
                     data={"task_id": task_id, "ok": obs.ok, "evidence": obs.evidence_ids},
                 )
             )
+            if step.tool == "browser_login" and not obs.ok:
+                continue  # still signed in from before, so there is no login form to fill
             if obs.decision.value == "deny" or _could_not_act(obs.text):
                 return ReplayOutcome(
-                    False, f"Replay stopped at original step {step.seq}: {obs.text[:200]}", seq
+                    False,
+                    f"Replay stopped at original step {step.seq}: {obs.text[:200]}",
+                    seq,
+                    tuple(healed),
                 )
-        return ReplayOutcome(True, f"Replayed {seq} recorded actions.", seq)
+        summary = f"Replayed {seq} recorded actions."
+        if healed:
+            summary += f" {len(healed)} step(s) healed: " + "; ".join(healed)
+        return ReplayOutcome(True, summary, seq, tuple(healed))
 
 
 def _could_not_act(text: str) -> bool:
