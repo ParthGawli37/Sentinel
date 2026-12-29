@@ -23,6 +23,7 @@ from sentinel.analysis.case_review import CaseReview, lint_cases, parse_review, 
 from sentinel.analysis.recheck import RecheckResult, RecheckVerdict, compare
 from sentinel.core.errors import ConfigError, NotFoundError, SentinelError
 from sentinel.core.ids import new_id
+from sentinel.evidence.store import EvidenceStore
 from sentinel.history.case_import import FORMATS, read_cases, results_path, write_results
 from sentinel.history.cases import (
     CaseRun,
@@ -37,6 +38,7 @@ from sentinel.history.store import HistoryStore, TaskStatus
 from sentinel.history.suites import Suite, SuiteStore, ordered
 from sentinel.llm.client import LLMClient
 from sentinel.llm.types import Message
+from sentinel.playbooks import Playbooks, written
 from sentinel.policy.engine import EnvClass, Permission
 from sentinel.ports.contracts import (
     ApprovalDecision,
@@ -47,9 +49,20 @@ from sentinel.ports.contracts import (
 )
 from sentinel.reporting.findings import Finding, FindingStore, Verification
 from sentinel.reporting.html import render_qa
+from sentinel.reporting.model import case_shot
+from sentinel.reporting.places import Group, Place, grouped
 from sentinel.reporting.qa import QaReport, build_qa_report
-from sentinel.reporting.qa_docs import QaDocData, build_doc_data, fill_excel, fill_word, templates
+from sentinel.reporting.qa_docs import (
+    CaseLine,
+    PageCases,
+    QaDocData,
+    build_doc_data,
+    fill_excel,
+    fill_word,
+    templates,
+)
 from sentinel.runtime.cancellation import CancellationToken
+from sentinel.services.reports import places_of
 from sentinel.services.tasks import TaskService, role_of
 from sentinel.tools.contract import ToolSpec
 from sentinel.tools.qa import CaseOutcome, design_tools, result_tools
@@ -68,7 +81,9 @@ DESIGN_PROMPT = """QA design for this area: {area}
    `scenario`. Cover every module or page in the area: for each one at least one
    positive case (the happy path) and one negative case (validation, wrong or missing
    input, no permission), then edge cases. Write each step so a person could follow
-   it: page, field label, exact value. Give `steps` as a list.
+   it: page, field label, exact value. Give `steps` as a list. When the work of one person
+   goes on to another (sent for approval, paid, raised, assigned), add a case that checks
+   the other person sees it and can act on it, signed in as them.
 4. Do not execute the cases now. If you see an obvious bug, record it.
 5. Call `finish` with the scenarios you planned, one per line."""
 
@@ -131,6 +146,7 @@ class CaseRunView(BaseModel):
     case: TestCase
     run: CaseRun
     recheck_reason: str = ""
+    place: Place = Place("General")  # the module and page of the app it was about
 
 
 class QaRunResult(BaseModel):
@@ -138,6 +154,10 @@ class QaRunResult(BaseModel):
     runs: list[CaseRunView]
     report: str | None = None
     excel: str | None = None
+
+    def by_module(self) -> list[tuple[str, list[Group[CaseRunView]]]]:
+        """The results by module and page, as every report shows them."""
+        return grouped(self.runs, lambda v: v.place)
 
 
 class ImportSummary(BaseModel):
@@ -194,12 +214,15 @@ class QAService:
         home: Path,
         tasks: TaskService,
         reviewer: Callable[[ProgressSink], LLMClient] | None = None,
+        reader: Callable[[ProgressSink], LLMClient] | None = None,
     ) -> None:
         """``reviewer`` is the model that reviews imported cases like a senior QA; without
-        one the review uses the fixed rules only."""
+        one the review uses the fixed rules only. ``reader``: a fast one for headings."""
         self._reviewer = reviewer
+        self._reader = reader or reviewer
         self._home = home
         self._projects = ProjectStore(home)
+        self._playbooks = Playbooks(home)
         self._tasks = tasks
 
     # -- Stage 1 + 2: assess and design ------------------------------------------
@@ -231,11 +254,18 @@ class QAService:
             max_steps=max_steps,
             extra_tools=extra,
             report=False,
+            playbooks=self._methods(area),
         )
         new = [c for c in self.cases(project_name) if c.id not in before]
         return DesignResult(
             task_id=result.task_id, status=result.status, cases=new, plan=result.summary
         )
+
+    def _methods(self, area: str) -> list[str]:
+        """The playbooks for writing cases, and the one this area calls for (ADR-057)."""
+        names = ["test-cases", "test-design"]
+        more = [b.name for b in self._playbooks.pick(area) if not b.words_only]
+        return names + [n for n in more if n not in names][:1]
 
     def full(
         self,
@@ -277,6 +307,10 @@ class QAService:
                     target=", ".join(ids),
                     permission="review",
                     reason="cases run only after a person approves them",
+                    plain="run the new test cases",
+                    effect="approves them, then clicks and types on the site",
+                    detail=", ".join(ids),
+                    size=f"{len(ids)} case{'' if len(ids) == 1 else 's'}",
                 )
             )
             if answer is not ApprovalDecision.ALLOW:
@@ -343,14 +377,14 @@ class QAService:
         person wrote them). Importing the same file again replaces the earlier copy.
         Headings the rules do not know are read by the model (with ``sink``)."""
         mapper: Callable[[str], str] | None = None
-        if self._reviewer is not None and sink is not None:
-            reviewer, progress = self._reviewer, sink
+        if self._reader is not None and sink is not None:
+            reader, progress = self._reader, sink
 
             def read_headings(prompt: str) -> str:
                 progress.publish(
                     ProgressEvent(kind="qa.import", message="reading the headings with the model")
                 )
-                answer = reviewer(progress).complete([Message(role="user", content=prompt)], [])
+                answer = reader(progress).complete([Message(role="user", content=prompt)], [])
                 return answer.message.content or ""
 
             mapper = read_headings
@@ -409,7 +443,15 @@ class QAService:
         if self._reviewer is not None:
             try:
                 raw = self._reviewer(sink).complete(
-                    [Message(role="user", content=review_prompt(cases, issues))], []
+                    [
+                        Message(
+                            role="user",
+                            content=review_prompt(
+                                cases, issues, written(self._playbooks.named("test-cases"))
+                            ),
+                        )
+                    ],
+                    [],
                 )
                 model = parse_review(raw.message.content or "", cases)
                 review.issues += model.issues
@@ -644,18 +686,20 @@ class QAService:
             actual = result.summary
         else:
             status, actual = RunStatus.ERROR, result.summary
-        run = self._with(
-            project_name,
-            lambda p: CaseStore(p.db).add_run(
+
+        def store(p: Project) -> CaseRunView:
+            run = CaseStore(p.db).add_run(
                 batch=batch,
                 case_id=case.id,
                 task_id=result.task_id,
                 status=status,
                 actual=actual,
                 evidence_ids=outcome.evidence_ids,
-            ),
-        )
-        return CaseRunView(case=case, run=run)
+            )
+            shots = EvidenceStore(p.evidence_dir, p.db).for_task(run.task_id)
+            return CaseRunView(case=case, run=run, place=places_of(p).of(case, shots))
+
+        return self._with(project_name, store)
 
     def _recheck_case(
         self,
@@ -687,7 +731,7 @@ class QAService:
             return next(r for r in cases.runs(batch=view.run.batch) if r.id == view.run.id)
 
         run = self._with(project_name, store)
-        return CaseRunView(case=view.case, run=run, recheck_reason=verdict.reason)
+        return view.model_copy(update={"run": run, "recheck_reason": verdict.reason})
 
     def recheck_finding(
         self,
@@ -891,6 +935,7 @@ class QAService:
             batches = {r.batch for r in SuiteStore(p.db).runs(suite.name)}
             runs = [r for r in CaseStore(p.db).runs() if r.batch in batches]
             target = p.profile.targets[0].url if p.profile.targets else ""
+            places = _case_places(p, suite.cases, runs)
             data = build_doc_data(
                 project=f"{p.profile.name} - {suite.name}",
                 url=target,
@@ -899,7 +944,9 @@ class QAService:
                 runs=runs,
                 findings=FindingStore(p.db).list(),
                 workflows=KnowledgeStore(p.db).workflows(),
+                places=places,
             )
+            data.pages = _page_cases(p, data, suite.cases, runs, places)
             return data, p.root / "reports"
 
         data, folder = self._with(project_name, build)
@@ -916,7 +963,7 @@ class QAService:
     def report(self, project_name: str, batch: str = "") -> tuple[str, str]:
         """HTML report and Excel file for one QA run (the latest when not named)."""
 
-        def build(p: Project) -> tuple[QaReport, list[TestCase], Path]:
+        def build(p: Project) -> tuple[QaReport, str]:
             store = CaseStore(p.db)
             chosen = batch or (store.batches() or [""])[-1]
             if not chosen:
@@ -925,6 +972,7 @@ class QAService:
             if not runs:
                 raise NotFoundError(f"No QA run {chosen}.")
             findings = FindingStore(p.db)
+            evidence = EvidenceStore(p.evidence_dir, p.db)
             cases = store.list()
             report = build_qa_report(
                 project=p.profile.name,
@@ -933,15 +981,17 @@ class QAService:
                 cases={c.id: c for c in cases},
                 runs=runs,
                 findings_by_task={r.task_id: findings.list(r.task_id) for r in runs},
+                evidence_by_task={r.task_id: evidence.for_task(r.task_id) for r in runs},
+                places=places_of(p),
             )
-            return report, cases, p.root / "reports" / chosen
+            return report, str(render_qa(report, p.root / "reports" / chosen, evidence.read))
 
-        report, _cases, out = self._with(project_name, build)
-        index = render_qa(report, out)
+        report, index = self._with(project_name, build)
+        out = Path(index).parent
         data = self.doc_data(project_name, batch=report.batch)
         excel_tpl, _ = templates(self._home / "templates")
         excel = fill_excel(excel_tpl, out / f"{project_name}-test-run.xlsx", data)
-        return str(index), str(excel)
+        return index, str(excel)
 
     def export_cases(self, project_name: str, fmt: str = "excel") -> str:
         """The test scenarios and cases (with latest results and defects) as a QA workbook
@@ -965,15 +1015,23 @@ class QAService:
             store = CaseStore(p.db)
             runs = store.runs(batch=batch) if batch else store.runs()
             target = p.profile.targets[0].url if p.profile.targets else ""
-            return build_doc_data(
+            cases = store.list()
+            places = _case_places(p, cases, runs)
+            data = build_doc_data(
                 project=p.profile.name,
                 url=target,
                 generated_at=datetime.now(UTC).isoformat(),
-                cases=store.list(),
+                cases=cases,
                 runs=runs,
                 findings=FindingStore(p.db).list(),
                 workflows=KnowledgeStore(p.db).workflows(),
+                places=places,
             )
+            if batch:  # one run: only what was run
+                ran = {r.case_id for r in runs}
+                cases = [c for c in cases if c.id in ran]
+            data.pages = _page_cases(p, data, cases, runs, places)
+            return data
 
         return self._with(project_name, build)
 
@@ -983,6 +1041,56 @@ class QAService:
             return fn(project)
         finally:
             project.close()
+
+
+def _latest(runs: list[CaseRun]) -> dict[str, CaseRun]:
+    return {r.case_id: r for r in sorted(runs, key=lambda r: r.created_at)}
+
+
+def _case_places(p: Project, cases: list[TestCase], runs: list[CaseRun]) -> dict[str, Place]:
+    """The module and page of every case, from its latest run when it has one."""
+    places, latest = places_of(p), _latest(runs)
+    evidence = EvidenceStore(p.evidence_dir, p.db)
+    return {
+        c.id: places.of(c, evidence.for_task(latest[c.id].task_id) if c.id in latest else ())
+        for c in cases
+    }
+
+
+def _page_cases(
+    p: Project,
+    data: QaDocData,
+    cases: list[TestCase],
+    runs: list[CaseRun],
+    places: dict[str, Place],
+) -> list[PageCases]:
+    """The cases with their results by module and page, and the screen of every case whose
+    latest run did not pass."""
+    latest = _latest(runs)
+    evidence, findings = EvidenceStore(p.evidence_dir, p.db), FindingStore(p.db)
+    rows = {r["id"]: r for r in data.tables["tc"]}
+
+    def picture(case: TestCase) -> bytes:
+        run = latest.get(case.id)
+        if run is None or run.status is RunStatus.PASSED:
+            return b""
+        shot = case_shot(
+            run.evidence_ids, findings.list(run.task_id), evidence.for_task(run.task_id)
+        )
+        return evidence.read(shot) if shot and shot.media_type == "image/png" else b""
+
+    def line(case: TestCase) -> CaseLine:
+        r = rows[case.id]
+        return CaseLine(
+            case=case.id, title=case.title, status=r["status"], expected=r["expected"],
+            actual=r["actual"], defect=r["defect"], png=picture(case),
+        )  # fmt: skip
+
+    return [
+        PageCases(module=module, page=page.place.page, lines=[line(c) for c in page.items])
+        for module, pages in grouped(cases, lambda c: places[c.id])
+        for page in pages
+    ]
 
 
 def _from_file(case: TestCase, file: str) -> bool:

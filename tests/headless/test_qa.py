@@ -172,7 +172,8 @@ def test_design_approve_run_recheck_report(shop: Path) -> None:
     assert "TC-02" in html and "reproduced" in html and "50%" in html  # 1 of 2 decided
     wb = load_workbook(result.excel)
     assert wb.sheetnames == [
-        "Cover", "Summary", "Modules", "Test Scenarios", "Test Cases", "Defects"
+        "Cover", "Summary", "Modules", "Test Scenarios", "Test Cases", "Defects",
+        "Modules and Pages", "General",
     ]  # fmt: skip
     cases_ws = wb["Test Cases"]
     assert wb["Test Scenarios"]["A5"].value == "TS-01"

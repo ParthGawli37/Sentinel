@@ -307,7 +307,7 @@ def test_chat_command(home: Path, http: HttpAdapter, monkeypatch: pytest.MonkeyP
     )
     assert out.exit_code == 0, out.output
     assert "No runs yet" in out.output and "passed: Home page loads." in out.output
-    assert "[done]" in out.output and "Bye." in out.output
+    assert "√ done" in out.output and "Bye." in out.output
     again = runner.invoke(cli.app, ["chat", "-p", "demo", "--resume"], input="")
     assert "check home" in again.output and "Bye." in again.output
 
@@ -320,29 +320,25 @@ def test_bare_sentinel_start_screen_setup_and_numbers(
     # provider 1, empty key (skipped), then pick option 1 (open demo), then /status
     out = runner.invoke(cli.app, [], input="1\n\n1\n/status\n9\n/exit\n")
     assert out.exit_code == 0, out.output
-    assert "███" in out.output and "No model key is saved" in out.output
+    assert "▀▀▀▀" in out.output and "No model key is saved" in out.output
     assert "Skipped" in out.output and "Add a key first" in out.output
-    assert "-> Open demo (https://demo.test)" in out.output
-    assert "Project demo. No saved login yet" in out.output
-    assert "Shall I save a test login?" in out.output and "1) Save a test login" not in out.output
+    assert "-> Open demo" in out.output
+    assert "Ready" in out.output and "Project" in out.output  # the start box (ADR-050)
+    assert "Save a test login?" in out.output and "1) Save a test login" not in out.output
     assert "No runs yet." in out.output
-    assert "★ recommended" in out.output and "Bye." in out.output
+    assert "(my pick)" in out.output and "Bye." in out.output
 
 
 def test_setup_saves_key_and_models(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     services = build_services(home, {})
     monkeypatch.setattr(cli, "_services", lambda headless=True: services)
-    monkeypatch.setattr(services.providers, "list_models", lambda _p: ["x/nemotron-a", "y/b"])
-    out = runner.invoke(cli.app, [], input="2\ngsk-abcdefghijklmnop\n\n7\n1\n1\n/exit\n")
+    monkeypatch.setattr(services.providers, "list_models", lambda _p: ["x/big-300b", "y/quick-20b"])
+    out = runner.invoke(cli.app, [], input="2\ngsk-abcdefghijklmnop\n/exit\n")
     assert out.exit_code == 0, out.output
-    assert "Saved in the OS keyring" in out.output and "1) x/nemotron-a" in out.output
-    assert "Type a number from 1 to 2" in out.output
-    assert services.providers.routes() == {
-        "planner": ["groq:x/nemotron-a"],
-        "actor": ["groq:x/nemotron-a"],
-        "backup": [],
-        "chat": [],
-    }
+    assert "Saved in the OS keyring" in out.output
+    assert "I picked these models for you" in out.output  # nobody is asked for a model
+    assert services.providers.routes()["planner"] == ["groq:x/big-300b"]
+    assert services.providers.routes()["chat"] == ["groq:y/quick-20b"]
 
 
 def test_a_key_is_added_and_removed_in_the_chat(
@@ -399,11 +395,13 @@ def test_settings_mode_changes_then_restarts_into_the_same_chat(
     out = runner.invoke(cli.app, [], input="\n".join(typed) + "\n")
     assert out.exit_code == 0, out.output
     assert "Settings mode" in out.output and "That is work for the chat" in out.output
-    assert "Restarting Sentinel" in out.output and out.output.count("███") >= 2
+    assert "Restarting Sentinel" in out.output and out.output.count("▀▀▀▀") >= 2
     before, after = out.output.split("Restarting Sentinel")
-    assert "browser hidden" in before and "browser shown live" in after
-    assert "chat nim:m2" in after and "nim, groq" in after
-    assert "you (demo)>" in after  # the same project, the same chat
+    assert "Browser window" in before and "Browser window" not in after
+    home_now = starts[-1].chat.home()
+    assert home_now.show_browser and home_now.routes["chat"][0] == "nim:m2"
+    assert home_now.keys == ["nim", "groq"]
+    assert "you (demo) >" in after  # the same project, the same chat
     assert "Bye." in after and "gsk_abcdefgh12345678" not in out.output
     assert len(starts) == 3  # the log at start-up, the chat, the restarted chat
     assert cli.DETAILS.is_set()
@@ -437,7 +435,7 @@ def test_several_role_logins_are_added_in_settings_and_picked_by_name(
     saved = [logins.get("demo", r) for r in ("Super Admin", "Society Manager", "Tenant")]
     users = [got.username for got in saved if got]
     assert users == ["root@demo.test", "asha@demo.test", "tim@demo.test"]
-    assert "do these steps in order as Tenant" in " ".join(out.output.split())
+    assert "in order as Tenant" in " ".join(out.output.split())
     assert "pw-asha-1" not in out.output and "Bye." in out.output
 
 
@@ -453,16 +451,20 @@ def test_leaving_settings_with_nothing_changed_goes_straight_back(
     assert "Restarting" not in out.output and "Bye." in out.output
 
 
-def test_logo_face_beside_the_word_or_above_it(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_logo_face_only_when_there_is_room() -> None:
     from rich.console import Console
 
-    for width, beside in ((120, True), (80, False)):
-        out = Console(width=width, record=True, file=io.StringIO())
-        monkeypatch.setattr(cli, "console", out)
-        cli._logo()  # type: ignore[attr-defined]
-        lines = out.export_text().splitlines()
-        assert len(lines) == (10 if beside else 15)
-        assert "▄▄▄▄▀▀▀▄▄▄▄" in lines[4] and (("██████" in lines[2]) is beside)
+    from sentinel.interfaces.cli import logo
+
+    for art in (logo.FACE, logo.WORDMARK):  # a crooked row would bend the drawing
+        assert len({len(row) for row in art.strip("\n").splitlines()}) == 1
+    for width, rows in ((120, 13), (80, 5), (40, 1)):
+        out = io.StringIO()
+        logo.show(Console(file=out, width=width))
+        lines = out.getvalue().rstrip("\n").splitlines()
+        assert len(lines) == rows and max(map(len, lines)) <= width
+        # only signs the usual Windows cmd fonts have
+        assert set("".join(lines)) <= set(" █▀▄SENTIL")
 
 
 def test_several_picks_in_one_line() -> None:
@@ -624,24 +626,46 @@ def test_the_esc_watcher_leaves_keys_alone_while_a_question_is_asked() -> None:
         ASKING.clear()
 
 
-def test_typing_during_a_run_cuts_in_and_keeps_what_was_typed(
+def test_a_line_typed_during_a_run_steers_it_and_does_not_stop_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from sentinel.runtime.cancellation import CancellationToken
 
-    keys = iter(["", "typed"])
+    keys = iter(["", "typed", "said"])
     monkeypatch.setattr(cli, "_keys_during_run", lambda: next(keys, ""))
+    token = CancellationToken()
+    cli.TYPED_AHEAD[:] = list("pick a society first")
 
-    def work(cancel: CancellationToken) -> str:
-        while not cancel.cancelled:
-            cancel.wait(0.05)
-        return cancel.reason
+    def work(cancel: CancellationToken) -> list[str]:
+        while not cancel.waiting(0):
+            cancel.wait(0.02)
+        return cancel.hear()
 
-    assert "they started typing" in cli._background(work)
+    def overhear(said: str) -> str:
+        token.say(said)
+        return ""
+
+    assert cli._background(work, cancel=token, overhear=overhear) == ["pick a society first"]
+    assert not token.cancelled and cli.TYPED_AHEAD == []
+
+
+def test_a_run_that_breaks_off_leaves_the_chat_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The browser died on Ctrl+C and took the run with it (28 Dec)."""
+    import asyncio
+
+    def boom(_cancel: object) -> None:
+        raise asyncio.CancelledError
+
+    with pytest.raises(cli.typer.Exit):
+        cli._background(boom)
+
+
+def test_keys_typed_during_a_run(monkeypatch: pytest.MonkeyPatch) -> None:
     cli.TYPED_AHEAD.clear()
     for key in "wait\bt, check bills":
         cli._take_key(key)  # type: ignore[attr-defined]
     assert cli._take_key(cli.ESC) == "esc" and cli._take_key("\xe0") == ""  # type: ignore[attr-defined]
+    assert cli._take_key("\r") == "said"  # type: ignore[attr-defined]
     assert "".join(cli.TYPED_AHEAD) == "wait, check bills"
     monkeypatch.setattr(cli.console, "input", lambda _prompt: " now")
     assert cli._read_line("you", None) == "wait, check bills now"  # type: ignore[attr-defined]

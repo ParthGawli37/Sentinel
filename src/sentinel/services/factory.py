@@ -97,7 +97,7 @@ def build_services(
     logins = LoginStore(keys)
     channel = env.get("SENTINEL_BROWSER") or None
 
-    def routed(role: str) -> Callable[[ProgressSink], LLMClient]:
+    def routed(role: str, *, lively: bool | None = None) -> Callable[[ProgressSink], LLMClient]:
         def build(sink: ProgressSink) -> LLMClient:
             def on_fallback(src: str, dst: str) -> None:
                 sink.publish(
@@ -116,13 +116,19 @@ def build_services(
                     )
                 )
 
-            return providers.router(role, on_fallback=on_fallback, on_backup=on_backup)
+            return providers.router(
+                role, on_fallback=on_fallback, on_backup=on_backup, lively=lively
+            )
 
         return build
 
+    # Which model does what (ADR-054). Demanding work gets the powerful one, quick work the
+    # fast one, and the steps of a run an able one that is quick enough for many steps.
     llm = routed("actor")
-    planner = routed("planner")  # falls back to the actor chain when unset
-    talk = routed("chat")  # a fast model for talking; the planner's when unset (ADR-040)
+    planner = routed("planner")  # plans, reviews, documents, recommendations
+    talk = routed("chat")  # replies in the chat
+    think = routed("planner", lively=True)  # a hard question in the chat
+    quick = routed("chat", lively=False)  # small reading jobs
 
     # BlueStacks is looked up only for a real run; tests pass an env and get none.
     found_bs = find_bluestacks(env=env) if real else None
@@ -192,7 +198,7 @@ def build_services(
                 locators=LocatorStore(project.db),
                 refresh=lambda file: devices.refresh_app(adb, file),
             )
-        return Toolkit(specs=specs, closers=[session.close])
+        return Toolkit(specs=specs, closers=[session.close], capture=screen.take)
 
     reports = ReportService(home, pdf=lambda html, pdf: print_pdf(str(html), str(pdf), channel))
 
@@ -213,7 +219,7 @@ def build_services(
         reporter=lambda project, task: Path(reports.build(project, task).html),
     )
     findings = FindingsService(home)
-    qa = QAService(home, tasks, reviewer=planner)
+    qa = QAService(home, tasks, reviewer=planner, reader=quick)
     schedules = ScheduleService(home, tasks, on_run=refresh_summary)
     demo = DemoService(home)
     auto = AutoService(home, tasks, qa)
@@ -234,7 +240,7 @@ def build_services(
         ]
 
     research = ResearchService(home, search=providers.web_search, private=private)
-    documents = DocumentService(home, llm=planner, reader=talk, qa=qa, research=research)
+    documents = DocumentService(home, llm=planner, reader=quick, qa=qa, research=research)
     recommend = RecommendService(home, llm=planner, guide=guide, research=research)
     chat = ChatService(
         home,
@@ -242,6 +248,7 @@ def build_services(
         recommend=recommend,
         research=research,
         llm=talk,
+        thinker=think,
         tasks=tasks,
         qa=qa,
         findings=findings,

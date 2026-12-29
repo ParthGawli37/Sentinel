@@ -8,11 +8,13 @@ from pydantic import BaseModel, Field
 
 ROLES = ("planner", "actor", "backup", "chat")
 # backup: tried when a role's own models fail. chat: a fast model for talking in the chat
-# (ADR-040); unset, the chat uses the planner's models.
+# (ADR-040), for everything that should be quick. Sentinel picks the models itself (ADR-054).
 
 
 class Settings(BaseModel):
     roles: dict[str, list[str]] = Field(default_factory=dict[str, list[str]])
+    # Roles whose models the person set by hand; Sentinel picks the others (ADR-054).
+    by_hand: list[str] = Field(default_factory=list[str])
     show_browser: bool = False  # watch runs live in a browser window (/browser show)
     # Android (ADR-048): "" until the person chose; built-in, phone, bluestacks or other.
     phone: str = ""
@@ -23,6 +25,7 @@ class Settings(BaseModel):
     tiers: dict[str, int] = Field(default_factory=dict[str, int])
     # What the person said should hold "from now on", in every chat (ADR-044).
     agreements: list[str] = Field(default_factory=list[str])
+    last_project: str = ""  # opened again at the next start, with its chat (ADR-061)
     # Per project: the next step offered when it was last opened, so the next one differs.
     offered: dict[str, str] = Field(default_factory=dict[str, str])
 

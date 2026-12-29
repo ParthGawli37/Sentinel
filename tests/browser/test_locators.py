@@ -2,13 +2,7 @@
 
 from __future__ import annotations
 
-import functools
-import threading
-from collections.abc import Iterator
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-
-import pytest
 
 from sentinel.adapters.browser import BrowserSession
 from sentinel.llm import FakeLLM
@@ -24,23 +18,6 @@ PAGE = """<!doctype html><title>Search</title><main>
 <script>document.addEventListener('click', e => {{
   if (e.target.tagName === 'BUTTON') document.getElementById('out').textContent = 'done';
 }});</script>"""
-
-
-class _Quiet(SimpleHTTPRequestHandler):
-    def log_message(self, format: str, *args: object) -> None:
-        pass
-
-
-@pytest.fixture
-def pages(tmp_path: Path) -> Iterator[tuple[Path, str]]:
-    root = tmp_path / "www"
-    root.mkdir()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=root))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    host, port = server.server_address[:2]
-    yield root, f"http://{host!s}:{port}"
-    server.shutdown()
-    server.server_close()
 
 
 def _write(root: Path, button: str) -> None:

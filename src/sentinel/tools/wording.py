@@ -46,6 +46,7 @@ PLAIN: dict[str, str] = {
     "record_finding": "Problem found: {title}",
     "save_test_case": "Write test case: {title}",
     "case_result": "Test case result: {status}",
+    "ask_person": "Ask you: {question}",
     "finish": "Finish and report",
 }
 

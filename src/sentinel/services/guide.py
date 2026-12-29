@@ -82,6 +82,8 @@ class GuideService:
                     actions=flow.actions,
                     tabs=flow.tabs,
                     rules=flow.rules,
+                    handoffs=flow.handoffs,
+                    usage=flow.usage,
                     roles=list(dict.fromkeys(whom)),
                     screenshot=name,
                     locators=[x for x in rows if page and x.page == page and x.uses],
