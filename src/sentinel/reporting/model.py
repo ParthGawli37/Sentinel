@@ -257,13 +257,23 @@ class TaskReport(BaseModel):
     def verdict(self) -> str:
         if self.task.status.value != "done":
             return f"Incomplete ({self.task.status.value})"
-        return "Issues found" if self.findings else "No issues found"
+        if self.findings:
+            return "Issues found"
+        # A green "no issues" above steps marked as a problem would mislead.
+        n = self.steps_with_problem
+        return f"{n} step{'' if n == 1 else 's'} with a problem" if n else "No issues found"
 
     @property
     def verdict_tone(self) -> str:
         if self.task.status.value != "done":
             return "warn"
-        return "bad" if self.findings else "ok"
+        if self.findings:
+            return "bad"
+        return "warn" if self.steps_with_problem else "ok"
+
+    @property
+    def steps_with_problem(self) -> int:
+        return sum(p.problems for p in self.pages)
 
     @property
     def severity_bars(self) -> list[Bar]:

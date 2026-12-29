@@ -451,14 +451,14 @@ def test_leaving_settings_with_nothing_changed_goes_straight_back(
     assert "Restarting" not in out.output and "Bye." in out.output
 
 
-def test_logo_face_only_when_there_is_room() -> None:
+def test_logo_is_the_wordmark_without_a_face() -> None:
     from rich.console import Console
 
     from sentinel.interfaces.cli import logo
 
-    for art in (logo.FACE, logo.WORDMARK):  # a crooked row would bend the drawing
-        assert len({len(row) for row in art.strip("\n").splitlines()}) == 1
-    for width, rows in ((120, 13), (80, 5), (40, 1)):
+    # a crooked row would bend the drawing
+    assert len({len(row) for row in logo.WORDMARK.strip("\n").splitlines()}) == 1
+    for width, rows in ((200, 5), (120, 5), (80, 5), (40, 1)):
         out = io.StringIO()
         logo.show(Console(file=out, width=width))
         lines = out.getvalue().rstrip("\n").splitlines()

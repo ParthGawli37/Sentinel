@@ -70,3 +70,25 @@ def test_a_step_in_plain_words_has_no_element_numbers() -> None:
     assert failed.result == "failed: not there"
     denied = _step(1, "browser_click", "{}", []).model_copy(update={"decision": "deny"})
     assert step_words(denied).result == "not done: it was not allowed"
+
+
+def test_no_green_verdict_above_steps_with_a_problem(tmp_path: Path) -> None:
+    ProjectStore(tmp_path).create(ProjectProfile(name="shop"))
+    project = ProjectStore(tmp_path).open("shop")
+    try:
+        history = HistoryStore(project.db, project.log_dir)
+        for task, seen in (("task_1", "Error: not there"), ("task_2", "")):
+            history.create_task(task, "Look at the pages")
+            history.add_step(
+                _step(1, "browser_click", "{}", [], seen).model_copy(update={"task_id": task})
+            )
+            history.update(task, status=TaskStatus.DONE, summary="All pages open.")
+    finally:
+        project.close()
+    reports = ReportService(tmp_path)
+    bad, good = (
+        Path(reports.build("shop", t).html).read_text(encoding="utf-8")
+        for t in ("task_1", "task_2")
+    )
+    assert "pill-warn" in bad and "1 step with a problem" in bad and "No issues found" not in bad
+    assert "pill-ok" in good and "No issues found" in good

@@ -942,14 +942,18 @@ def asks_about_saved_login(text: str) -> bool:
 
 
 _SITE_WORDS = (
-    (EnvClass.LOCAL, re.compile(r"\b(my pc|my computer|this pc|local(host)?|on my)\b", re.I)),
+    (EnvClass.LOCAL, re.compile(r"\b(my pc|my computer|this pc|local(host)?)\b|\bon my\W*$", re.I)),
     (EnvClass.PRODUCTION, re.compile(r"\b(live|prod(uction)?|real users)\b", re.I)),
     (EnvClass.STAGING, re.compile(r"\b(test|testing|staging|stage|qa|dev|uat)\b", re.I)),
 )
-# In an order, "test" is the work ("test the login page"), not the kind of site.
+# "test", "qa" and "dev" name the kind of site only as the whole answer or beside "site":
+# in "export the test cases" or "do a QA pass" they are the work.
 _NAMES_TEST_SITE = re.compile(
-    r"\b(?:staging|stage|qa|dev|uat)\b|^\W*test(?:ing)?\W*$|"
-    r"\btest(?:ing)?\s+(?:site|server|env(?:ironment)?|build|version|one)\b",
+    r"\b(?:staging|stage|uat)\b|"
+    r"^\W*(?:(?:yes|it'?s|it|is|this|that'?s|just|only|a|an|the|for|our|my)\W+)*"
+    r"(?:test|testing|qa|dev)(?:\s+(?:one|only))?\W*$|"
+    r"\b(?:test|testing|qa|dev)\s+"
+    r"(?:site|website|server|env(?:ironment)?|build|version|app|copy|system)\b",
     re.IGNORECASE,
 )
 _EXPORT_FILE = re.compile(r"\b(excel|xlsx|xls|spreadsheet|sheet|csv|word|docx|doc)\b", re.I)
@@ -1420,6 +1424,7 @@ class ChatSession(BaseModel):
     ideas_shown: bool = False  # "drop 3" means a recommendation (ADR-053)
     shown: list[str] = []  # commands of the options shown lately, newest last
     offered: str = ""  # what "yes" does: the next step the last reply asked about
+    agreed: bool = False  # this turn is the yes to their own words, just read back to them
     role: str = ""  # the role signed in as ("login as Tenant"), on the site ``role_on``
     role_on: str = ""
 
@@ -2478,7 +2483,9 @@ class ChatService:
         session.streamed = ""
         text = text.strip()
         offered, session.offered = session.offered, ""
-        if offered and _YES.match(text):
+        accepted = bool(offered) and (text == offered or bool(_YES.match(text)))  # see ``meant``
+        session.agreed = accepted and not offered.startswith("/")
+        if accepted:
             text = offered
         elif offered and _NO.match(text):
             self._save(session, "user", text)
@@ -3577,7 +3584,7 @@ class ChatService:
         """The person answered "what kind of site is it?" in words, not with a number."""
         url = session.pending_site
         env = next((e for e, words in _SITE_WORDS if words.search(text)), None)
-        if env is EnvClass.STAGING and is_order(text) and not _NAMES_TEST_SITE.search(text):
+        if env is EnvClass.STAGING and not _NAMES_TEST_SITE.search(text):
             env = None  # never take a live site for a test site by the word "test" alone
         note = ""
         app = url.lower().endswith(".apk")
@@ -4198,16 +4205,21 @@ class ChatService:
                 steps[i] = "Log in with the saved test login"
         numbered = [f"{i}. {step}" for i, step in enumerate(steps, 1)]
         who = f" as {role}" if role else ""
-        answer = approvals.request(
-            ApprovalRequest(
-                action=f"do these steps in order{who}",
-                target="; ".join(numbered),
-                permission="review",
-                reason="typed in chat",
-                site=self._site_word(session.project),
-                plain=f"do your {count(len(numbered), 'step')} in order{who}",
-                effect="does these steps and nothing else",
-                detail="\n".join(numbered),
+        # The question just read the same steps back and got a yes: do not ask twice.
+        answer = (
+            ApprovalDecision.ALLOW
+            if session.agreed
+            else approvals.request(
+                ApprovalRequest(
+                    action=f"do these steps in order{who}",
+                    target="; ".join(numbered),
+                    permission="review",
+                    reason="typed in chat",
+                    site=self._site_word(session.project),
+                    plain=f"do your {count(len(numbered), 'step')} in order{who}",
+                    effect="does these steps and nothing else",
+                    detail="\n".join(numbered),
+                )
             )
         )
         if answer is not ApprovalDecision.ALLOW:

@@ -13,7 +13,8 @@ comic character. The lettering is drawn as shapes, so no font is needed.
 | `sentinel-poster.svg`, `.png` | Face above the lettering |
 | `terminal-start.png` | The terminal start screen |
 
-The terminal logo itself is in `src/sentinel/interfaces/cli/logo.py`.
+The terminal logo itself is in `src/sentinel/interfaces/cli/logo.py`. Since 29 Dec 2026 it is only the
+lettering: Parth asked to take the robot face off the start screen.
 
 | Colour | Value | Where |
 |---|---|---|
