@@ -43,6 +43,8 @@ class GuideEntry(BaseModel):
     tabs: list[str] = []
     rules: list[str] = []
     roles: list[str] = []  # whom
+    handoffs: list[str] = []  # what happens next, and for whom
+    usage: list[str] = []  # when, why and how, one line per role
     screenshot: str = ""  # file name next to the guide
     locators: list[LocatorRow] = []  # the elements Sentinel used on its page
 

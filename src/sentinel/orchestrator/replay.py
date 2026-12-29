@@ -36,6 +36,7 @@ REPLAYABLE = frozenset(
         "browser_windows",
         "browser_right_click",
         "browser_read",
+        "browser_login",
         "http_get",
         "android_launch",
         "android_screen",
@@ -74,11 +75,13 @@ class Replayer:
                 break
             if step.tool not in REPLAYABLE or step.decision == "deny":
                 continue
+            if _could_not_act(step.observation):
+                continue  # it touched nothing then, so there is nothing to repeat
             seq += 1
             args: dict[str, object] = json.loads(step.arguments or "{}")
             used = parse_used(step.observation)
-            if used:  # find the elements again by their saved locators (ADR-030)
-                args["at"] = used
+            args["at"] = used  # find the elements again by their saved locators (ADR-030)
+            args.setdefault("why", "a recorded step, done again")  # recorded before ADR-049
             obs = self._pipeline.invoke(step.tool, args, ctx)
             healed += [ln for ln in obs.text.splitlines() if ln.startswith(HEALED)]
             self._history.add_step(
@@ -101,6 +104,8 @@ class Replayer:
                     data={"task_id": task_id, "ok": obs.ok, "evidence": obs.evidence_ids},
                 )
             )
+            if step.tool == "browser_login" and not obs.ok:
+                continue  # still signed in from before, so there is no login form to fill
             if obs.decision.value == "deny" or _could_not_act(obs.text):
                 return ReplayOutcome(
                     False,

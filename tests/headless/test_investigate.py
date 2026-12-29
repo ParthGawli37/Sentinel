@@ -114,17 +114,12 @@ def test_a_picked_check_runs_on_its_own_then_asks_the_kind_before_more(
 
     opened = chat.turn(session, f"{SITE}/", approvals=yes, sink=sink)
     assert opened.text.startswith(f"New site: {SITE}/ (project shop).") and not opened.ran
-    got = chat.turn(session, opened.options[0].command, approvals=yes, sink=sink)
+    got = chat.turn(session, opened.next_command, approvals=yes, sink=sink)
     assert got.kind == "investigate" and session.project == "shop"
     assert "It works, with problems. I checked 2 pages: 1 problem found." in got.text
     assert "Cart page shows a server error (high, confirmed by a re-check)" in got.text
     assert "I only looked." in got.text and got.report
-    assert [o.command for o in got.options] == [
-        "/findings",
-        "/qa main user flows",
-        "/investigate",
-    ]
-    assert got.options[0].recommended
+    assert got.options == [] and got.next_command == "/findings"
     assert not yes.asked  # the pick was the yes
     assert any(e.kind == "investigate.step" for e in sink.events)
     target = ProjectStore(tmp_path).get("shop").targets[0]
@@ -141,7 +136,7 @@ def test_a_picked_check_runs_on_its_own_then_asks_the_kind_before_more(
     assert session.pending_site == f"{SITE}/" and session.pending_request == "/qa cart"
     done = chat.turn(session, ask.options[1].command, approvals=yes, sink=sink)
     assert done.text.startswith("Saved: a live site.")
-    assert done.options[0].command == "/qa cart" and done.options[0].recommended
+    assert done.next_command == "/qa cart"
     target = ProjectStore(tmp_path).get("shop").targets[0]
     assert target.env is EnvClass.PRODUCTION and target.kind_confirmed
     assert session.pending_site == "" and session.pending_request == ""
@@ -167,10 +162,10 @@ def test_check_again_in_words_works_broken_and_not_checked(tmp_path: Path) -> No
     chat.turn(session, SITE, approvals=_Yes(), sink=sink)
     ok = chat.turn(session, "/investigate", approvals=_Yes(), sink=sink)
     assert "It works. I checked 1 page: every page checked opened cleanly." in ok.text
-    assert ok.options[0].command == "/qa main user flows" and ok.options[0].recommended
+    assert ok.next_command == "/qa main user flows"
     again = chat.turn(session, "is it working now?", approvals=_Yes(), sink=sink)
     assert again.text.startswith("I could not check it.")
-    assert again.options[-1].command == "/investigate" and again.options[-1].recommended
+    assert again.next_command == "/investigate"
 
     # The same site again: checked again, and the person's Esc stops it.
     stop = CancellationToken()
@@ -235,8 +230,12 @@ def test_look_only_answers() -> None:
     assert ask("browser_click", 'Click link "New employee"') is allow  # opens a form
     assert ask("browser_click", 'Click button "Save changes"') is deny
     assert ask("browser_click", 'Click button "Log out"') is deny
+    assert ask("browser_click", "Click an element") is deny  # nobody can say what it does
+    assert ask("browser_click", 'Click element "e7"') is deny
     assert ask("android_tap", 'Tap "Submit"') is deny
     assert ask("android_tap", 'Tap "Settings"') is allow
+    assert ask("android_tap", "Tap an unnamed control") is deny
+    assert ask("android_tap", "Tap a7") is deny
     assert ask("browser_type", 'Type "a" into field "Name"') is deny
     assert ask("browser_press", "Press Escape") is allow
     assert ask("browser_press", "Press Enter") is deny

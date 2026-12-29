@@ -9,19 +9,21 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, HttpUrl, create_model
+from pydantic import BaseModel, Field, HttpUrl, create_model, field_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from sentinel.adapters.browser.playwright_adapter import (
     BrowserSession,
     Element,
     PageState,
+    StalePageError,
     UnknownElementError,
 )
 from sentinel.policy.engine import Permission
 from sentinel.policy.risk import assess, assess_click, assess_url
 from sentinel.tools.common import ScreenTracker
 from sentinel.tools.contract import Artifact, ToolContext, ToolOutput, ToolSpec
+from sentinel.tools.intent import UNNAMED, Aimed, Reasoned, changed, names
 from sentinel.workspace.knowledge import KnowledgeStore
 from sentinel.workspace.locators import (
     LocatorStore,
@@ -38,16 +40,16 @@ class OpenArgs(BaseModel):
     url: HttpUrl = Field(description="Absolute URL to open in the browser.")
 
 
-class ElementArgs(BaseModel):
+class ElementArgs(Aimed):
     element: str = Field(description="Element ID from the last page state, e.g. e4.")
 
 
-class FillArgs(BaseModel):
+class FillArgs(Aimed):
     element: str = Field(description="Element ID of an input, e.g. e2.")
     text: str = Field(description="Text to type. Use only test data, never real personal data.")
 
 
-class KeyArgs(BaseModel):
+class KeyArgs(Reasoned):
     key: str = Field(description="Key to press, e.g. Enter or Tab.")
 
 
@@ -55,12 +57,12 @@ class NoArgs(BaseModel):
     pass
 
 
-class SelectArgs(BaseModel):
+class SelectArgs(Aimed):
     element: str = Field(description="Element ID of a <select> dropdown.")
     option: str = Field(description="The option's visible label (or its value).")
 
 
-class DragArgs(BaseModel):
+class DragArgs(Aimed):
     element: str = Field(description="Element ID to drag.")
     target: str | None = Field(default=None, description="Element ID to drop onto.")
     dx: int = Field(default=0, description="Without a target: pixels to move right (- left).")
@@ -69,10 +71,19 @@ class DragArgs(BaseModel):
 
 class ScrollArgs(BaseModel):
     element: str | None = Field(default=None, description="Element ID to scroll into view.")
-    dy: int = Field(default=600, description="Without an element: pixels to scroll down.")
+    dy: int = Field(
+        default=600, description="Without an element: pixels to scroll down (negative: up)."
+    )
+
+    @field_validator("element", mode="before")
+    @classmethod
+    def _no_element(cls, value: object) -> object:
+        """Models write "none" for no element."""
+        said = str(value).strip().lower() if isinstance(value, str) else value
+        return None if said in ("", "none", "null", "page") else value
 
 
-class UploadArgs(BaseModel):
+class UploadArgs(Aimed):
     element: str = Field(description="Element ID of a file input.")
     files: list[str] = Field(description="File names from the project's uploads folder.")
 
@@ -90,7 +101,7 @@ class LoginArgs(BaseModel):
     )
 
 
-class RightClickArgs(BaseModel):
+class RightClickArgs(Aimed):
     element: str | None = Field(
         default=None, description="Element ID to right-click; none: the middle of the page."
     )
@@ -209,6 +220,7 @@ def browser_tools(
         )
 
     def open_(a: OpenArgs, ctx: ToolContext) -> ToolOutput:
+        screen.capture = capture  # also when the very first page does not open
         return page_output(session.goto(str(a.url)), ctx, "opened")
 
     def click(a: ElementArgs, ctx: ToolContext) -> ToolOutput:
@@ -332,7 +344,8 @@ def browser_tools(
         ),
         ToolSpec(
             "browser_click",
-            "Click an element by its ID from the latest page state.",
+            "Click one element the task needs, by its ID and words from the latest page state, "
+            "with the reason.",
             ElementArgs,
             Permission.EXECUTE,
             here,
@@ -509,6 +522,8 @@ def _with_locators(spec: ToolSpec, session: BrowserSession, store: LocatorStore 
                     if store is not None:
                         store.healed(page, element_name(el), note)
             a = a.model_copy(update=updates)
+        elif isinstance(a, Aimed) and getattr(a, "at", None) is None:
+            _check_aim(session, a)
         used: AtMap = {}
         for field in fields:
             eid = getattr(a, field, None)
@@ -527,6 +542,30 @@ def _with_locators(spec: ToolSpec, session: BrowserSession, store: LocatorStore 
         return out
 
     return replace(spec, input_model=model, handler=handler)
+
+
+def _check_aim(session: BrowserSession, a: Aimed) -> None:
+    """The ID must still be the element that was meant, on the page as it is now."""
+    element = str(getattr(a, "element", None) or "")
+    state = session.last_state
+    el = state.element(element) if state is not None and element else None
+    if state is None or el is None:
+        return  # no element, or an unknown ID: the action itself refuses it
+    kind = f"{el.tag}[{el.type}]" if el.type else el.tag
+    called = names(
+        a.label, el.label or el.hint, element_name(el), f"{el.tag} {el.label}",
+        f"{kind} {el.label}", f"{kind} '{el.label}'", el.describe(),
+    )  # fmt: skip
+    if not called and (el.label or not names(a.label)):  # one without words may be "unnamed"
+        raise UnknownElementError(
+            f"Nothing was touched: {element} is '{el.label or el.hint or UNNAMED}', not "
+            f"'{a.label}'. Use the ID of the element the task needs, with its words as listed."
+        )
+    if el.tag in ("a", "button") and changed(el.label, session.element_words(element)[0]):
+        raise StalePageError(
+            f"Nothing was touched: '{el.label}' on '{state.title}' has changed since you looked. "
+            "Call browser_read and choose again."
+        )
 
 
 _KIND = {"a": "link", "button": "button", "select": "dropdown", "textarea": "text box"}
@@ -612,9 +651,20 @@ def _with_words(spec: ToolSpec, session: BrowserSession) -> ToolSpec:
     """Attach plain wording (ADR-026): a sentence naming the element by its label, and
     where: the page and the element's locator. Read before the action runs."""
 
-    def find(element_id: str) -> Element | None:
+    def lookup(element_id: str) -> Element | None:
         state = session.last_state
         return state.element(element_id) if state is not None else None
+
+    def aimed(a: Any, field: str = "element") -> Element | None:
+        """The element a call is about. A replay names it by its locators: its old number
+        belongs to something else by now."""
+        at: AtMap = getattr(a, "at", None) or {}
+        saved = at.get(field)
+        state = session.last_state
+        if saved and state is not None:
+            hit = find(saved, [clean(e.loc) for e in state.elements])
+            return state.elements[hit[0]] if hit is not None else None
+        return lookup(str(getattr(a, field, None) or ""))
 
     def where(el: Element | None) -> str:
         page = _path(session.current_url)
@@ -627,21 +677,21 @@ def _with_words(spec: ToolSpec, session: BrowserSession) -> ToolSpec:
 
     def on_element(verb: str) -> Callable[[Any], tuple[str, str]]:
         def describe(a: Any) -> tuple[str, str]:
-            el = find(str(getattr(a, "element", "")))
+            el = aimed(a)
             name = element_name(el) if el is not None else "an element"
             return f"{verb} {name}", where(el)
 
         return describe
 
     def typing(a: Any) -> tuple[str, str]:
-        el = find(str(a.element))
+        el = aimed(a)
         name = element_name(el) if el is not None else "a field"
         text = " ".join(str(a.text).split())
         shown = text if len(text) <= 40 else text[:39] + "..."
         return f'Type "{shown}" into {name}', where(el)
 
     def picking(a: Any) -> tuple[str, str]:
-        el = find(str(a.element))
+        el = aimed(a)
         name = element_name(el) if el is not None else "a dropdown"
         return f'Pick "{a.option}" in {name}', where(el)
 
@@ -649,7 +699,7 @@ def _with_words(spec: ToolSpec, session: BrowserSession) -> ToolSpec:
         return f"Open {_path(str(a.url)) or a.url}", str(a.url)
 
     def login(a: Any) -> tuple[str, str]:
-        return "Log in with the saved test account", where(find(str(a.submit_element or "")))
+        return "Log in with the saved test account", where(aimed(a, "submit_element"))
 
     words: dict[str, Callable[[Any], tuple[str, str]]] = {
         "browser_open": opening,
@@ -672,5 +722,13 @@ def _with_words(spec: ToolSpec, session: BrowserSession) -> ToolSpec:
             _path(session.current_url),
         ),
     }
-    describe = words.get(spec.name)
-    return replace(spec, describe=describe) if describe is not None else spec
+    say = words.get(spec.name)
+    if say is None:
+        return spec
+
+    def describe(a: Any) -> tuple[str, str]:
+        said, place = say(a)
+        why = " ".join(str(getattr(a, "why", "")).split())
+        return said, " · ".join(t for t in (place, why and f"Why: {why}") if t)
+
+    return replace(spec, describe=describe)

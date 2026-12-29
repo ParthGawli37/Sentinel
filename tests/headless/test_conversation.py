@@ -168,7 +168,7 @@ def test_a_table_is_read_out_as_lines() -> None:
         "## Boundary testing\n**Edges** break first.\n"
         "| Amount | Expect |\n|---|---|\n| 0 | rejected |\n| 1 | saved |\nTry it."
     )
-    spoken = "Boundary testing\nEdges break first.\n0: rejected\n1: saved\nTry it."
+    spoken = "Boundary testing:\nEdges break first.\n0: rejected\n1: saved\nTry it."
     assert speakable(table) == spoken
     shown: list[str] = []
     live = AnswerStream(shown.append)
@@ -220,7 +220,7 @@ def test_the_voice_and_no_invented_limits_come_last_in_the_prompt(tmp_path: Path
     _say(chat, chat.start("shop"), BOUNDARY)
     system = str(llm.requests[0][0].content)
     tail = system[-3500:]
-    assert "Never\ninvent a number" in tail and "no tables" in tail and "PICK:" in tail
+    assert "Never\ninvent a number" in tail and "No tables" in tail and "PICK:" in tail
 
 
 def test_a_long_reason_is_cut_between_words() -> None:

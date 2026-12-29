@@ -30,6 +30,7 @@ class ApkInfo(BaseModel):
     package: str
     version: str = ""
     label: str = ""
+    abis: list[str] = []  # chips its native libraries are built for; empty = any
 
     @property
     def name(self) -> str:
@@ -115,6 +116,7 @@ def read_apk(path: Path) -> ApkInfo:
     try:
         with zipfile.ZipFile(path) as z:
             data = z.read("AndroidManifest.xml")
+            abis = sorted({n.split("/")[1] for n in z.namelist() if re.match(r"lib/[^/]+/.+", n)})
     except (zipfile.BadZipFile, KeyError) as exc:
         raise AdbError(f"{path.name} is not an Android app file (no AndroidManifest.xml).") from exc
     found = parse_manifest(data)
@@ -125,4 +127,5 @@ def read_apk(path: Path) -> ApkInfo:
         package=found["package"],
         version=found.get("versionName", ""),
         label=found.get("label", ""),
+        abis=abis,
     )

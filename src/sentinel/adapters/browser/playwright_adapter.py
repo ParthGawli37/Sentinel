@@ -7,6 +7,7 @@ selectors. IDs are refreshed after every action.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import re
 import sys
@@ -32,11 +33,117 @@ from playwright.sync_api import (
 from playwright.sync_api import Error as PlaywrightError
 from pydantic import BaseModel, Field
 
+from sentinel.core.marks import NOTHING_MOVED
 from sentinel.policy.risk import assess
+from sentinel.runtime.quiet_keys import no_ctrl_c
 
-_TAG_ELEMENTS_JS = r"""
-(args) => {
-  const start = args.start, limit = args.limit;
+# Icon fonts (Material Icons and the like) write an icon as a word: "expand_more". A person
+# sees an arrow, so the word is no part of the button's name (ADR-061).
+_ICONS_JS = r"""
+  const isIcon = (n) => {
+    const t = (n.textContent || '').trim();
+    if (!/^[a-z0-9_]{2,40}$/.test(t)) return false;
+    if (/(?:^|\s)(?:material-(?:icons|symbols)|mat-icon)/i.test(n.getAttribute('class') || '')) {
+      return true;
+    }
+    const font = window.getComputedStyle(n).fontFamily.split(',')[0];
+    return /\b(?:icons?|symbols)\b/i.test(font);
+  };
+  // What a person reads in `root`: no icon words, no hidden text, cells apart. With
+  // `inView`, only what is on the screen now.
+  const readable = (root, inView, skip) => {
+    const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const known = new Map();
+    let out = '', row = null, cell = null, seen = 0;
+    for (let node = walk.nextNode(); node && seen < 20000; node = walk.nextNode(), seen++) {
+      const p = node.parentElement, t = node.nodeValue.replace(/\s+/g, ' ');
+      if (!p || !t.trim() || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|OPTION)$/.test(p.tagName)) continue;
+      if (!known.has(p)) {
+        known.set(p, !(skip && p.closest(skip)) && !isIcon(p) &&
+                     p.checkVisibility({visibilityProperty: true}));
+      }
+      if (!known.get(p)) continue;
+      if (inView) {
+        const r = p.getBoundingClientRect();
+        if (r.bottom <= 0 || r.top >= window.innerHeight) continue;
+      }
+      const c = p.closest('td, th, [role=cell], [role=gridcell], [role=columnheader]');
+      const w = p.closest('tr, [role=row]');
+      if (w !== row) out += '\n';
+      else if (c !== cell) out += ' | ';
+      else if (out && window.getComputedStyle(p).display !== 'inline') out += ' ';
+      row = w; cell = c;
+      out += t;
+    }
+    return out.split('\n').map(l => l.replace(/\s+/g, ' ').trim()).filter(l => l).join('\n');
+  };
+  // The words of one element; its plain text when it has no icon in it.
+  const wordsOf = (el) => {
+    const icons = [el, ...el.querySelectorAll('*')].slice(0, 60).some(isIcon);
+    return icons ? readable(el, false, '') : (el.innerText || '');
+  };
+"""
+
+# The part of the page that is not menu, top bar or footer: what the page is about.
+_MENU = "nav, aside, header, footer, [role=navigation], [role=banner], [role=menubar]"
+
+_MAIN_TEXT_JS = (
+    "(args) => {"
+    + _ICONS_JS
+    + """
+  if (!document.body) return '';
+  const main = document.querySelector('main, [role=main]');
+  const root = main && (main.innerText || '').trim() ? main : document.body;
+  const skip = root === document.body ? args.menu : '';
+  let text = readable(root, args.inView, skip);
+  // Messages and dialogs are often drawn outside the main part: they come first.
+  const extra = [];
+  for (const el of document.querySelectorAll('[role=alert], [role=status], [role=dialog],' +
+      ' [role=alertdialog], dialog[open], [class*=toast], [class*=snackbar]')) {
+    if (root === main && !main.contains(el)) {
+      const t = readable(el, false, '');
+      if (t && !extra.some(x => x.includes(t))) extra.push(t);
+    }
+  }
+  if (extra.length) text = extra.join('\\n') + '\\n' + text;
+  return text.slice(0, 60000);
+}"""
+)
+
+# Scroll the part a person would scroll: an open dialog, else the page or the large panel
+# its content is in, never the side menu. Says how far it moved and how much is left.
+_SCROLL_JS = """(args) => {
+  const page = document.scrollingElement || document.documentElement;
+  const can = (e) => {
+    if (e.scrollHeight <= e.clientHeight + 4) return false;
+    return e === page || /auto|scroll|overlay/.test(window.getComputedStyle(e).overflowY);
+  };
+  const area = (e) => {
+    if (e === page) return window.innerWidth * window.innerHeight;
+    const r = e.getBoundingClientRect();
+    const w = Math.min(r.right, window.innerWidth) - Math.max(r.left, 0);
+    const h = Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0);
+    return w > 0 && h > 0 ? w * h : 0;
+  };
+  const all = [page, ...document.querySelectorAll('body *')].filter(can)
+    .filter(e => e === page || !e.closest(args.menu));
+  const popup = Array.from(document.querySelectorAll('[role=dialog], [aria-modal=true],' +
+    ' dialog[open], [role=listbox]')).filter(p => p.getBoundingClientRect().height > 0).pop();
+  const inside = popup
+    ? all.filter(e => popup.contains(e) || (e !== page && e.contains(popup))) : [];
+  // Whatever still has room in that direction comes first: a page can hold a panel.
+  const room = (e) => args.dy > 0 ? e.scrollHeight - e.clientHeight - e.scrollTop : e.scrollTop;
+  const pick = (inside.length ? inside : all).sort((a, b) =>
+    (room(b) > 2) - (room(a) > 2) || area(b) - area(a))[0];
+  if (!pick) return {moved: 0, left: 0};
+  const before = pick.scrollTop;
+  pick.scrollBy({top: args.dy, behavior: 'instant'});
+  return {moved: Math.round(pick.scrollTop - before), left: Math.round(Math.max(0, room(pick)))};
+}"""
+
+_TAG_ELEMENTS_JS = r"""(args) => {
+//ICONS
+  const start = args.start, limit = args.limit, menu = args.menu;
   const sel = 'a[href], button, input, select, textarea, summary, [role=button], [role=link],' +
               ' [role=tab], [role=slider], [role=option], [role=menuitem],' +
               ' [role=menuitemcheckbox], [role=menuitemradio], [role=combobox],' +
@@ -96,6 +203,9 @@ _TAG_ELEMENTS_JS = r"""
       if (k.tagName.toLowerCase() === 'title' && k.textContent.trim()) return k.textContent.trim();
     }
     for (const k of nodes) {
+      if (isIcon(k)) return k.textContent.trim().replace(/_/g, ' ') + ' icon';
+    }
+    for (const k of nodes) {
       const cls = k.getAttribute('class') || '';
       const m = cls.match(
         /(?:^|\s)(?:fa[srlbd]?|uil|uit|bi|mdi|ti|ri|icon|glyphicon|lucide)-([a-z][a-z0-9-]*)/i);
@@ -111,7 +221,7 @@ _TAG_ELEMENTS_JS = r"""
   const nearText = (el) => {
     let up = el.parentElement;
     for (let i = 0; up && i < 3; i++, up = up.parentElement) {
-      const t = (up.innerText || '').trim().replace(/\s+/g, ' ');
+      const t = wordsOf(up).trim().replace(/\s+/g, ' ');
       if (t) return t.slice(0, 40);
     }
     return '';
@@ -184,7 +294,7 @@ _TAG_ELEMENTS_JS = r"""
     const tag = el.tagName;
     const forLabel = el.id
       ? root.querySelector('label[for="' + CSS.escape(el.id) + '"]') : null;
-    const ownText = (tag === 'SELECT' || tag === 'TEXTAREA') ? '' : (el.innerText || '');
+    const ownText = (tag === 'SELECT' || tag === 'TEXTAREA') ? '' : wordsOf(el);
     const isChoice = tag === 'INPUT' && /^(checkbox|radio)$/i.test(el.type);
     const fieldName = fieldLabel(el);
     let label = [
@@ -222,7 +332,7 @@ _TAG_ELEMENTS_JS = r"""
       label: label.slice(0, 80), href: el.getAttribute('href') || '',
       hint: (el.id || el.getAttribute('data-test') || el.getAttribute('data-testid') || '')
         .slice(0, 60),
-      options, shadow, popup, stand_in: target !== el,
+      options, shadow, popup, stand_in: target !== el, menu: !!el.closest(menu),
       disabled: !!(el.disabled || el.getAttribute('aria-disabled') === 'true' ||
                    (el.hasAttribute('data-disabled') &&
                     el.getAttribute('data-disabled') !== 'false')),
@@ -289,6 +399,10 @@ _TAG_ELEMENTS_JS = r"""
     const items = Array.from(root.querySelectorAll(sel));
     if (root === document) items.push(...clickables);
     items.sort(byPlace);
+    // A menu longer than the list may hold must not push the page's own buttons out.
+    if (items.length > limit) {
+      items.sort((a, b) => !!a.closest(menu) - !!b.closest(menu));
+    }
     for (const el of items) add(el, root, shadow, root === document && inLayer(el));
     for (const host of root.querySelectorAll('*')) {
       if (host.shadowRoot) visit(host.shadowRoot, true);
@@ -297,7 +411,7 @@ _TAG_ELEMENTS_JS = r"""
   visit(document, false);
   return out;
 }
-"""
+""".replace("//ICONS", _ICONS_JS)
 
 
 class Element(BaseModel):
@@ -313,6 +427,7 @@ class Element(BaseModel):
     frame: str = ""  # the embedded frame (iframe) it is in, by its title; "" for the page
     stand_in: bool = False  # a hidden input, reached through the label drawn for it
     loc: dict[str, str] = Field(default_factory=dict[str, str])  # locators (ADR-030)
+    menu: bool = False  # in the site's own menu, top bar or footer
     disabled: bool = False  # greyed out: disabled, aria-disabled or data-disabled
 
     def describe(self) -> str:
@@ -337,11 +452,13 @@ class Element(BaseModel):
 
 # What an element says about itself right now (ADR-024): its words, link, ids, classes,
 # and those of its icons, plus the text of the dialog it sits in.
-_ELEMENT_WORDS_JS = """
-(el) => {
+_ELEMENT_WORDS_JS = (
+    "(el) => {"
+    + _ICONS_JS
+    + """
   const attrs = ['aria-label', 'title', 'value', 'name', 'id', 'href', 'class',
                  'data-test', 'data-testid', 'data-action', 'data-original-title'];
-  const words = [(el.innerText || '').slice(0, 200)];
+  const words = [wordsOf(el).slice(0, 200), (el.innerText || '').slice(0, 200)];
   const nodes = [el, ...Array.from(el.querySelectorAll('*')).slice(0, 10)];
   for (const n of nodes) {
     for (const a of attrs) {
@@ -355,6 +472,7 @@ _ELEMENT_WORDS_JS = """
   return {words, dialog: box ? (box.innerText || '').slice(0, 400) : ''};
 }
 """
+)
 
 
 MAX_ELEMENTS = 150  # listed per page, frames included
@@ -570,6 +688,8 @@ class PageState(BaseModel):
     title: str
     status: int | None = None
     text: str = ""
+    main: str = ""  # what the page is about, as a person reads it: no menu, cells apart
+    in_view: str = ""  # after a scroll: what is on the screen now
     elements: list[Element] = Field(default_factory=list[Element])
     console_errors: list[str] = Field(default_factory=list[str])
     failed_requests: list[str] = Field(default_factory=list[str])
@@ -583,7 +703,25 @@ class PageState(BaseModel):
     def element(self, element_id: str) -> Element | None:
         return next((e for e in self.elements if e.id == element_id), None)
 
-    def summary(self, max_text: int = 1500) -> str:
+    def _not_chosen(self) -> str:
+        """The picker in the top bar or menu that still says "Select company", when the
+        server refused a request (400, 404 ...)."""
+        problems = " ".join([*self.failed_requests, *self.console_errors, *self.api_calls])
+        if not re.search(r"\b(?:400|403|404|409|422)\b", problems):
+            return ""
+        return next(
+            (
+                e.label for e in self.elements
+                if e.menu and e.tag != "a"
+                and re.search(r"\b(?:select|choose|pick)\s+(?:an?\s+|the\s+|your\s+)?[a-z]{3,}",
+                              e.label, re.I)
+            ),
+            "",
+        )  # fmt: skip
+
+    def summary(self, max_text: int = 2500) -> str:
+        """What the model reads. The page's own text comes before the list of elements, and
+        the site's menu comes last: a long menu must never push the content out."""
         lines: list[str] = []
         if self.action:
             lines.append(f"Done: {self.action}")
@@ -594,6 +732,12 @@ class PageState(BaseModel):
             lines.append("Console errors: " + " | ".join(self.console_errors[:5]))
         if self.failed_requests:
             lines.append("Failed requests: " + " | ".join(self.failed_requests[:5]))
+        if picker := self._not_chosen():
+            lines.append(
+                f"Note: the server refused a request, and nothing is chosen yet in '{picker}'. "
+                "Choose one there first and try again. It is no bug unless it also happens with "
+                "one chosen."
+            )
         if self.api_calls:
             lines.append(
                 "API calls the page made (the network log; this is what DevTools would "
@@ -615,19 +759,36 @@ class PageState(BaseModel):
                 "if it has one, or close it (its Close or Cancel button, or Escape). The page "
                 "behind it may not take clicks while it is open."
             )
-        lines.append("Interactive elements (IDs are valid for this page only):")
-        if self.elements:
-            lines.extend(f"  {e.describe()}" for e in self.elements)
+        if self.in_view:
+            lines += ["On screen now, after scrolling:", self.in_view[:max_text]]
         else:
+            text = self.main or self.text
+            lines += ["Visible text:", text[:max_text]]
+            if len(text) > max_text:
+                lines.append(
+                    f"[{len(text) - max_text} more characters further down: scroll to read them]"
+                )
+        lines.append("Interactive elements (IDs are valid for this page only):")
+        own = [e for e in self.elements if e.popup or not e.menu]
+        menu = [e for e in self.elements if not (e.popup or not e.menu)]
+        lines.extend(f"  {e.describe()}" for e in own)
+        if menu:
+            lines.append("The site's menu and top bar:")
+            lines.extend(f"  {e.describe()}" for e in menu)
+        if not self.elements:
             lines.append("  (none)")
-        lines.append("Visible text:")
-        lines.append(self.text[:max_text])
         return "\n".join(lines)
 
 
 def default_channel() -> str:
     """Microsoft Edge is always present on Windows; elsewhere use bundled Chromium."""
     return "msedge" if sys.platform == "win32" else "chromium"
+
+
+def _closed_by_click(exc: Exception) -> bool:
+    """The click was carried out and the window closed because of it."""
+    text = str(exc)
+    return "has been closed" in text and "performing click action" in text
 
 
 def _navigating(exc: Exception) -> bool:
@@ -667,6 +828,7 @@ class BrowserSession:
         self.channel = channel or default_channel()
         self._downloads_dir = downloads
         self._downloads: list[str] = []
+        self._saving = 0  # downloads that have started and are not on disk yet
         self.headless = headless
         self._cookies = cookies
         self._context: BrowserContext | None = None
@@ -738,8 +900,9 @@ class BrowserSession:
         if self._page is not None and self._page.is_closed() and not self._back_to_window():
             self._reopen()
         if self._page is None:
-            self._pw = sync_playwright().start()
-            self._browser = _launch(self._pw, self.channel, self.headless)
+            with no_ctrl_c():  # it would quit in the middle of a step (ADR-061)
+                self._pw = sync_playwright().start()
+                self._browser = _launch(self._pw, self.channel, self.headless)
             context = self._browser.new_context(viewport={"width": 1280, "height": 800})
             if self._cookies is not None:
                 with contextlib.suppress(PlaywrightError, ValueError, TypeError):
@@ -771,15 +934,28 @@ class BrowserSession:
         """Keep a file the site downloads, and say its name and size, as a tester checks."""
         folder = self._downloads_dir or Path(tempfile.gettempdir()) / "sentinel-downloads"
         name = Path(download.suggested_filename).name or "download"
+        self._saving += 1
         try:
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / name
             download.save_as(path)
-            size = path.stat().st_size
+            said = f"'{name}' ({_size(path.stat().st_size)}) saved to {path}"
         except (PlaywrightError, OSError) as exc:
-            self._downloads.append(f"'{name}' did not download ({exc.__class__.__name__})")
-            return
-        self._downloads.append(f"'{name}' ({_size(size)}) saved to {path}")
+            said = f"'{name}' did not download ({exc.__class__.__name__})"
+        finally:
+            self._saving -= 1
+        self._downloads.append(said)
+
+    def _wait_for_download(self, page: Page, *, expected: bool, seconds: float = 10.0) -> None:
+        """A file arrives a moment after the click that asked for it, later on a slow PC.
+        Wait for one that has started, and for one the link says will come."""
+        waited = 0.0
+        while waited < seconds and not page.is_closed():
+            if not self._saving and (self._downloads or not expected):
+                return
+            with contextlib.suppress(PlaywrightError):
+                page.wait_for_timeout(100)
+            waited += 0.1
 
     def _wait_for_window(self, page: Page, seconds: float = 10.0) -> None:
         """The click opened a window (window.open, a target=_blank link). The browser only
@@ -942,7 +1118,9 @@ class BrowserSession:
         else:
             dialog.dismiss()
 
-    def _state(self, status: int | None = None, action: str = "") -> PageState:
+    def _state(
+        self, status: int | None = None, action: str = "", *, scrolled: bool = False
+    ) -> PageState:
         page = self._ensure()
         self._follow_new_window()
         page = self._ensure()
@@ -955,6 +1133,8 @@ class BrowserSession:
             title=page.title(),
             status=status,
             text=" ".join(text.split()),
+            main=self._main_text(page),
+            in_view=self._main_text(page, in_view=True) if scrolled else "",
             elements=[Element.model_validate(e) for e in raw],
             console_errors=list(self._console),
             failed_requests=list(self._failed),
@@ -984,7 +1164,9 @@ class BrowserSession:
         for attempt in range(6):
             try:
                 page.wait_for_load_state("domcontentloaded")
-                raw = page.evaluate(_TAG_ELEMENTS_JS, {"start": 0, "limit": MAX_ELEMENTS})
+                raw = page.evaluate(
+                    _TAG_ELEMENTS_JS, {"start": 0, "limit": MAX_ELEMENTS, "menu": _MENU}
+                )
                 raw += self._read_frames(page, len(raw))
                 text = page.inner_text("body") if page.query_selector("body") else ""
                 text += self._hidden_text(page)
@@ -997,6 +1179,13 @@ class BrowserSession:
                 break
             page.wait_for_timeout(500)
         return raw, text
+
+    def _main_text(self, page: Page, *, in_view: bool = False) -> str:
+        """The page's own text without the menu, plus what frames and shadow DOM hold."""
+        with contextlib.suppress(PlaywrightError):
+            got = str(page.evaluate(_MAIN_TEXT_JS, {"menu": _MENU, "inView": in_view}))
+            return got if in_view else got + self._hidden_text(page)
+        return ""
 
     def _hidden_text(self, page: Page) -> str:
         """Text the page's own text misses: inside shadow DOM and inside iframes."""
@@ -1035,7 +1224,8 @@ class BrowserSession:
                 )
                 self._frame_names[name] = frame
                 items: list[dict[str, Any]] = frame.evaluate(
-                    _TAG_ELEMENTS_JS, {"start": start + len(found), "limit": room}
+                    _TAG_ELEMENTS_JS,
+                    {"start": start + len(found), "limit": room, "menu": _MENU},
                 )
             except PlaywrightError:
                 continue
@@ -1140,8 +1330,9 @@ class BrowserSession:
         page, loc, desc = self._target(element_id)
         before = page.url
         opens = _opens(page)
-        new_tab = False
+        new_tab = saves = False
         with contextlib.suppress(PlaywrightError):
+            saves = bool(loc.evaluate("e => !!e.closest('a[download]')", timeout=2_000))
             new_tab = bool(
                 loc.evaluate("e => (e.closest('a,form') || {}).target === '_blank'", timeout=2_000)
             )
@@ -1158,7 +1349,9 @@ class BrowserSession:
         except PlaywrightError as exc:
             # The click went through and the page moved on (a login, a link): that is
             # success, not an error. Anything else is a real failure.
-            if page.url == before and not _navigating(exc) and self._click_at_place(page, loc):
+            if _closed_by_click(exc):
+                pass  # a window whose button closes it was gone before the click was confirmed
+            elif page.url == before and not _navigating(exc) and self._click_at_place(page, loc):
                 note = " (clicked at its place on screen: it kept moving or ignored the first try)"
             elif (
                 page.url == before
@@ -1189,6 +1382,7 @@ class BrowserSession:
                     ) from exc
                 raise
         self._settle(page)
+        self._wait_for_download(page, expected=saves)
         if new_tab or _opens(page) > opens:
             self._wait_for_window(page)
         if page.url != before and not page.is_closed():
@@ -1385,11 +1579,20 @@ class BrowserSession:
             page, loc, desc = self._target(element_id)
             loc.scroll_into_view_if_needed(timeout=10_000)
             action = f"scrolled to {desc}"
-        else:
-            page.mouse.wheel(0, dy)
-            action = f"scrolled the page by {dy} pixels"
+            self._settle(page)
+            return self._state(action=action, scrolled=True)
+        got = cast(dict[str, int], page.evaluate(_SCROLL_JS, {"dy": dy, "menu": _MENU}))
         self._settle(page)
-        return self._state(action=action)
+        way, end = ("down", "end") if dy > 0 else ("up", "top")
+        if not got["moved"]:
+            return self._state(
+                action=f"{NOTHING_MOVED}: this is already the {end} of the page, so you have "
+                "seen all of it in that direction. Do not scroll again; go on with the next step"
+            )
+        left = f"{got['left']} more to go" if got["left"] > 2 else f"this is the {end} of the page"
+        return self._state(
+            action=f"scrolled {way} {abs(got['moved'])} pixels; {left}", scrolled=True
+        )
 
     def upload(self, element_id: str, files: list[Path]) -> PageState:
         page, loc, desc = self._target(element_id)
@@ -1424,10 +1627,13 @@ class BrowserSession:
             with contextlib.suppress(PlaywrightError):
                 self._cookies.save([dict(c) for c in self._context.cookies()])
         self._context = None
-        if self._browser is not None:
-            self._browser.close()
-        if self._pw is not None:
-            self._pw.stop()
+        # A browser that is already gone must not turn the end of a run into an error.
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            if self._browser is not None and self._browser.is_connected():
+                self._browser.close()
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            if self._pw is not None:
+                self._pw.stop()
         self._pw = self._browser = self._page = None
         self._last = None
 

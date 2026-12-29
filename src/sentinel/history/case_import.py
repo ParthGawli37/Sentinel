@@ -98,6 +98,8 @@ _INLINE_STEPS = re.compile(r"\s+(?=\d+[.)]\s)")
 _NUMBER = re.compile(r"^\s*(?:step\s*)?\d+(?:\.0)?\s*[.)]?\s*$", re.IGNORECASE)
 _EXPECT_LINE = re.compile(r"^\s*(?:expected(?:\s+result)?|result|outcome)\s*[:=-]\s*", re.I)
 _PRE_LINE = re.compile(r"^\s*(?:pre-?conditions?|prerequisites?)\s*[:=-]\s*", re.I)
+# The headings of the results by module and page in Sentinel's Excel and Word files.
+RESULT_HEADS = ("Case", "Title", "Result", "Expected Result", "Actual Result", "Defect ID")
 HEADER_ROWS = 40  # a heading row can be this far down a sheet
 NO_EXPECTED = "Each step works with no error"
 
@@ -565,6 +567,14 @@ def read_cases(path: Path, mapper: Mapper | None = None) -> ImportResult:
 
 
 def _tables(path: Path) -> Iterable[tuple[str, list[list[object]]]]:
+    """The tables of a file, without Sentinel's own results by page: those show the cases
+    of its other sheets again."""
+    for name, rows in _all_tables(path):
+        if not any(tuple(r[: len(RESULT_HEADS)]) == RESULT_HEADS for r in rows):
+            yield name, rows
+
+
+def _all_tables(path: Path) -> Iterable[tuple[str, list[list[object]]]]:
     suffix = path.suffix.lower()
     if suffix == ".csv":
         with path.open(encoding="utf-8-sig", newline="") as f:
